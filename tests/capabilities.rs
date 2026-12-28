@@ -317,7 +317,7 @@ fn bmff_roundtrip_edts_elst_v1_co64_and_largesize_over_4gib() {
 
 #[test]
 fn bmff_roundtrip_uuid_16byte_extended_box() {
-    let ext_type = ExtendedType::new(izanagi::IZANAGI_FRAGMENT_UUID);
+    let ext_type = ExtendedType::new(&izanagi::IZANAGI_FRAGMENT_UUID);
 
     // Payload binário versionado simulando metadados canônicos de fragmento (sem dados pessoais/voz).
     let mut payload = Vec::new();
