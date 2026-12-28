@@ -1,15 +1,17 @@
 use crate::daemon::actor::BreakReason;
 use crate::daemon::clock::{
-    hns_to_ms_floor, hns_to_video_90khz, HNS_PER_SECOND, VIDEO_TIMESCALE_HZ,
+    hns_to_ms_floor, hns_to_video_90khz, AUDIO_TIMESCALE_HZ, HNS_PER_SECOND, VIDEO_TIMESCALE_HZ,
 };
+use crate::encode::{EncodedAacPacket, AUDIO_TRACK_IDS};
 use crate::media::{
     default_synthetic_aac_asc, AudioTrimMap, FragmentSample, InitSegmentConfig, MediaError,
-    TrackFragmentData, SAMPLE_FLAG_NON_SYNC, SAMPLE_FLAG_SYNC_IDR, TRACK_ID_VIDEO,
+    TrackAudioTrim, TrackFragmentData, SAMPLE_FLAG_NON_SYNC, SAMPLE_FLAG_SYNC_IDR, TRACK_ID_VIDEO,
 };
 use crate::store::{
     ManagedBufferRoot, PublishFragmentRequest, PublishedSegment, SegmentWriter, StoreError,
     StoreIndex, ThumbnailPayload,
 };
+use std::collections::VecDeque;
 
 /// Tipos de NAL unit H.264/AVC (ITU-T H.264 Tabela 7-1).
 pub const NAL_TYPE_NON_IDR_SLICE: u8 = 1;
@@ -750,6 +752,149 @@ pub fn pts_90k_to_ms(pts_90k: u64) -> u64 {
     ((u128::from(pts_90k) * 1_000) / u128::from(VIDEO_TIMESCALE_HZ as u64)) as u64
 }
 
+/// Converte ticks de 90 kHz diretamente para escala de áudio 48 kHz em 128 bits (sem acúmulo de erro).
+pub fn pts_90k_to_48k(pts_90k: u64) -> u64 {
+    ((u128::from(pts_90k) * u128::from(AUDIO_TIMESCALE_HZ as u64))
+        / u128::from(VIDEO_TIMESCALE_HZ as u64)) as u64
+}
+
+/// Acumulador sincronizado das 4 trilhas AAC-LC (`2=Jogo`, `3=Discord`, `4=Microfone`, `5=Mix`)
+/// que atribui cada unidade AAC por PTS inicial a **exatamente um** fragmento `.m4s` e calcula
+/// o `AudioTrimMap` explícito (priming MDCT no início de cada `run_no` e padding no drain).
+#[derive(Debug, Default, Clone)]
+pub struct AudioFragmentSegmenter {
+    queues: [VecDeque<EncodedAacPacket>; 4],
+    last_enqueued_pts_48k: [Option<(u32, u64)>; 4],
+}
+
+impl AudioFragmentSegmenter {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn queued_packets_per_track(&self) -> [usize; 4] {
+        [
+            self.queues[0].len(),
+            self.queues[1].len(),
+            self.queues[2].len(),
+            self.queues[3].len(),
+        ]
+    }
+
+    /// Enfileira um lote de pacotes codificados das 4 trilhas AAC-LC, validando monotonicidade
+    /// de `pts_48k` dentro de cada `run_no`.
+    pub fn push_encoded_batch(
+        &mut self,
+        batch: [Vec<EncodedAacPacket>; 4],
+    ) -> Result<(), MediaError> {
+        for (idx, packets) in batch.into_iter().enumerate() {
+            let expected_track_id = AUDIO_TRACK_IDS[idx];
+            for pkt in packets {
+                if pkt.track_id != expected_track_id {
+                    return Err(MediaError::InvalidFragment(format!(
+                        "track_id AAC inesperado ({}, esperado {expected_track_id})",
+                        pkt.track_id
+                    )));
+                }
+                if pkt.raw_aac.is_empty() || pkt.duration_48k == 0 {
+                    return Err(MediaError::InvalidFragment(format!(
+                        "pacote AAC vazio ou duração zero na trilha {}",
+                        pkt.track_id
+                    )));
+                }
+                if let Some((prev_run, prev_pts)) = self.last_enqueued_pts_48k[idx] {
+                    if pkt.run_no == prev_run && pkt.pts_48k <= prev_pts {
+                        return Err(MediaError::InvalidFragment(format!(
+                            "PTS AAC não monotônico na trilha {}: {} <= {}",
+                            pkt.track_id, pkt.pts_48k, prev_pts
+                        )));
+                    }
+                }
+                self.last_enqueued_pts_48k[idx] = Some((pkt.run_no, pkt.pts_48k));
+                self.queues[idx].push_back(pkt);
+            }
+        }
+        Ok(())
+    }
+
+    /// Extrai as trilhas AAC correspondentes à fronteira de um `SealedVideoSegment` e calcula
+    /// `AudioTrimMap` com as quatro entradas explícitas (incluindo zeros).
+    ///
+    /// - Em rotação contínua (`is_run_closing_drain == false`), cada pacote AAC com
+    ///   `run_no == sealed.run_no` e `pts_48k < end_pts_48k` é atribuído a este fragmento.
+    /// - No fechamento de um trecho (`is_run_closing_drain == true`, pausa `Paused(A)` ou parada),
+    ///   todos os pacotes remanescentes do `sealed.run_no` drenados do MFT são incluídos com
+    ///   seus respectivos `trailing_trim_samples`.
+    pub fn take_tracks_for_video_segment(
+        &mut self,
+        sealed: &SealedVideoSegment,
+        is_run_closing_drain: bool,
+    ) -> (Vec<TrackFragmentData>, AudioTrimMap) {
+        let video_end_90k = sealed
+            .base_video_pts_90k
+            .saturating_add(sealed.total_duration_90k);
+        let end_pts_48k = pts_90k_to_48k(video_end_90k);
+
+        let mut tracks = Vec::with_capacity(4);
+        let mut trims = [TrackAudioTrim::default(); 4];
+
+        for idx in 0..4 {
+            let queue = &mut self.queues[idx];
+            // Descarta eventuais pacotes órfãos de runs anteriores já encerrados.
+            while let Some(front) = queue.front() {
+                if front.run_no < sealed.run_no {
+                    queue.pop_front();
+                } else {
+                    break;
+                }
+            }
+
+            let mut taken: Vec<EncodedAacPacket> = Vec::new();
+            while let Some(front) = queue.front() {
+                if front.run_no != sealed.run_no {
+                    break;
+                }
+                if !is_run_closing_drain && front.pts_48k >= end_pts_48k {
+                    break;
+                }
+                if let Some(pkt) = queue.pop_front() {
+                    taken.push(pkt);
+                }
+            }
+
+            if let (Some(first), Some(last)) = (taken.first(), taken.last()) {
+                trims[idx] = TrackAudioTrim {
+                    start_samples: first.priming_trim_samples,
+                    end_samples: last.trailing_trim_samples,
+                };
+                let base_decode = first.pts_48k;
+                let samples = taken
+                    .into_iter()
+                    .map(|pkt| FragmentSample {
+                        duration: pkt.duration_48k,
+                        flags: SAMPLE_FLAG_SYNC_IDR,
+                        data: pkt.raw_aac,
+                    })
+                    .collect();
+                tracks.push(TrackFragmentData {
+                    track_id: AUDIO_TRACK_IDS[idx],
+                    base_media_decode_time: base_decode,
+                    samples,
+                });
+            }
+        }
+
+        let audio_trims = AudioTrimMap {
+            game: trims[0],
+            discord: trims[1],
+            mic: trims[2],
+            mix: trims[3],
+        };
+
+        (tracks, audio_trims)
+    }
+}
+
 /// Publica um `SealedVideoSegment` (com trilhas de áudio opcionais quando presentes) diretamente
 /// no buffer circular gerenciado usando `SegmentWriter::write_and_publish_fragment`.
 #[allow(clippy::too_many_arguments)]
@@ -788,6 +933,40 @@ pub fn publish_sealed_video_segment(
     };
 
     writer.write_and_publish_fragment(index, managed_root, &req)
+}
+
+/// Publica um fragmento fMP4 completo de 5 trilhas (`1=Vídeo`, `2=Jogo`, `3=Discord`,
+/// `4=Microfone`, `5=Mix`) extraindo as unidades AAC alinhadas do `AudioFragmentSegmenter`
+/// junto com o `AudioTrimMap` explícito (priming MDCT + padding de drain).
+#[allow(clippy::too_many_arguments)]
+pub fn publish_sealed_five_track_segment(
+    writer: &SegmentWriter,
+    index: &mut StoreIndex,
+    managed_root: &ManagedBufferRoot,
+    session_id: i64,
+    sealed: &SealedVideoSegment,
+    audio_segmenter: &mut AudioFragmentSegmenter,
+    is_run_closing_drain: bool,
+    source_mask: u8,
+    config_hash_sha256: [u8; 32],
+    thumbnails: Vec<ThumbnailPayload>,
+    awaiting_tail_export_ids: Vec<i64>,
+) -> Result<PublishedSegment, StoreError> {
+    let (audio_tracks, audio_trims) =
+        audio_segmenter.take_tracks_for_video_segment(sealed, is_run_closing_drain);
+    publish_sealed_video_segment(
+        writer,
+        index,
+        managed_root,
+        session_id,
+        sealed,
+        audio_tracks,
+        source_mask,
+        audio_trims,
+        config_hash_sha256,
+        thumbnails,
+        awaiting_tail_export_ids,
+    )
 }
 
 #[cfg(test)]

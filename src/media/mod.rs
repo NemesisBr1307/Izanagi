@@ -167,7 +167,8 @@ pub use init::{
 };
 pub use samples::{
     annex_b_to_avcc, avcc_contains_idr, extract_sps_pps_from_annex_b, parse_annex_b_nalus,
-    prepend_annex_b_sps_pps_if_missing, pts_90k_to_ms, publish_sealed_video_segment,
+    prepend_annex_b_sps_pps_if_missing, pts_90k_to_48k, pts_90k_to_ms,
+    publish_sealed_five_track_segment, publish_sealed_video_segment, AudioFragmentSegmenter,
     AvccAccessUnit, H264NalUnit, NormalizedVideoTimestamp, SealedVideoSegment,
     VideoAssemblerConfig, VideoFragmentAssembler, VideoTimestampSequencer,
     DEFAULT_SEGMENT_DURATION_90K, DEFAULT_SEGMENT_DURATION_MS, NAL_TYPE_AUD, NAL_TYPE_IDR_SLICE,

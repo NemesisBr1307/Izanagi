@@ -1,6 +1,8 @@
+pub mod audio;
 pub mod capture;
 pub mod daemon;
 pub mod detect;
+pub mod encode;
 pub mod ipc;
 pub mod media;
 pub mod store;
