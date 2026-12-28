@@ -129,7 +129,7 @@ fn start_recording_game_a(
 
 #[test]
 fn hung_window_reconciliation_pauses_in_paused_a_after_tolerance_without_losing_session() {
-    let clock = Arc::new(FakeClock::new(BASE_UTC_MS));
+    let clock = Arc::new(FakeClock::new_10mhz(BASE_UTC_MS));
     let mut actor = DaemonActor::new(clock.clone(), make_config()).expect("criar ator");
     let hwnd = 0x1001_u64;
     let snap_a = game_a_snapshot(hwnd);
@@ -242,7 +242,7 @@ fn hung_window_reconciliation_pauses_in_paused_a_after_tolerance_without_losing_
 
 #[test]
 fn display_affinity_triggers_window_unavailable_diagnostic_and_pauses_actor() {
-    let clock = Arc::new(FakeClock::new(BASE_UTC_MS));
+    let clock = Arc::new(FakeClock::new_10mhz(BASE_UTC_MS));
     let mut actor = DaemonActor::new(clock.clone(), make_config()).expect("criar ator");
     let hwnd = 0x2002_u64;
     let snap_a = game_a_snapshot(hwnd);
@@ -322,7 +322,7 @@ fn display_affinity_triggers_window_unavailable_diagnostic_and_pauses_actor() {
 
 #[test]
 fn sparse_initial_zero_frames_detect_silent_anticheat_block_and_disarm_on_real_frame() {
-    let clock = Arc::new(FakeClock::new(BASE_UTC_MS));
+    let clock = Arc::new(FakeClock::new_10mhz(BASE_UTC_MS));
     let mut actor = DaemonActor::new(clock.clone(), make_config()).expect("criar ator");
     let hwnd = 0x3003_u64;
     let snap_a = game_a_snapshot(hwnd);
@@ -502,7 +502,7 @@ fn windows10_yellow_border_signaling_and_null_hwnd_refusal_without_monitor_fallb
     assert!(json.contains("wgc_yellow_border_mandatory"));
 
     // Roteador IPC propaga o sinalizador para o shell `--ui`.
-    let clock = Arc::new(FakeClock::new(BASE_UTC_MS));
+    let clock = Arc::new(FakeClock::new_10mhz(BASE_UTC_MS));
     let router = IpcRouter::new(
         "token-win10-border",
         None,
@@ -526,7 +526,7 @@ fn windows10_yellow_border_signaling_and_null_hwnd_refusal_without_monitor_fallb
 
 #[test]
 fn alt_tab_preserves_active_session_and_resets_capture_health_on_return() {
-    let clock = Arc::new(FakeClock::new(BASE_UTC_MS));
+    let clock = Arc::new(FakeClock::new_10mhz(BASE_UTC_MS));
     let mut actor = DaemonActor::new(clock.clone(), make_config()).expect("criar ator");
     let hwnd = 0x4004_u64;
     let snap_a = game_a_snapshot(hwnd);

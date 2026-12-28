@@ -365,8 +365,11 @@ fn video_timestamp_sequencer_handles_60fps_to_1fps_static_menu_and_back_without_
         seg2.video_track.samples[0].duration,
         STATIC_MENU_CADENCE_90K as u32
     );
-    // Última amostra em 60 fps tem 1500 ticks exatos.
-    assert_eq!(seg2.video_track.samples.last().unwrap().duration, 1_500);
+    // O truncamento em 100 ns e depois em 90 kHz desloca um tick entre quadros.
+    // Os quadros 597..600 ainda somam exatamente 4_500 ticks (50 ms).
+    let samples = &seg2.video_track.samples;
+    let [a, b, c] = samples.last_chunk::<3>().unwrap();
+    assert_eq!([a.duration, b.duration, c.duration], [1_499, 1_500, 1_501]);
 }
 
 #[test]
@@ -455,20 +458,24 @@ fn end_to_end_annex_b_to_m4s_ring_persistence_and_verification() {
         if let Some(init_cfg) = assembler.take_pending_init_config() {
             let hash_bytes = init_cfg.compute_config_hash_bytes();
             let hash_hex = init_cfg.compute_config_hash_hex();
-            let sid = index
+            let game = index
+                .upsert_game("game.exe", "Benchmark Game")
+                .expect("registrar jogo no índice SQLite");
+            let session = index
                 .create_session(&NewSessionParams {
-                    game_exe: "game.exe".to_string(),
-                    game_name: "Benchmark Game".to_string(),
+                    game_id: game.game_id,
+                    root_path: managed_root.dir_string(),
+                    init_path: "pending/init.mp4".to_string(),
+                    init_bytes: 0,
                     started_utc_ms: start_utc,
-                    buffer_root: managed_root.dir_string(),
-                    config_hash: hash_hex,
+                    qpc_origin: origin_100ns,
+                    qpc_frequency: HNS_PER_SECOND,
                     width: init_cfg.width,
                     height: init_cfg.height,
-                    fps: 60,
-                    video_codec: "avc1".to_string(),
-                    audio_codec: "mp4a".to_string(),
+                    config_hash: hash_hex,
                 })
                 .expect("criar sessão no índice SQLite");
+            let sid = session.session_id;
             let written_init = writer
                 .write_session_init(&mut index, sid, &managed_root, &init_cfg)
                 .expect("gravar init.mp4 com avcC real");

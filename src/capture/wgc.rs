@@ -105,9 +105,16 @@ mod win_wgc {
     use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
     use windows::Win32::UI::WindowsAndMessaging::IsWindow;
 
+    struct SendDirect3DDevice(IDirect3DDevice);
+
+    // SAFETY: CreateDirect3D11DeviceFromDXGIDevice cria o IDirect3DDevice a partir
+    // de um ID3D11Device com SetMultithreadProtected(true). Após a transferência
+    // para o callback, o acesso ocorre exclusivamente sob Mutex<FrameCallbackState>.
+    unsafe impl Send for SendDirect3DDevice {}
+
     struct FrameCallbackState {
         pipeline: D3D11VideoProcessorPipeline,
-        winrt_device: IDirect3DDevice,
+        winrt_device: SendDirect3DDevice,
         last_size: SizeInt32,
         frame_index: u64,
         zero_detector: InitialZeroFrameDetector,
@@ -246,7 +253,7 @@ mod win_wgc {
 
             let callback_state = Arc::new(Mutex::new(FrameCallbackState {
                 pipeline,
-                winrt_device: winrt_device.clone(),
+                winrt_device: SendDirect3DDevice(winrt_device),
                 last_size: initial_size,
                 frame_index: 0,
                 zero_detector: InitialZeroFrameDetector::new(config.initial_zero_frame_limit),
@@ -350,7 +357,7 @@ mod win_wgc {
                                 {
                                     // Redimensionamento dinâmico do pool WGC sem interromper a sessão.
                                     let _ = pool.Recreate(
-                                        &guard.winrt_device,
+                                        &guard.winrt_device.0,
                                         DirectXPixelFormat::B8G8R8A8UIntNormalized,
                                         2,
                                         content_size,
@@ -555,10 +562,11 @@ mod win_wgc {
             ));
         };
 
-        if let Ok(mt) = device.cast::<ID3D11Multithread>() {
-            unsafe {
-                let _ = mt.SetMultithreadProtected(true);
-            }
+        let mt = context.cast::<ID3D11Multithread>().map_err(|e| {
+            CaptureError::WgcUnavailable(format!("falha ao obter ID3D11Multithread: {e}"))
+        })?;
+        unsafe {
+            let _ = mt.SetMultithreadProtected(true);
         }
 
         Ok((device, context))
