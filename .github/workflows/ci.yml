@@ -1,0 +1,68 @@
+name: CI (Windows Self-Hosted)
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  TARGET: x86_64-pc-windows-msvc
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check-and-test:
+    name: MVP Offline + Auditoria + All-Features
+    runs-on: [self-hosted, windows]
+    defaults:
+      run:
+        shell: powershell
+
+    steps:
+      - name: Checkout (preservando cache local de target/)
+        uses: actions/checkout@v4
+        with:
+          clean: false
+
+      - name: Núcleo padrão — cargo check
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cargo check --locked --workspace --all-targets --target $env:TARGET
+          if ($LASTEXITCODE -ne 0) { throw 'Falha no cargo check do núcleo padrão' }
+
+      - name: Núcleo padrão — cargo test
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cargo test --locked --workspace --target $env:TARGET
+          if ($LASTEXITCODE -ne 0) { throw 'Falha no cargo test do núcleo padrão' }
+
+      - name: Auditoria de fronteira (sem tokio/reqwest no perfil padrão)
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tree = cargo tree --locked --target $env:TARGET --prefix none
+          if ($LASTEXITCODE -ne 0) { throw 'Falha ao executar cargo tree' }
+
+          $forbidden = $tree | Where-Object { $_ -match '^(tokio|reqwest)\s+v' }
+          if ($forbidden) {
+            Write-Host 'Dependências proibidas encontradas na árvore padrão:' -ForegroundColor Red
+            $forbidden | ForEach-Object { Write-Host "  $_" -ForegroundColor Red }
+            throw 'Auditoria de fronteira falhou: tokio ou reqwest presentes no perfil padrão'
+          }
+
+          Write-Host 'Auditoria OK: nenhuma dependência tokio/reqwest na árvore padrão.'
+
+      - name: Features opcionais (discord-rpc / drive) — cargo check
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cargo check --locked --target $env:TARGET --all-features
+          if ($LASTEXITCODE -ne 0) { throw 'Falha no cargo check com --all-features' }
