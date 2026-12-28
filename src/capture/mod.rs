@@ -65,7 +65,7 @@ mod win_probe {
     use std::mem::{align_of, size_of};
     use std::ptr::null_mut;
     use std::time::Duration;
-    use windows::core::{implement, Interface, IUnknown, Ref, GUID, HRESULT, PWSTR};
+    use windows::core::{implement, Interface, IUnknown, GUID, HRESULT, PWSTR};
     use windows::Graphics::Capture::{Direct3D11CaptureFramePool, GraphicsCaptureSession};
     use windows::Win32::Foundation::{HMODULE, RPC_E_CHANGED_MODE};
     use windows::Win32::Graphics::Direct3D::{
@@ -93,13 +93,12 @@ mod win_probe {
         CODECAPI_AVEncCommonMeanBitRate, CODECAPI_AVEncCommonRateControlMode,
         CODECAPI_AVEncMPVDefaultBPictureCount, CODECAPI_AVEncMPVGOPSize,
         CODECAPI_AVEncVideoForceKeyFrame, MFAudioFormat_AAC, MFMediaType_Audio, MFMediaType_Video,
-        MFSTARTUP_NOSOCKET, MFT_CATEGORY_AUDIO_ENCODER, MFT_CATEGORY_VIDEO_ENCODER,
+        MFSTARTUP_NOSOCKET, MFT_CATEGORY_AUDIO_ENCODER, MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG,
         MFT_ENUM_FLAG_ASYNCMFT, MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER,
         MFT_ENUM_FLAG_SYNCMFT, MFT_FRIENDLY_NAME_Attribute, MFT_REGISTER_TYPE_INFO,
         MFVideoFormat_H264, MFVideoFormat_NV12, MF_TRANSFORM_ASYNC_UNLOCK, MF_VERSION,
     };
     use windows::Win32::Security::Cryptography::{BCryptGenRandom, BCRYPT_USE_SYSTEM_PREFERRED_RNG};
-    use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
     use windows::Win32::System::Com::{
         CoInitializeEx, CoTaskMemFree, CoUninitialize, IAgileObject, IAgileObject_Impl, BLOB,
         COINIT_MULTITHREADED,
@@ -161,10 +160,26 @@ mod win_probe {
         blob: BLOB,
     }
 
+    #[cfg(target_pointer_width = "64")]
     const _: () = {
-        assert!(size_of::<RawBlobPropVariant>() == size_of::<PROPVARIANT>());
-        assert!(align_of::<RawBlobPropVariant>() == align_of::<PROPVARIANT>());
+        assert!(size_of::<RawBlobPropVariant>() == 24);
+        assert!(align_of::<RawBlobPropVariant>() == 8);
     };
+
+    #[inline]
+    fn cast_propvariant_ptr<T>(raw: &RawBlobPropVariant) -> *const T {
+        assert_eq!(
+            size_of::<RawBlobPropVariant>(),
+            size_of::<T>(),
+            "tamanho ABI de RawBlobPropVariant deve coincidir com PROPVARIANT"
+        );
+        assert_eq!(
+            align_of::<RawBlobPropVariant>(),
+            align_of::<T>(),
+            "alinhamento ABI de RawBlobPropVariant deve coincidir com PROPVARIANT"
+        );
+        (raw as *const RawBlobPropVariant).cast::<T>()
+    }
 
     #[implement(IActivateAudioInterfaceCompletionHandler, IAgileObject)]
     struct LoopbackProbeHandler {
@@ -176,11 +191,11 @@ mod win_probe {
     impl IActivateAudioInterfaceCompletionHandler_Impl for LoopbackProbeHandler_Impl {
         fn ActivateCompleted(
             &self,
-            operation: Ref<'_, IActivateAudioInterfaceAsyncOperation>,
+            operation: Option<&IActivateAudioInterfaceAsyncOperation>,
         ) -> windows::core::Result<()> {
             let mut activate_hr = HRESULT(-1);
             let mut activated: Option<IUnknown> = None;
-            if let Some(op) = operation.as_ref() {
+            if let Some(op) = operation {
                 unsafe {
                     let _ = op.GetActivateResult(&mut activate_hr, &mut activated);
                 }
@@ -221,11 +236,8 @@ mod win_probe {
         ];
 
         let _fn_ptrs = (
-            MFCreateDXGISurfaceBuffer as *const (),
             MFCreateDXGIDeviceManager as *const (),
             MFTEnumEx as *const (),
-            D3D11CreateDevice as *const (),
-            BCryptGenRandom as *const (),
             BCRYPT_USE_SYSTEM_PREFERRED_RNG.0,
             VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK.0 as usize,
             size_of::<AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS>(),
@@ -233,7 +245,25 @@ mod win_probe {
             size_of::<Direct3D11CaptureFramePool>(),
         );
 
-        let _ = _fn_ptrs;
+        // Closure não executada para comprovar resolução de funções com parâmetros genéricos `Param`.
+        let _verify_generic_bindings = || unsafe {
+            let _ = MFCreateDXGISurfaceBuffer(&GUID::zeroed(), None::<&IUnknown>, 0, false);
+            let _ = D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_HARDWARE,
+                HMODULE::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                None,
+                D3D11_SDK_VERSION,
+                None,
+                None,
+                None,
+            );
+            let mut tmp = [0u8; 1];
+            let _ = BCryptGenRandom(None, &mut tmp, BCRYPT_USE_SYSTEM_PREFERRED_RNG);
+        };
+
+        let _ = (_fn_ptrs, _verify_generic_bindings);
         guids.len() + interface_iids.len()
     }
 
@@ -253,13 +283,15 @@ mod win_probe {
         let media_foundation = match MfScope::startup() {
             Ok(_mf) => {
                 h264_hardware_encoders = enumerate_h264_encoders(
-                    (MFT_ENUM_FLAG_HARDWARE.0 | MFT_ENUM_FLAG_SORTANDFILTER.0) as u32,
+                    MFT_ENUM_FLAG(MFT_ENUM_FLAG_HARDWARE.0 | MFT_ENUM_FLAG_SORTANDFILTER.0),
                     EncoderMode::Hardware,
                 );
                 let sw_encoders = enumerate_h264_encoders(
-                    (MFT_ENUM_FLAG_SYNCMFT.0
-                        | MFT_ENUM_FLAG_ASYNCMFT.0
-                        | MFT_ENUM_FLAG_SORTANDFILTER.0) as u32,
+                    MFT_ENUM_FLAG(
+                        MFT_ENUM_FLAG_SYNCMFT.0
+                            | MFT_ENUM_FLAG_ASYNCMFT.0
+                            | MFT_ENUM_FLAG_SORTANDFILTER.0,
+                    ),
                     EncoderMode::Software,
                 );
                 h264_software_available = !sw_encoders.is_empty();
@@ -418,7 +450,7 @@ mod win_probe {
         }
     }
 
-    fn enumerate_h264_encoders(flags: u32, mode: EncoderMode) -> Vec<VideoEncoderInfo> {
+    fn enumerate_h264_encoders(flags: MFT_ENUM_FLAG, mode: EncoderMode) -> Vec<VideoEncoderInfo> {
         let input_type = MFT_REGISTER_TYPE_INFO {
             guidMajorType: MFMediaType_Video,
             guidSubtype: MFVideoFormat_NV12,
@@ -453,9 +485,9 @@ mod win_probe {
             guidMajorType: MFMediaType_Audio,
             guidSubtype: MFAudioFormat_AAC,
         };
-        let flags =
-            (MFT_ENUM_FLAG_SYNCMFT.0 | MFT_ENUM_FLAG_ASYNCMFT.0 | MFT_ENUM_FLAG_SORTANDFILTER.0)
-                as u32;
+        let flags = MFT_ENUM_FLAG(
+            MFT_ENUM_FLAG_SYNCMFT.0 | MFT_ENUM_FLAG_ASYNCMFT.0 | MFT_ENUM_FLAG_SORTANDFILTER.0,
+        );
 
         let activates = enumerate_mfts(MFT_CATEGORY_AUDIO_ENCODER, flags, None, Some(&output_type));
         let Some(first) = activates.first() else {
@@ -478,7 +510,7 @@ mod win_probe {
 
     fn enumerate_mfts(
         category: GUID,
-        flags: u32,
+        flags: MFT_ENUM_FLAG,
         input_type: Option<&MFT_REGISTER_TYPE_INFO>,
         output_type: Option<&MFT_REGISTER_TYPE_INFO>,
     ) -> Vec<IMFActivate> {
@@ -558,7 +590,7 @@ mod win_probe {
             ActivateAudioInterfaceAsync(
                 VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK,
                 &IAudioClient::IID,
-                Some((&raw_prop as *const RawBlobPropVariant).cast::<PROPVARIANT>()),
+                Some(cast_propvariant_ptr(&raw_prop)),
                 &handler,
             )
         };

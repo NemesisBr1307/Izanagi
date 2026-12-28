@@ -350,13 +350,7 @@ fn bmff_roundtrip_uuid_16byte_extended_box() {
     let mut any_slice = encoded.as_slice();
     let decoded_any = Any::decode(&mut any_slice).expect("decodar caixa uuid via Any");
     assert!(any_slice.is_empty());
-    match decoded_any {
-        Any::Uuid(Uuid::Unknown(decoded_ext, decoded_payload)) => {
-            assert_eq!(decoded_ext, ext_type);
-            assert_eq!(decoded_payload, payload);
-        }
-        other => panic!("esperava Any::Uuid(Uuid::Unknown(..)), recebeu {other:?}"),
-    }
+    assert_eq!(decoded_any, Any::from(original.clone()));
 
     // Round-trip de caixa uuid de 16 bytes com cabeçalho largesize de 64 bits.
     let largesize_total = (16 + 16 + payload.len()) as u64;
