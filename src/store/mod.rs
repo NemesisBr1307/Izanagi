@@ -1,4 +1,5 @@
 pub mod index;
+pub mod recovery;
 pub mod retention;
 pub mod writer;
 
@@ -8,6 +9,7 @@ pub use index::{
     ReserveSegmentParams, SegmentDbState, SegmentRecord, SessionCleanupTarget, SessionDbState,
     SessionRecord, StoreError, StoreIndex, TimelineCursor, MIGRATION_001_SQL,
 };
+pub use recovery::{recover_store, RecoveryOptions, RecoveryReport};
 pub use retention::{
     FakeVolumeSpaceProvider, MaintenanceReport, MonotonicPlanRegistry, OsVolumeSpaceProvider,
     RetentionEngine, VolumeSpaceProvider, DEFAULT_PLAN_TTL_MS,
