@@ -1,4 +1,6 @@
 pub mod capture;
+pub mod daemon;
+pub mod detect;
 
 pub use capture::{
     compute_ultrawide_16_9_crop, probe_capabilities, vendor_name, verify_win32_mf_bindings_compile,
