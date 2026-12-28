@@ -1,7 +1,8 @@
 use crate::daemon::actor::BreakReason;
 use crate::media::{
-    build_fragment_m4s, build_init_segment, validate_init_segment, AudioTrimMap,
-    FragmentMetadataInput, FragmentPrivateMetadata, InitSegmentConfig, TrackFragmentData,
+    build_fragment_m4s, build_init_segment, parse_and_verify_fragment_m4s, validate_init_segment,
+    AudioTrimMap, FragmentMetadataInput, FragmentPrivateMetadata, InitSegmentConfig,
+    TrackFragmentData,
 };
 use crate::store::index::{
     NewThumbnailParams, PrepareSegmentParams, ReserveSegmentParams, StoreError, StoreIndex,
@@ -19,6 +20,8 @@ pub const BUFFER_SUBDIR: &str = "IzanagiBuffer";
 pub const OWNERSHIP_MARKER_FILENAME: &str = ".izanagi-buffer-marker.json";
 /// Tamanho máximo aceito por fragmento individual `.m4s` (32 MiB, seção 7.2).
 pub const MAX_FRAGMENT_BYTES: u64 = 32 * 1024 * 1024;
+/// Limite estrito de tamanho do snapshot temporário de cauda do `SaveLast` (32 MiB, seção 8.2).
+pub const MAX_TAIL_SNAPSHOT_BYTES: u64 = MAX_FRAGMENT_BYTES;
 /// Versão do marcador de posse da raiz do buffer.
 pub const OWNERSHIP_MARKER_SCHEMA_VERSION: u32 = 1;
 
@@ -486,6 +489,132 @@ impl SegmentWriter {
             thumbnails_written: thumb_records.len(),
         })
     }
+
+    /// Grava um snapshot privado de cauda `.m4s` para um job `SaveLast` (`state='awaiting_tail'`),
+    /// com limite estrito de **32 MiB** (`MAX_TAIL_SNAPSHOT_BYTES`), `sync_all`, rename atômico sem
+    /// sobrescrever e autoverificação completa via caixa `uuid` antes de devolver o caminho relativo
+    /// pronto para persistência em `exports.tail_snapshot_path`.
+    pub fn write_save_last_tail_snapshot(
+        &self,
+        managed_root: &ManagedBufferRoot,
+        req: &SaveLastTailSnapshotRequest,
+    ) -> Result<WrittenTailSnapshot, StoreError> {
+        managed_root.ensure_online()?;
+
+        if req.session_id <= 0 || req.export_id <= 0 {
+            return Err(StoreError::InvalidState(
+                "session_id e export_id devem ser positivos para snapshot SaveLast".to_string(),
+            ));
+        }
+
+        let meta_input = FragmentMetadataInput {
+            session_id: req.session_id as u64,
+            seq: req.seq,
+            run_no: req.run_no,
+            start_ms: req.start_ms,
+            end_ms: req.end_ms,
+            start_utc_ms: req.start_utc_ms,
+            end_utc_ms: req.end_utc_ms,
+            break_reason: req.break_reason,
+            source_mask: req.source_mask,
+            audio_trims: req.audio_trims,
+            config_hash_sha256: req.config_hash_sha256,
+        };
+
+        let built = build_fragment_m4s(&req.tracks, &meta_input)?;
+        let cap = self.max_fragment_bytes.min(MAX_TAIL_SNAPSHOT_BYTES);
+        if built.size_bytes > cap {
+            return Err(StoreError::FragmentTooLarge {
+                actual: built.size_bytes,
+                max: cap,
+            });
+        }
+
+        let tails_dir_rel = format!("s{:06}/tails", req.session_id);
+        let _ = managed_root.ensure_safe_subdir(&tails_dir_rel)?;
+
+        let rel_path = format!("{tails_dir_rel}/export-{:06}.m4s", req.export_id);
+        let part_rel = format!("{rel_path}.part");
+        let final_path = managed_root.resolve_safe_rel_path(&rel_path)?;
+        let part_path = managed_root.resolve_safe_rel_path(&part_rel)?;
+
+        write_new_file_synced(&part_path, &built.bytes)?;
+
+        // Autoverifica o `.part` antes de expor o caminho ao SQLite/remuxer.
+        let part_bytes = fs::read(&part_path).map_err(|err| {
+            let _ = fs::remove_file(&part_path);
+            map_io_or_offline(err)
+        })?;
+        let verified = parse_and_verify_fragment_m4s(&part_bytes).map_err(|err| {
+            let _ = fs::remove_file(&part_path);
+            StoreError::Media(err.to_string())
+        })?;
+        if verified.metadata.session_id != req.session_id as u64
+            || verified.metadata.config_hash_sha256 != req.config_hash_sha256
+        {
+            let _ = fs::remove_file(&part_path);
+            return Err(StoreError::IntegrityFailure(
+                "metadados do snapshot de cauda divergiram da sessão".to_string(),
+            ));
+        }
+
+        rename_without_overwrite(&part_path, &final_path).map_err(|err| {
+            let _ = fs::remove_file(&part_path);
+            err
+        })?;
+
+        Ok(WrittenTailSnapshot {
+            export_id: req.export_id,
+            rel_path,
+            abs_path: final_path,
+            size_bytes: built.size_bytes,
+            checksum: built.file_sha256_hex,
+            metadata: built.metadata,
+        })
+    }
+}
+
+/// Solicitação de escrita de um snapshot temporário privado de cauda para `SaveLast`.
+#[derive(Debug, Clone)]
+pub struct SaveLastTailSnapshotRequest {
+    pub export_id: i64,
+    pub session_id: i64,
+    pub seq: u32,
+    pub run_no: u32,
+    pub break_reason: BreakReason,
+    pub start_ms: u64,
+    pub end_ms: u64,
+    pub start_utc_ms: i64,
+    pub end_utc_ms: i64,
+    pub source_mask: u8,
+    pub audio_trims: AudioTrimMap,
+    pub config_hash_sha256: [u8; 32],
+    pub tracks: Vec<TrackFragmentData>,
+}
+
+/// Resultado da gravação atômica e verificada de um snapshot temporário de cauda `SaveLast`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WrittenTailSnapshot {
+    pub export_id: i64,
+    pub rel_path: String,
+    pub abs_path: PathBuf,
+    pub size_bytes: u64,
+    pub checksum: String,
+    pub metadata: FragmentPrivateMetadata,
+}
+
+/// Remove com segurança o snapshot temporário de cauda (`exports.tail_snapshot_path`) após o job
+/// alcançar qualquer estado terminal (`local_ready`, `failed`, `cancelled`).
+pub fn remove_tail_snapshot(
+    managed_root: &ManagedBufferRoot,
+    tail_rel_path: &str,
+) -> Result<bool, StoreError> {
+    let abs = managed_root.resolve_safe_rel_path(tail_rel_path)?;
+    let removed = remove_file_with_retry(&abs)?;
+    if let Some(parent) = abs.parent() {
+        let _ = remove_dir_if_empty(parent);
+    }
+    Ok(removed)
 }
 
 /// Remove um arquivo com retentativas curtas contra bloqueios transitórios de antivírus/leitor.

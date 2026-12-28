@@ -223,6 +223,11 @@ pub enum DaemonEvent {
         exe_key: String,
         display_name: String,
     },
+    /// Atalho/CLI `SaveLast`: fixa imediatamente `t_click` no relógio monotônico da sessão (seção 8.2).
+    SaveLastRequested {
+        duration_ms: u64,
+        request_key: String,
+    },
 }
 
 /// Efeitos observáveis emitidos pelo ator (sem I/O bloqueante na máquina de estados).
@@ -292,6 +297,19 @@ pub enum ActorEffect {
     },
     UtcJumpDetected {
         drift_ms: i64,
+    },
+    /// Efeito imediato emitido pelo ator ao receber `SaveLastRequested`: fixa `t_click` em
+    /// 100 ns monotônicos e delimita `[in_ms, out_ms)` para reservar pins e snapshot de cauda.
+    ReserveSaveLast {
+        session_id: u64,
+        run_no: u32,
+        generation: u64,
+        game_name: String,
+        t_click_100ns: i64,
+        in_ms: u64,
+        out_ms: u64,
+        request_key: String,
+        session_paused: bool,
     },
 }
 
@@ -445,6 +463,10 @@ impl DaemonActor {
                 tracked_process_alive,
                 readiness,
             } => self.handle_reconcile(foreground, tracked_process_alive, readiness, &mut effects),
+            DaemonEvent::SaveLastRequested {
+                duration_ms,
+                request_key,
+            } => self.handle_save_last_requested(duration_ms, request_key, &mut effects),
         }
 
         let new_label = self.state.label();
@@ -462,6 +484,56 @@ impl DaemonActor {
         if matches!(self.state, DaemonState::Disarmed) {
             self.rules = build_rules(&self.config);
             self.state = DaemonState::Armed;
+        }
+    }
+
+    fn handle_save_last_requested(
+        &self,
+        duration_ms: u64,
+        request_key: String,
+        effects: &mut Vec<ActorEffect>,
+    ) {
+        if duration_ms == 0 || request_key.trim().is_empty() {
+            return;
+        }
+        match &self.state {
+            DaemonState::Recording(active) => {
+                let t_click_100ns = active
+                    .clock
+                    .relative_100ns(self.clock.now_qpc())
+                    .unwrap_or(0)
+                    .max(0);
+                let out_ms = (hns_to_ms_floor(t_click_100ns).max(1)) as u64;
+                let in_ms = out_ms.saturating_sub(duration_ms);
+                effects.push(ActorEffect::ReserveSaveLast {
+                    session_id: active.session_id,
+                    run_no: active.run_no,
+                    generation: active.generation,
+                    game_name: active.identity.display_name.clone(),
+                    t_click_100ns,
+                    in_ms,
+                    out_ms,
+                    request_key,
+                    session_paused: false,
+                });
+            }
+            DaemonState::Paused(paused) => {
+                let t_click_100ns = paused.paused_at_100ns.max(0);
+                let out_ms = (hns_to_ms_floor(t_click_100ns).max(1)) as u64;
+                let in_ms = out_ms.saturating_sub(duration_ms);
+                effects.push(ActorEffect::ReserveSaveLast {
+                    session_id: paused.session_id,
+                    run_no: paused.run_no,
+                    generation: paused.invalidated_generation,
+                    game_name: paused.identity.display_name.clone(),
+                    t_click_100ns,
+                    in_ms,
+                    out_ms,
+                    request_key,
+                    session_paused: true,
+                });
+            }
+            _ => {}
         }
     }
 

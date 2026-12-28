@@ -184,6 +184,16 @@ impl ExportMode {
             Self::Editing => "editing",
         }
     }
+
+    pub fn from_str(raw: &str) -> Result<Self, StoreError> {
+        match raw {
+            "mixed" => Ok(Self::Mixed),
+            "editing" => Ok(Self::Editing),
+            other => Err(StoreError::InvalidState(format!(
+                "modo de exportação desconhecido: {other}"
+            ))),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -327,6 +337,17 @@ pub struct ExportRecord {
     pub plan_id: Option<String>,
     pub expires_utc_ms: Option<i64>,
     pub tail_snapshot_path: Option<String>,
+}
+
+/// Detalhes completos do resultado/metadados de um job de exportação (B8).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExportOutcomeRecord {
+    pub export: ExportRecord,
+    pub actual_in_ms: Option<u64>,
+    pub actual_out_ms: Option<u64>,
+    pub local_size_bytes: Option<u64>,
+    pub local_checksum: Option<String>,
+    pub error_code: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1022,6 +1043,7 @@ impl StoreIndex {
     }
 
     /// Cria um job `SaveLast` no estado `awaiting_tail` (Revisão 2.1), pinando os segmentos já prontos.
+    /// Idempotente por `request_key`: repetição devolve o registro já existente sem erro de unicidade.
     pub fn create_save_last_export(
         &mut self,
         params: &CreateSaveLastParams,
@@ -1030,6 +1052,10 @@ impl StoreIndex {
             return Err(StoreError::InvalidState(
                 "intervalo SaveLast inválido".to_string(),
             ));
+        }
+
+        if let Some(existing) = self.find_export_by_request_key(&params.request_key)? {
+            return Ok(existing);
         }
 
         let tx = self
@@ -1056,7 +1082,7 @@ impl StoreIndex {
 
         for &seg_id in &params.ready_segment_ids {
             tx.execute(
-                "INSERT INTO export_segments (export_id, segment_id) VALUES (?1, ?2)",
+                "INSERT OR IGNORE INTO export_segments (export_id, segment_id) VALUES (?1, ?2)",
                 params![export_id, seg_id],
             )?;
         }
@@ -1077,6 +1103,32 @@ impl StoreIndex {
             expires_utc_ms: None,
             tail_snapshot_path: params.tail_snapshot_path.clone(),
         })
+    }
+
+    /// Persiste `tail_snapshot_path` ainda no estado `awaiting_tail` (Revisão 2.1), garantindo que
+    /// um crash antes da promoção para `queued` permita validação/promoção íntegra no recovery.
+    pub fn set_export_tail_snapshot(
+        &mut self,
+        export_id: i64,
+        tail_snapshot_path: &str,
+        now_utc_ms: i64,
+    ) -> Result<(), StoreError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let updated = tx.execute(
+            "UPDATE exports
+             SET tail_snapshot_path = ?1, updated_utc_ms = ?2
+             WHERE export_id = ?3 AND state = 'awaiting_tail'",
+            params![tail_snapshot_path, now_utc_ms, export_id],
+        )?;
+        if updated == 0 {
+            return Err(StoreError::InvalidState(format!(
+                "export {export_id} não está em awaiting_tail para anexar snapshot de cauda"
+            )));
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     /// Promove um `SaveLast` (`awaiting_tail -> queued`) quando a cauda foi capturada ou publicada.
@@ -1147,6 +1199,57 @@ impl StoreIndex {
             "UPDATE exports SET state = ?1, error_code = COALESCE(?2, error_code), updated_utc_ms = ?3
              WHERE export_id = ?4",
             params![new_state.as_str(), error_code, now_utc_ms, export_id],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Finaliza um job em `local_ready`, gravando intervalo real ajustado ao IDR, tamanho total e
+    /// checksum SHA-256 do artefato gerado. O trigger `release_terminal_pins` libera todos os pins.
+    pub fn mark_export_local_ready(
+        &mut self,
+        export_id: i64,
+        actual_in_ms: u64,
+        actual_out_ms: u64,
+        local_size_bytes: u64,
+        local_checksum: &str,
+        now_utc_ms: i64,
+    ) -> Result<(), StoreError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let current_str: String = tx
+            .query_row(
+                "SELECT state FROM exports WHERE export_id = ?1",
+                params![export_id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .ok_or_else(|| StoreError::NotFound(format!("export {export_id}")))?;
+        let current = ExportDbState::from_str(&current_str)?;
+        if current.is_terminal() {
+            return Err(StoreError::InvalidState(format!(
+                "proibido finalizar job já terminal ({current_str})"
+            )));
+        }
+
+        tx.execute(
+            "UPDATE exports
+             SET state = 'local_ready',
+                 actual_in_ms = ?1,
+                 actual_out_ms = ?2,
+                 local_size_bytes = ?3,
+                 local_checksum = ?4,
+                 updated_utc_ms = ?5
+             WHERE export_id = ?6",
+            params![
+                actual_in_ms as i64,
+                actual_out_ms as i64,
+                local_size_bytes as i64,
+                local_checksum,
+                now_utc_ms,
+                export_id,
+            ],
         )?;
         tx.commit()?;
         Ok(())
@@ -1257,6 +1360,90 @@ impl StoreIndex {
             })),
             None => Ok(None),
         }
+    }
+
+    pub fn find_export_by_request_key(
+        &self,
+        request_key: &str,
+    ) -> Result<Option<ExportRecord>, StoreError> {
+        let id: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT export_id FROM exports WHERE request_key = ?1",
+                params![request_key],
+                |r| r.get(0),
+            )
+            .optional()?;
+        match id {
+            Some(export_id) => self.get_export(export_id),
+            None => Ok(None),
+        }
+    }
+
+    pub fn get_export_outcome(
+        &self,
+        export_id: i64,
+    ) -> Result<Option<ExportOutcomeRecord>, StoreError> {
+        let Some(export) = self.get_export(export_id)? else {
+            return Ok(None);
+        };
+        let extra: (
+            Option<i64>,
+            Option<i64>,
+            Option<i64>,
+            Option<String>,
+            Option<String>,
+        ) = self.conn.query_row(
+            "SELECT actual_in_ms, actual_out_ms, local_size_bytes, local_checksum, error_code
+             FROM exports WHERE export_id = ?1",
+            params![export_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )?;
+        Ok(Some(ExportOutcomeRecord {
+            export,
+            actual_in_ms: extra.0.map(|v| v as u64),
+            actual_out_ms: extra.1.map(|v| v as u64),
+            local_size_bytes: extra.2.map(|v| v as u64),
+            local_checksum: extra.3,
+            error_code: extra.4,
+        }))
+    }
+
+    pub fn get_export_pinned_segment_ids(&self, export_id: i64) -> Result<Vec<i64>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT es.segment_id
+             FROM export_segments es
+             JOIN segments s ON s.segment_id = es.segment_id
+             WHERE es.export_id = ?1
+             ORDER BY s.seq ASC",
+        )?;
+        let rows = stmt.query_map(params![export_id], |r| r.get::<_, i64>(0))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn list_awaiting_tail_exports_for_session(
+        &self,
+        session_id: i64,
+    ) -> Result<Vec<ExportRecord>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT export_id FROM exports
+             WHERE session_id = ?1 AND state = 'awaiting_tail'
+             ORDER BY export_id ASC",
+        )?;
+        let ids: Vec<i64> = stmt
+            .query_map(params![session_id], |r| r.get::<_, i64>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut out = Vec::with_capacity(ids.len());
+        for id in ids {
+            if let Some(rec) = self.get_export(id)? {
+                out.push(rec);
+            }
+        }
+        Ok(out)
     }
 
     pub fn list_active_pins(&self) -> Result<Vec<(i64, i64)>, StoreError> {

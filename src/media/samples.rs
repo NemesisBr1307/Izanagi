@@ -654,6 +654,100 @@ impl VideoFragmentAssembler {
         Ok(Some(sealed))
     }
 
+    /// Gera um snapshot **não destrutivo** do prefixo aberto em memória até `max_pts_90k`
+    /// para jobs `SaveLast` (`state='awaiting_tail'`), sem aguardar novo IDR de fechamento e sem
+    /// perturbar a gravação contínua do segmento ativo no anel.
+    pub fn snapshot_open_prefix_for_save_last(
+        &self,
+        max_pts_90k: Option<u64>,
+        fallback_end_utc_ms: i64,
+    ) -> Result<Option<SealedVideoSegment>, MediaError> {
+        if self.open_samples.is_empty() {
+            return Ok(None);
+        }
+
+        let selected: Vec<&PendingVideoSample> = self
+            .open_samples
+            .iter()
+            .filter(|s| max_pts_90k.map_or(true, |limit| s.pts_90k <= limit))
+            .collect();
+        if selected.is_empty() {
+            return Ok(None);
+        }
+
+        let first = selected[0];
+        if !first.is_idr || !avcc_contains_idr(&first.avcc_payload)? {
+            return Err(MediaError::InvalidFragment(
+                "primeiro quadro do snapshot SaveLast deve ser IDR válido".to_string(),
+            ));
+        }
+
+        let base_video_pts_90k = first.pts_90k;
+        let start_utc_ms = first.utc_ms;
+        let fallback_dur_90k = u64::from(self.cfg.default_frame_duration_90k());
+
+        let mut samples = Vec::with_capacity(selected.len());
+        let mut total_duration_90k: u64 = 0;
+        let mut last_observed_dur_90k = fallback_dur_90k;
+
+        for idx in 0..selected.len() {
+            let cur = selected[idx];
+            let dur_90k: u64 = if idx + 1 < selected.len() {
+                let delta = selected[idx + 1]
+                    .pts_90k
+                    .checked_sub(cur.pts_90k)
+                    .ok_or(MediaError::Overflow)?;
+                if delta == 0 {
+                    return Err(MediaError::InvalidFragment(
+                        "duração zero entre amostras consecutivas no snapshot SaveLast".to_string(),
+                    ));
+                }
+                last_observed_dur_90k = delta;
+                delta
+            } else {
+                last_observed_dur_90k.max(1)
+            };
+
+            let dur_u32 = u32::try_from(dur_90k).map_err(|_| MediaError::Overflow)?;
+            total_duration_90k = total_duration_90k
+                .checked_add(dur_90k)
+                .ok_or(MediaError::Overflow)?;
+
+            samples.push(FragmentSample {
+                duration: dur_u32,
+                flags: if cur.is_idr {
+                    SAMPLE_FLAG_SYNC_IDR
+                } else {
+                    SAMPLE_FLAG_NON_SYNC
+                },
+                data: cur.avcc_payload.clone(),
+            });
+        }
+
+        let start_ms = pts_90k_to_ms(base_video_pts_90k);
+        let computed_end_ms = pts_90k_to_ms(base_video_pts_90k.saturating_add(total_duration_90k));
+        let end_ms = computed_end_ms.max(start_ms.saturating_add(1));
+        let duration_ms = end_ms.saturating_sub(start_ms) as i64;
+        let end_utc_ms = fallback_end_utc_ms.max(start_utc_ms.saturating_add(duration_ms.max(1)));
+
+        Ok(Some(SealedVideoSegment {
+            seq: self.next_seq,
+            run_no: self.open_run_no,
+            break_reason: self.open_break_reason,
+            start_ms,
+            end_ms,
+            start_utc_ms,
+            end_utc_ms,
+            base_video_pts_90k,
+            total_duration_90k,
+            video_track: TrackFragmentData {
+                track_id: TRACK_ID_VIDEO,
+                base_media_decode_time: base_video_pts_90k,
+                samples,
+            },
+        }))
+    }
+
     fn finalize_open_segment(
         &mut self,
         next_boundary: Option<(u64, i64)>,
@@ -874,6 +968,58 @@ impl AudioFragmentSegmenter {
                         duration: pkt.duration_48k,
                         flags: SAMPLE_FLAG_SYNC_IDR,
                         data: pkt.raw_aac,
+                    })
+                    .collect();
+                tracks.push(TrackFragmentData {
+                    track_id: AUDIO_TRACK_IDS[idx],
+                    base_media_decode_time: base_decode,
+                    samples,
+                });
+            }
+        }
+
+        let audio_trims = AudioTrimMap {
+            game: trims[0],
+            discord: trims[1],
+            mic: trims[2],
+            mix: trims[3],
+        };
+
+        (tracks, audio_trims)
+    }
+
+    /// Snapshot **não destrutivo** das trilhas AAC na fila para o intervalo de um snapshot
+    /// `SaveLast` (`SealedVideoSegment`), sem remover pacotes das filas da gravação contínua.
+    pub fn snapshot_tracks_for_video_segment(
+        &self,
+        sealed: &SealedVideoSegment,
+    ) -> (Vec<TrackFragmentData>, AudioTrimMap) {
+        let video_end_90k = sealed
+            .base_video_pts_90k
+            .saturating_add(sealed.total_duration_90k);
+        let end_pts_48k = pts_90k_to_48k(video_end_90k);
+
+        let mut tracks = Vec::with_capacity(4);
+        let mut trims = [TrackAudioTrim::default(); 4];
+
+        for idx in 0..4 {
+            let taken: Vec<&EncodedAacPacket> = self.queues[idx]
+                .iter()
+                .filter(|pkt| pkt.run_no == sealed.run_no && pkt.pts_48k < end_pts_48k)
+                .collect();
+
+            if let (Some(first), Some(last)) = (taken.first(), taken.last()) {
+                trims[idx] = TrackAudioTrim {
+                    start_samples: first.priming_trim_samples,
+                    end_samples: last.trailing_trim_samples,
+                };
+                let base_decode = first.pts_48k;
+                let samples = taken
+                    .into_iter()
+                    .map(|pkt| FragmentSample {
+                        duration: pkt.duration_48k,
+                        flags: SAMPLE_FLAG_SYNC_IDR,
+                        data: pkt.raw_aac.clone(),
                     })
                     .collect();
                 tracks.push(TrackFragmentData {

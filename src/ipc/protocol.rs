@@ -1,8 +1,21 @@
+use crate::daemon::actor::BreakReason;
 use crate::daemon::clock::{Clock, SystemClock};
-use crate::store::index::{CreateExportPlanParams, ExportMode, ExportRecord, StoreIndex};
+use crate::media::{
+    execute_remux_plan, hex_to_32_bytes, parse_and_verify_fragment_m4s, plan_remux_selection,
+    AudioFragmentSegmenter, AudioTrimMap, MultiRunStrategy, RemuxError, RemuxOutputReport,
+    RemuxSourceFragment, VideoFragmentAssembler,
+};
+use crate::store::index::{
+    CreateExportPlanParams, CreateSaveLastParams, ExportDbState, ExportMode, ExportRecord,
+    SegmentDbState, SegmentRecord, StoreError, StoreIndex,
+};
 use crate::store::retention::{MonotonicPlanRegistry, DEFAULT_PLAN_TTL_MS};
+use crate::store::writer::{
+    remove_tail_snapshot, ManagedBufferRoot, SaveLastTailSnapshotRequest, SegmentWriter,
+};
 use crate::{generate_request_key_hex, generate_uuid_v4, PROTOCOL_VERSION};
 use serde::{Deserialize, Serialize};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -106,6 +119,47 @@ pub enum IpcCommand {
         #[serde(default)]
         upload: bool,
     },
+    /// Planejamento completo B8: inspeciona os segmentos `ready` da sessão, ajusta o início ao
+    /// keyframe IDR anterior ou igual, reserva pins atomicamente e devolve o intervalo real.
+    PlanExport {
+        session_id: i64,
+        game_name: String,
+        in_ms: u64,
+        out_ms: u64,
+        mode: ExportMode,
+        local_path: String,
+        #[serde(default)]
+        strategy: MultiRunStrategy,
+        #[serde(default)]
+        request_key: Option<String>,
+        #[serde(default)]
+        ttl_ms: Option<u64>,
+    },
+    /// Cancela um plano `planning` (via `DELETE`) ou um job `awaiting_tail`/`queued`/`remuxing`
+    /// (transição para `cancelled`, liberando pins e removendo snapshot temporário de cauda).
+    CancelExport {
+        export_id: i64,
+    },
+    /// Inicia um job `SaveLast` persistindo `state='awaiting_tail'` e pinando os segmentos `ready`
+    /// já existentes no intervalo `[in_ms, out_ms)` de forma idempotente por `request_key`.
+    StartSaveLast {
+        session_id: i64,
+        game_name: String,
+        in_ms: u64,
+        out_ms: u64,
+        mode: ExportMode,
+        local_path: String,
+        #[serde(default)]
+        request_key: Option<String>,
+        #[serde(default)]
+        upload: bool,
+    },
+    /// Executa o remux sem recodificação de um job já confirmado (`queued -> remuxing -> local_ready`).
+    ExecuteExport {
+        export_id: i64,
+        #[serde(default)]
+        strategy: MultiRunStrategy,
+    },
     /// Libera um plano `planning` não confirmado via `DELETE` no SQLite (Revisão 2.1).
     ReleasePlan {
         export_id: i64,
@@ -182,9 +236,41 @@ pub enum IpcResponsePayload {
         plan_id: String,
         request_key: String,
     },
+    ExportPlanned {
+        export_id: i64,
+        plan_id: String,
+        request_key: String,
+        requested_in_ms: u64,
+        requested_out_ms: u64,
+        actual_in_ms: u64,
+        actual_out_ms: u64,
+        compacted_pause_ms: u64,
+        run_count: usize,
+        pinned_segment_ids: Vec<i64>,
+        estimated_output_bytes: u64,
+        requires_multi_run_confirmation: bool,
+    },
     ExportPlanConfirmed {
         export_id: i64,
         upload: bool,
+    },
+    ExportCancelled {
+        export_id: i64,
+        deleted_planning_row: bool,
+        tail_snapshot_removed: bool,
+    },
+    SaveLastJobCreated {
+        export_id: i64,
+        request_key: String,
+        pinned_segment_ids: Vec<i64>,
+    },
+    ExportCompleted {
+        export_id: i64,
+        output_paths: Vec<String>,
+        actual_in_ms: u64,
+        actual_out_ms: u64,
+        total_output_bytes: u64,
+        encoder_calls: u64,
     },
     PlanReleased {
         export_id: i64,
@@ -304,7 +390,9 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 
 struct RouterInner {
     store: Option<StoreIndex>,
+    managed_root: Option<ManagedBufferRoot>,
     plans: MonotonicPlanRegistry,
+    clock: Arc<dyn Clock>,
     recording_active: bool,
     ui_open_requests: u64,
     last_save_last_seconds: Option<u32>,
@@ -313,7 +401,7 @@ struct RouterInner {
 }
 
 /// Roteador IPC do daemon: autentica conexões, aplica fronteira de features opcionais
-/// e sincroniza operações de planos `planning` (`DELETE` no SQLite) e controle `allow_exit`.
+/// e sincroniza operações de planos `planning` (`DELETE` no SQLite), remux B8 e `allow_exit`.
 pub struct IpcRouter {
     auth_token: String,
     daemon_pid: u32,
@@ -334,13 +422,26 @@ impl IpcRouter {
             allow_exit,
             inner: Mutex::new(RouterInner {
                 store,
-                plans: MonotonicPlanRegistry::new(clock),
+                managed_root: None,
+                plans: MonotonicPlanRegistry::new(Arc::clone(&clock)),
+                clock,
                 recording_active: false,
                 ui_open_requests: 0,
                 last_save_last_seconds: None,
                 wgc_yellow_border_mandatory: false,
                 capture_diagnostic: None,
             }),
+        }
+    }
+
+    pub fn with_managed_root(self, managed_root: ManagedBufferRoot) -> Self {
+        self.set_managed_root(Some(managed_root));
+        self
+    }
+
+    pub fn set_managed_root(&self, managed_root: Option<ManagedBufferRoot>) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.managed_root = managed_root;
         }
     }
 
@@ -646,6 +747,53 @@ impl IpcRouter {
                     Err(err) => IpcResponse::err(id, map_store_error(err)),
                 }
             }
+            IpcCommand::PlanExport {
+                session_id,
+                game_name,
+                in_ms,
+                out_ms,
+                mode,
+                local_path,
+                strategy,
+                request_key,
+                ttl_ms,
+            } => self.handle_plan_export(
+                id,
+                session_id,
+                game_name,
+                in_ms,
+                out_ms,
+                mode,
+                local_path,
+                strategy,
+                request_key,
+                ttl_ms.unwrap_or(DEFAULT_PLAN_TTL_MS),
+            ),
+            IpcCommand::CancelExport { export_id } => self.handle_cancel_export(id, export_id),
+            IpcCommand::StartSaveLast {
+                session_id,
+                game_name,
+                in_ms,
+                out_ms,
+                mode,
+                local_path,
+                request_key,
+                upload,
+            } => self.handle_start_save_last(
+                id,
+                session_id,
+                game_name,
+                in_ms,
+                out_ms,
+                mode,
+                local_path,
+                request_key,
+                upload,
+            ),
+            IpcCommand::ExecuteExport {
+                export_id,
+                strategy,
+            } => self.handle_execute_export(id, export_id, strategy),
             IpcCommand::ReleasePlan { export_id } => {
                 let mut guard = match self.inner.lock() {
                     Ok(g) => g,
@@ -800,6 +948,390 @@ impl IpcRouter {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn handle_plan_export(
+        &self,
+        id: u64,
+        session_id: i64,
+        game_name: String,
+        in_ms: u64,
+        out_ms: u64,
+        mode: ExportMode,
+        local_path: String,
+        strategy: MultiRunStrategy,
+        explicit_request_key: Option<String>,
+        ttl_ms: u64,
+    ) -> IpcResponse {
+        let plan_id = match generate_uuid_v4() {
+            Ok(v) => v,
+            Err(err) => {
+                return IpcResponse::err(
+                    id,
+                    IpcError::new(
+                        IpcErrorCode::Internal,
+                        format!("falha ao gerar plan_id via BCryptGenRandom: {err}"),
+                    ),
+                )
+            }
+        };
+        let request_key = match explicit_request_key {
+            Some(k) if !k.trim().is_empty() => k,
+            _ => match generate_request_key_hex() {
+                Ok(v) => v,
+                Err(err) => {
+                    return IpcResponse::err(
+                        id,
+                        IpcError::new(
+                            IpcErrorCode::Internal,
+                            format!("falha ao gerar request_key via BCryptGenRandom: {err}"),
+                        ),
+                    )
+                }
+            },
+        };
+
+        let mut guard = match self.inner.lock() {
+            Ok(g) => g,
+            Err(_) => {
+                return IpcResponse::err(
+                    id,
+                    IpcError::new(IpcErrorCode::Internal, "lock do roteador corrompido"),
+                )
+            }
+        };
+        let RouterInner {
+            store,
+            managed_root,
+            plans,
+            ..
+        } = &mut *guard;
+        let Some(index) = store.as_mut() else {
+            return IpcResponse::err(
+                id,
+                IpcError::new(IpcErrorCode::InvalidState, "StoreIndex indisponível"),
+            );
+        };
+        let Some(root) = managed_root.as_ref() else {
+            return IpcResponse::err(
+                id,
+                IpcError::new(
+                    IpcErrorCode::InvalidState,
+                    "ManagedBufferRoot indisponível no roteador IPC",
+                ),
+            );
+        };
+
+        // Purga planos expirados no relógio monotônico antes de planejar (evita colisão em UNIQUE(local_path)).
+        let _ = plans.purge_expired_plans(index);
+
+        let session = match index.get_session(session_id) {
+            Ok(Some(s)) => s,
+            Ok(None) => {
+                return IpcResponse::err(
+                    id,
+                    IpcError::new(
+                        IpcErrorCode::NotFound,
+                        format!("sessão {session_id} não encontrada"),
+                    ),
+                )
+            }
+            Err(err) => return IpcResponse::err(id, map_store_error(err)),
+        };
+
+        let init_abs = match root.resolve_safe_rel_path(&session.init_path) {
+            Ok(p) => p,
+            Err(err) => return IpcResponse::err(id, map_store_error(err)),
+        };
+
+        let ready_segments = match index.list_ready_segments_for_session(session_id) {
+            Ok(s) => s,
+            Err(err) => return IpcResponse::err(id, map_store_error(err)),
+        };
+        let sources = match segments_to_remux_sources(root, &ready_segments) {
+            Ok(s) => s,
+            Err(err) => return IpcResponse::err(id, map_store_error(err)),
+        };
+
+        let prepared = match plan_remux_selection(&init_abs, &sources, in_ms, out_ms, mode, strategy)
+        {
+            Ok(p) => p,
+            Err(err) => return IpcResponse::err(id, map_remux_error(err)),
+        };
+
+        // Idempotência por `request_key` quando um plano idêntico já existe.
+        if let Ok(Some(existing)) = index.find_export_by_request_key(&request_key) {
+            let pinned = index
+                .get_export_pinned_segment_ids(existing.export_id)
+                .unwrap_or_default();
+            return IpcResponse::ok(
+                id,
+                IpcResponsePayload::ExportPlanned {
+                    export_id: existing.export_id,
+                    plan_id: existing.plan_id.unwrap_or(plan_id),
+                    request_key: existing.request_key,
+                    requested_in_ms: in_ms,
+                    requested_out_ms: out_ms,
+                    actual_in_ms: prepared.summary.actual_in_ms,
+                    actual_out_ms: prepared.summary.actual_out_ms,
+                    compacted_pause_ms: prepared.summary.compacted_pause_ms,
+                    run_count: prepared.summary.runs.len(),
+                    pinned_segment_ids: pinned,
+                    estimated_output_bytes: prepared.summary.estimated_output_bytes,
+                    requires_multi_run_confirmation: prepared.summary.runs.len() > 1,
+                },
+            );
+        }
+
+        let pinned_ids = prepared.summary.pinned_segment_ids.clone();
+        let params = CreateExportPlanParams {
+            plan_id: plan_id.clone(),
+            request_key: request_key.clone(),
+            session_id,
+            game_name,
+            in_ms,
+            out_ms,
+            actual_in_ms: Some(prepared.summary.actual_in_ms),
+            actual_out_ms: Some(prepared.summary.actual_out_ms),
+            mode,
+            local_path,
+            segment_ids: pinned_ids.clone(),
+            created_utc_ms: 0,
+            expires_utc_ms: 0,
+        };
+
+        match plans.create_plan(index, params, ttl_ms) {
+            Ok(ExportRecord { export_id, .. }) => IpcResponse::ok(
+                id,
+                IpcResponsePayload::ExportPlanned {
+                    export_id,
+                    plan_id,
+                    request_key,
+                    requested_in_ms: prepared.summary.requested_in_ms,
+                    requested_out_ms: prepared.summary.requested_out_ms,
+                    actual_in_ms: prepared.summary.actual_in_ms,
+                    actual_out_ms: prepared.summary.actual_out_ms,
+                    compacted_pause_ms: prepared.summary.compacted_pause_ms,
+                    run_count: prepared.summary.runs.len(),
+                    pinned_segment_ids: pinned_ids,
+                    estimated_output_bytes: prepared.summary.estimated_output_bytes,
+                    requires_multi_run_confirmation: prepared.summary.runs.len() > 1,
+                },
+            ),
+            Err(err) => IpcResponse::err(id, map_store_error(err)),
+        }
+    }
+
+    fn handle_cancel_export(&self, id: u64, export_id: i64) -> IpcResponse {
+        let mut guard = match self.inner.lock() {
+            Ok(g) => g,
+            Err(_) => {
+                return IpcResponse::err(
+                    id,
+                    IpcError::new(IpcErrorCode::Internal, "lock do roteador corrompido"),
+                )
+            }
+        };
+        let RouterInner {
+            store,
+            managed_root,
+            plans,
+            clock,
+            ..
+        } = &mut *guard;
+        let Some(index) = store.as_mut() else {
+            return IpcResponse::err(
+                id,
+                IpcError::new(IpcErrorCode::InvalidState, "StoreIndex indisponível"),
+            );
+        };
+        let now_utc_ms = clock.now_utc_ms();
+
+        match cancel_export_job(index, plans, managed_root.as_ref(), export_id, now_utc_ms) {
+            Ok((deleted_planning_row, tail_snapshot_removed)) => IpcResponse::ok(
+                id,
+                IpcResponsePayload::ExportCancelled {
+                    export_id,
+                    deleted_planning_row,
+                    tail_snapshot_removed,
+                },
+            ),
+            Err(err) => IpcResponse::err(id, map_store_error(err)),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn handle_start_save_last(
+        &self,
+        id: u64,
+        session_id: i64,
+        game_name: String,
+        in_ms: u64,
+        out_ms: u64,
+        mode: ExportMode,
+        local_path: String,
+        explicit_request_key: Option<String>,
+        upload: bool,
+    ) -> IpcResponse {
+        if upload && !cfg!(feature = "drive") {
+            return IpcResponse::err(
+                id,
+                IpcError::unsupported(
+                    "drive",
+                    "upload em StartSaveLast indisponível sem a feature `drive`",
+                ),
+            );
+        }
+        if out_ms <= in_ms {
+            return IpcResponse::err(
+                id,
+                IpcError::new(
+                    IpcErrorCode::InvalidRequest,
+                    "intervalo de StartSaveLast inválido (out_ms <= in_ms)",
+                ),
+            );
+        }
+        let request_key = match explicit_request_key {
+            Some(k) if !k.trim().is_empty() => k,
+            _ => match generate_request_key_hex() {
+                Ok(v) => v,
+                Err(err) => {
+                    return IpcResponse::err(
+                        id,
+                        IpcError::new(
+                            IpcErrorCode::Internal,
+                            format!("falha ao gerar request_key via BCryptGenRandom: {err}"),
+                        ),
+                    )
+                }
+            },
+        };
+
+        let mut guard = match self.inner.lock() {
+            Ok(g) => g,
+            Err(_) => {
+                return IpcResponse::err(
+                    id,
+                    IpcError::new(IpcErrorCode::Internal, "lock do roteador corrompido"),
+                )
+            }
+        };
+        let RouterInner {
+            store,
+            plans,
+            clock,
+            ..
+        } = &mut *guard;
+        let Some(index) = store.as_mut() else {
+            return IpcResponse::err(
+                id,
+                IpcError::new(IpcErrorCode::InvalidState, "StoreIndex indisponível"),
+            );
+        };
+        let _ = plans.purge_expired_plans(index);
+
+        let ready_segments = match index.list_ready_segments_for_session(session_id) {
+            Ok(s) => s,
+            Err(err) => return IpcResponse::err(id, map_store_error(err)),
+        };
+        // Seleciona todos os segmentos `ready` que intersectam `[in_ms, out_ms)` mais o último
+        // segmento imediatamente anterior ao início caso `in_ms` caia na fronteira de áudio/IDR.
+        let ready_segment_ids = select_ready_segment_ids_for_save_last(&ready_segments, in_ms, out_ms);
+        let now_utc_ms = clock.now_utc_ms();
+
+        let params = CreateSaveLastParams {
+            request_key: request_key.clone(),
+            session_id,
+            game_name,
+            in_ms,
+            out_ms,
+            mode,
+            local_path,
+            created_utc_ms: now_utc_ms,
+            ready_segment_ids,
+            tail_snapshot_path: None,
+        };
+
+        match index.create_save_last_export(&params) {
+            Ok(rec) => {
+                let pinned = index
+                    .get_export_pinned_segment_ids(rec.export_id)
+                    .unwrap_or_default();
+                guard.last_save_last_seconds =
+                    Some(((out_ms.saturating_sub(in_ms)).div_ceil(1_000)).max(1) as u32);
+                IpcResponse::ok(
+                    id,
+                    IpcResponsePayload::SaveLastJobCreated {
+                        export_id: rec.export_id,
+                        request_key: rec.request_key,
+                        pinned_segment_ids: pinned,
+                    },
+                )
+            }
+            Err(err) => IpcResponse::err(id, map_store_error(err)),
+        }
+    }
+
+    fn handle_execute_export(
+        &self,
+        id: u64,
+        export_id: i64,
+        strategy: MultiRunStrategy,
+    ) -> IpcResponse {
+        let mut guard = match self.inner.lock() {
+            Ok(g) => g,
+            Err(_) => {
+                return IpcResponse::err(
+                    id,
+                    IpcError::new(IpcErrorCode::Internal, "lock do roteador corrompido"),
+                )
+            }
+        };
+        let RouterInner {
+            store,
+            managed_root,
+            clock,
+            ..
+        } = &mut *guard;
+        let Some(index) = store.as_mut() else {
+            return IpcResponse::err(
+                id,
+                IpcError::new(IpcErrorCode::InvalidState, "StoreIndex indisponível"),
+            );
+        };
+        let Some(root) = managed_root.as_ref() else {
+            return IpcResponse::err(
+                id,
+                IpcError::new(
+                    IpcErrorCode::InvalidState,
+                    "ManagedBufferRoot indisponível no roteador IPC",
+                ),
+            );
+        };
+        let now_utc_ms = clock.now_utc_ms();
+
+        match execute_queued_export_job(index, root, export_id, strategy, None, now_utc_ms) {
+            Ok(report) => {
+                let total_output_bytes: u64 = report.files.iter().map(|a| a.size_bytes).sum();
+                IpcResponse::ok(
+                    id,
+                    IpcResponsePayload::ExportCompleted {
+                        export_id,
+                        output_paths: report
+                            .files
+                            .iter()
+                            .map(|a| a.path.to_string_lossy().to_string())
+                            .collect(),
+                        actual_in_ms: report.actual_in_ms,
+                        actual_out_ms: report.actual_out_ms,
+                        total_output_bytes,
+                        encoder_calls: u64::from(report.encoder_calls),
+                    },
+                )
+            }
+            Err(err) => IpcResponse::err(id, map_remux_error(err)),
+        }
+    }
+
     fn handle_voice(&self, id: u64, action: String) -> IpcResponse {
         #[cfg(not(feature = "discord-rpc"))]
         {
@@ -908,12 +1440,390 @@ impl IpcRouter {
     }
 }
 
-fn map_store_error(err: crate::store::index::StoreError) -> IpcError {
-    use crate::store::index::StoreError;
+/// Captura a cauda do segmento ativo em memória (até `max_video_pts_90k`) em um snapshot temporário
+/// privado por job (`<= 32 MiB`), persiste `tail_snapshot_path` ainda em `state='awaiting_tail'`
+/// (seguro contra crash — nunca produz clipe truncado silenciosamente) e promove para `queued`.
+#[allow(clippy::too_many_arguments)]
+pub fn finalize_save_last_with_open_tail(
+    writer: &SegmentWriter,
+    index: &mut StoreIndex,
+    managed_root: &ManagedBufferRoot,
+    export_id: i64,
+    video_assembler: &VideoFragmentAssembler,
+    audio_segmenter: &AudioFragmentSegmenter,
+    max_video_pts_90k: Option<u64>,
+    source_mask: u8,
+    now_utc_ms: i64,
+) -> Result<Option<String>, StoreError> {
+    let export = index
+        .get_export(export_id)?
+        .ok_or_else(|| StoreError::NotFound(format!("export {export_id}")))?;
+    if export.state != ExportDbState::AwaitingTail {
+        return Err(StoreError::InvalidState(format!(
+            "export {export_id} não está em awaiting_tail (atual: {})",
+            export.state.as_str()
+        )));
+    }
+    let session_id = export.session_id.ok_or_else(|| {
+        StoreError::InvalidState(format!("export {export_id} sem session_id associado"))
+    })?;
+    let session = index
+        .get_session(session_id)?
+        .ok_or_else(|| StoreError::NotFound(format!("sessão {session_id}")))?;
+    let config_hash_sha256 = hex_to_32_bytes(&session.config_hash)?;
+
+    let sealed_opt =
+        video_assembler.snapshot_open_prefix_for_save_last(max_video_pts_90k, now_utc_ms)?;
+
+    if let Some(sealed) = sealed_opt {
+        let (audio_tracks, audio_trims) = audio_segmenter.snapshot_tracks_for_video_segment(&sealed);
+        let mut tracks = Vec::with_capacity(1 + audio_tracks.len());
+        tracks.push(sealed.video_track);
+        tracks.extend(audio_tracks);
+
+        let snap_req = SaveLastTailSnapshotRequest {
+            export_id,
+            session_id,
+            seq: sealed.seq,
+            run_no: sealed.run_no,
+            break_reason: sealed.break_reason,
+            start_ms: sealed.start_ms,
+            end_ms: sealed.end_ms,
+            start_utc_ms: sealed.start_utc_ms,
+            end_utc_ms: sealed.end_utc_ms,
+            source_mask,
+            audio_trims,
+            config_hash_sha256,
+            tracks,
+        };
+
+        let written = match writer.write_save_last_tail_snapshot(managed_root, &snap_req) {
+            Ok(w) => w,
+            Err(err) => {
+                // Limite de 32 MiB ou falha de E/S: nunca produz clipe truncado silenciosamente.
+                let code = match &err {
+                    StoreError::FragmentTooLarge { .. } => "tail_snapshot_exceeds_32mib",
+                    _ => "tail_snapshot_write_failed",
+                };
+                let _ = index.transition_export_state(
+                    export_id,
+                    ExportDbState::Failed,
+                    now_utc_ms,
+                    Some(code),
+                );
+                return Err(err);
+            }
+        };
+
+        // 1) Persiste `tail_snapshot_path` ainda em `awaiting_tail` (durável para crash recovery).
+        index.set_export_tail_snapshot(export_id, &written.rel_path, now_utc_ms)?;
+        // 2) Promove `awaiting_tail -> queued`.
+        index.promote_awaiting_tail_to_queued(export_id, Some(&written.rel_path), &[], now_utc_ms)?;
+        return Ok(Some(written.rel_path));
+    }
+
+    // Sem amostras abertas em memória (ex.: sessão pausada ou logo após rotação): só promove se
+    // houver ao menos um segmento `ready` já pinado, nunca truncando silenciosamente.
+    let pinned = index.get_export_pinned_segment_ids(export_id)?;
+    if pinned.is_empty() {
+        let _ = index.transition_export_state(
+            export_id,
+            ExportDbState::Failed,
+            now_utc_ms,
+            Some("save_last_no_media"),
+        );
+        return Err(StoreError::Expired(
+            "SaveLast sem segmentos prontos nem cauda ativa".to_string(),
+        ));
+    }
+    index.promote_awaiting_tail_to_queued(export_id, None, &[], now_utc_ms)?;
+    Ok(None)
+}
+
+/// Cancela um plano ou job de exportação:
+/// - Se `state='planning'`, executa `DELETE` via `MonotonicPlanRegistry` (liberando pins e `UNIQUE(local_path)`).
+/// - Caso contrário (`awaiting_tail`/`queued`/`remuxing`), transita para `cancelled` (trigger libera pins)
+///   e remove `tail_snapshot_path` se presente.
+pub fn cancel_export_job(
+    index: &mut StoreIndex,
+    plans: &mut MonotonicPlanRegistry,
+    managed_root: Option<&ManagedBufferRoot>,
+    export_id: i64,
+    now_utc_ms: i64,
+) -> Result<(bool, bool), StoreError> {
+    let Some(export) = index.get_export(export_id)? else {
+        return Err(StoreError::NotFound(format!("export {export_id}")));
+    };
+
+    if export.state == ExportDbState::Planning {
+        let deleted = plans.cancel_plan(index, export_id)?;
+        return Ok((deleted, false));
+    }
+
+    index.transition_export_state(
+        export_id,
+        ExportDbState::Cancelled,
+        now_utc_ms,
+        Some("cancelled_by_user"),
+    )?;
+
+    let mut tail_removed = false;
+    if let (Some(root), Some(tail_rel)) = (managed_root, export.tail_snapshot_path.as_deref()) {
+        tail_removed = remove_tail_snapshot(root, tail_rel).unwrap_or(false);
+    }
+
+    Ok((false, tail_removed))
+}
+
+/// Executa o ciclo completo de remux de um job confirmado (`queued -> remuxing -> local_ready`),
+/// suportando cancelamento via `AtomicBool`, deduplicando snapshot de cauda caso o segmento normal
+/// já tenha sido pinado, limpando `tail_snapshot_path` e liberando pins em todo estado terminal.
+pub fn execute_queued_export_job(
+    index: &mut StoreIndex,
+    managed_root: &ManagedBufferRoot,
+    export_id: i64,
+    strategy: MultiRunStrategy,
+    cancel_flag: Option<&AtomicBool>,
+    now_utc_ms: i64,
+) -> Result<RemuxOutputReport, RemuxError> {
+    let export = index
+        .get_export(export_id)
+        .map_err(|e| RemuxError::Io(e.to_string()))?
+        .ok_or_else(|| RemuxError::InvalidRange(format!("export {export_id} não encontrado")))?;
+
+    if export.state != ExportDbState::Queued {
+        return Err(RemuxError::InvalidRange(format!(
+            "export {export_id} deve estar em queued para remux (estado atual: {})",
+            export.state.as_str()
+        )));
+    }
+    let session_id = export.session_id.ok_or_else(|| {
+        RemuxError::InvalidRange(format!("export {export_id} sem session_id associado"))
+    })?;
+    let mode = ExportMode::from_str(&export.mode)
+        .map_err(|e| RemuxError::InvalidRange(e.to_string()))?;
+
+    index
+        .transition_export_state(export_id, ExportDbState::Remuxing, now_utc_ms, None)
+        .map_err(|e| RemuxError::Io(e.to_string()))?;
+
+    let run_result = (|| -> Result<RemuxOutputReport, RemuxError> {
+        let session = index
+            .get_session(session_id)
+            .map_err(|e| RemuxError::Io(e.to_string()))?
+            .ok_or_else(|| RemuxError::Expired(format!("sessão {session_id} ausente")))?;
+        let init_abs = managed_root
+            .resolve_safe_rel_path(&session.init_path)
+            .map_err(|e| RemuxError::Io(e.to_string()))?;
+
+        let pinned_ids = index
+            .get_export_pinned_segment_ids(export_id)
+            .map_err(|e| RemuxError::Io(e.to_string()))?;
+
+        let mut pinned_records = Vec::with_capacity(pinned_ids.len());
+        let mut pinned_seqs = std::collections::BTreeSet::new();
+        for seg_id in pinned_ids {
+            let seg = index
+                .get_segment(seg_id)
+                .map_err(|e| RemuxError::Io(e.to_string()))?
+                .ok_or_else(|| RemuxError::Expired(format!("segmento pinado {seg_id} ausente")))?;
+            if seg.state != SegmentDbState::Ready {
+                return Err(RemuxError::Expired(format!(
+                    "segmento pinado {seg_id} não está pronto ({})",
+                    seg.state.as_str()
+                )));
+            }
+            pinned_seqs.insert(seg.seq);
+            pinned_records.push(seg);
+        }
+
+        let mut sources = segments_to_remux_sources(managed_root, &pinned_records)
+            .map_err(|e| RemuxError::Io(e.to_string()))?;
+
+        // Inclui o snapshot temporário de cauda (`SaveLast`) validando integridade e evitando
+        // duplicação caso o mesmo `seq` já tenha sido publicado e pinado como segmento normal.
+        if let Some(tail_rel) = export.tail_snapshot_path.as_deref() {
+            let tail_abs = managed_root
+                .resolve_safe_rel_path(tail_rel)
+                .map_err(|e| RemuxError::Io(e.to_string()))?;
+            let tail_bytes = std::fs::read(&tail_abs)?;
+            let verified = parse_and_verify_fragment_m4s(&tail_bytes)?;
+            let expected_hash = hex_to_32_bytes(&session.config_hash)?;
+            if verified.metadata.session_id != session_id as u64
+                || verified.metadata.config_hash_sha256 != expected_hash
+            {
+                return Err(RemuxError::InvalidRange(
+                    "snapshot de cauda incompatível com a sessão".to_string(),
+                ));
+            }
+            if !pinned_seqs.contains(&verified.metadata.seq) {
+                sources.push(RemuxSourceFragment {
+                    segment_id: None,
+                    seq: verified.metadata.seq,
+                    run_no: verified.metadata.run_no,
+                    break_reason: verified.metadata.break_reason,
+                    start_ms: verified.metadata.start_ms,
+                    end_ms: verified.metadata.end_ms,
+                    audio_trims: verified.metadata.audio_trims,
+                    path: tail_abs,
+                    is_tail_snapshot: true,
+                });
+            }
+        }
+
+        let plan = plan_remux_selection(
+            &init_abs,
+            &sources,
+            export.in_ms,
+            export.out_ms,
+            mode,
+            strategy,
+        )?;
+        execute_remux_plan(&plan, Path::new(&export.local_path), cancel_flag)
+    })();
+
+    // Limpeza garantida do snapshot temporário de cauda ao atingir qualquer estado terminal.
+    let cleanup_tail = |root: &ManagedBufferRoot, tail: &Option<String>| {
+        if let Some(rel) = tail.as_deref() {
+            let _ = remove_tail_snapshot(root, rel);
+        }
+    };
+
+    match run_result {
+        Ok(report) => {
+            let primary_checksum = report
+                .files
+                .first()
+                .map(|a| a.sha256_hex.as_str())
+                .unwrap_or("");
+            let total_output_bytes: u64 = report.files.iter().map(|a| a.size_bytes).sum();
+            index
+                .mark_export_local_ready(
+                    export_id,
+                    report.actual_in_ms,
+                    report.actual_out_ms,
+                    total_output_bytes,
+                    primary_checksum,
+                    now_utc_ms,
+                )
+                .map_err(|e| RemuxError::Io(e.to_string()))?;
+            cleanup_tail(managed_root, &export.tail_snapshot_path);
+            Ok(report)
+        }
+        Err(RemuxError::Cancelled) => {
+            let _ = index.transition_export_state(
+                export_id,
+                ExportDbState::Cancelled,
+                now_utc_ms,
+                Some("cancelled"),
+            );
+            cleanup_tail(managed_root, &export.tail_snapshot_path);
+            Err(RemuxError::Cancelled)
+        }
+        Err(err) => {
+            let code = match &err {
+                RemuxError::Expired(_) => "expired",
+                RemuxError::IncompatibleMultiRun(_) => "incompatible_multi_run",
+                RemuxError::OutputAlreadyExists(_) => "output_exists",
+                RemuxError::InvalidRange(_) => "invalid_range",
+                _ => "remux_failed",
+            };
+            let _ = index.transition_export_state(
+                export_id,
+                ExportDbState::Failed,
+                now_utc_ms,
+                Some(code),
+            );
+            cleanup_tail(managed_root, &export.tail_snapshot_path);
+            Err(err)
+        }
+    }
+}
+
+fn select_ready_segment_ids_for_save_last(
+    ready_segments: &[SegmentRecord],
+    in_ms: u64,
+    out_ms: u64,
+) -> Vec<i64> {
+    let mut selected = Vec::new();
+    let mut first_intersecting_idx: Option<usize> = None;
+
+    for (idx, seg) in ready_segments.iter().enumerate() {
+        if seg.end_ms > in_ms && seg.start_ms < out_ms {
+            if first_intersecting_idx.is_none() {
+                first_intersecting_idx = Some(idx);
+            }
+            selected.push(seg.segment_id);
+        }
+    }
+
+    // Inclui também o segmento imediatamente anterior do mesmo `run_no` para cobrir qualquer
+    // unidade AAC ou IDR de abertura na fronteira esquerda de `in_ms`.
+    if let Some(first_idx) = first_intersecting_idx {
+        if first_idx > 0 {
+            let prev = &ready_segments[first_idx - 1];
+            let first = &ready_segments[first_idx];
+            if prev.run_no == first.run_no && !selected.contains(&prev.segment_id) {
+                selected.insert(0, prev.segment_id);
+            }
+        }
+    }
+    selected
+}
+
+fn segments_to_remux_sources(
+    managed_root: &ManagedBufferRoot,
+    segments: &[SegmentRecord],
+) -> Result<Vec<RemuxSourceFragment>, StoreError> {
+    let mut out = Vec::with_capacity(segments.len());
+    for seg in segments {
+        let abs = managed_root.resolve_safe_rel_path(&seg.rel_path)?;
+        let audio_trims = match seg.audio_trim_json.as_deref() {
+            Some(raw) => AudioTrimMap::from_json(raw)?,
+            None => AudioTrimMap::default(),
+        };
+        let break_reason = match seg.break_reason.as_str() {
+            "initial" => BreakReason::Initial,
+            "focus" => BreakReason::Focus,
+            "loss" => BreakReason::Loss,
+            "device" => BreakReason::Device,
+            other => {
+                return Err(StoreError::InvalidState(format!(
+                    "break_reason desconhecido: {other}"
+                )))
+            }
+        };
+        out.push(RemuxSourceFragment {
+            segment_id: Some(seg.segment_id),
+            seq: seg.seq,
+            run_no: seg.run_no,
+            break_reason,
+            start_ms: seg.start_ms,
+            end_ms: seg.end_ms,
+            audio_trims,
+            path: abs,
+            is_tail_snapshot: false,
+        });
+    }
+    Ok(out)
+}
+
+fn map_store_error(err: StoreError) -> IpcError {
     match err {
         StoreError::NotFound(m) => IpcError::new(IpcErrorCode::NotFound, m),
         StoreError::Expired(m) => IpcError::new(IpcErrorCode::Expired, m),
         StoreError::InvalidState(m) => IpcError::new(IpcErrorCode::InvalidState, m),
+        other => IpcError::new(IpcErrorCode::Internal, other.to_string()),
+    }
+}
+
+fn map_remux_error(err: RemuxError) -> IpcError {
+    match err {
+        RemuxError::Expired(m) => IpcError::new(IpcErrorCode::Expired, m),
+        RemuxError::InvalidRange(m) => IpcError::new(IpcErrorCode::InvalidRequest, m),
+        RemuxError::IncompatibleMultiRun(m) => IpcError::new(IpcErrorCode::InvalidState, m),
+        RemuxError::OutputAlreadyExists(m) => IpcError::new(IpcErrorCode::InvalidState, m),
+        RemuxError::Cancelled => IpcError::new(IpcErrorCode::InvalidState, err.to_string()),
         other => IpcError::new(IpcErrorCode::Internal, other.to_string()),
     }
 }

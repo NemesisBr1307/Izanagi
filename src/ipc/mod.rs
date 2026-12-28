@@ -7,7 +7,8 @@ pub use pipe::{
     SpawnedUiProcess, UiSpawnArgs, MIN_PIPE_INSTANCES,
 };
 pub use protocol::{
-    decode_frame, encode_frame, DaemonStatusSnapshot, IpcCommand, IpcEnvelope, IpcError,
+    cancel_export_job, decode_frame, encode_frame, execute_queued_export_job,
+    finalize_save_last_with_open_tail, DaemonStatusSnapshot, IpcCommand, IpcEnvelope, IpcError,
     IpcErrorCode, IpcResponse, IpcResponsePayload, IpcRouter, IpcSessionState, OptionalService,
     MAX_IPC_FRAME_BYTES,
 };
