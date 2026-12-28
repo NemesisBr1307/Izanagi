@@ -1,6 +1,8 @@
 pub mod actor;
 pub mod clock;
 pub mod config;
+pub mod shortcuts;
+pub mod tray;
 
 pub use actor::{
     ActiveSession, ActorEffect, BreakReason, CandidateTarget, CaptureReadiness, DaemonActor,
@@ -19,3 +21,198 @@ pub use config::{
     DEFAULT_PAUSE_RESOURCE_RELEASE_MS, DEFAULT_RECONCILE_INTERVAL_MS, DEFAULT_RETENTION_SECS,
     DEFAULT_STABILITY_MS, DEFAULT_THUMBNAIL_INTERVAL_SECS, DEFAULT_VIDEO_BITRATE_BPS, GB_DECIMAL,
 };
+pub use shortcuts::{
+    GlobalShortcutManager, ShortcutAction, ShortcutBinding, ShortcutError, ShortcutEvent,
+    ShortcutModifiers, ShortcutRegistrationOutcome,
+};
+pub use tray::{
+    build_izanagi_tray_icon, SystemTrayHost, TrayAction, TrayError, TrayState,
+    DEFAULT_TRAY_SAVE_LAST_SECONDS,
+};
+
+use crate::ipc::pipe::{
+    allow_set_foreground_for_pid, default_pipe_name, spawn_ui_process_isolated, NamedPipeServer,
+    NamedPipeServerConfig, UiSpawnArgs, MIN_PIPE_INSTANCES,
+};
+use crate::ipc::protocol::IpcRouter;
+use crate::store::index::StoreIndex;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+#[derive(Debug, Clone)]
+pub struct DaemonRunConfig {
+    pub pipe_name: String,
+    pub auth_token: String,
+    pub pipe_instances: u32,
+    pub db_path: Option<PathBuf>,
+    pub save_last_seconds: u32,
+    pub enable_tray: bool,
+    pub enable_shortcuts: bool,
+}
+
+impl DaemonRunConfig {
+    pub fn default_with_token(auth_token: String) -> Self {
+        Self {
+            pipe_name: default_pipe_name(),
+            auth_token,
+            pipe_instances: MIN_PIPE_INSTANCES.max(4),
+            db_path: None,
+            save_last_seconds: DEFAULT_TRAY_SAVE_LAST_SECONDS,
+            enable_tray: true,
+            enable_shortcuts: true,
+        }
+    }
+}
+
+/// Ciclo residente do processo `--daemon`: sobe servidor Named Pipe overlapped (`>= 2` instâncias),
+/// ícone na bandeja Win32 com guarda `allow_exit`, thread dedicada de atalhos globais (`MOD_NOREPEAT`)
+/// e spawn isolado do processo `--ui` via `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`.
+pub fn run_daemon(config: DaemonRunConfig) -> Result<(), String> {
+    let store = match &config.db_path {
+        Some(path) => Some(
+            StoreIndex::open(path)
+                .map_err(|e| format!("falha ao abrir índice SQLite {}: {e}", path.display()))?,
+        ),
+        None => Some(
+            StoreIndex::open_in_memory()
+                .map_err(|e| format!("falha ao abrir índice SQLite em memória: {e}"))?,
+        ),
+    };
+
+    let tray_state = TrayState::new(config.save_last_seconds);
+    let allow_exit = tray_state.allow_exit_flag();
+    let router = Arc::new(IpcRouter::with_system_clock(
+        config.auth_token.clone(),
+        store,
+        allow_exit,
+    ));
+
+    let pipe_cfg = NamedPipeServerConfig::new(
+        config.pipe_name.clone(),
+        config.pipe_instances.max(MIN_PIPE_INSTANCES),
+    )
+    .map_err(|e| e.to_string())?;
+    let server = NamedPipeServer::start(pipe_cfg, Arc::clone(&router))
+        .map_err(|e| format!("falha ao iniciar Named Pipe IPC: {e}"))?;
+
+    let tray_host = if config.enable_tray {
+        Some(
+            SystemTrayHost::create(tray_state.clone())
+                .map_err(|e| format!("falha ao criar bandeja Win32: {e}"))?,
+        )
+    } else {
+        None
+    };
+
+    let shortcuts = if config.enable_shortcuts {
+        match GlobalShortcutManager::start(ShortcutBinding::default_mvp_bindings()) {
+            Ok(mgr) => Some(mgr),
+            Err(err) => {
+                eprintln!("Aviso: atalhos globais indisponíveis: {err}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    let mut observed_ui_requests = router.ui_open_requests();
+    let mut active_ui_child = None;
+
+    let mut spawn_ui = |active_child: &mut Option<crate::ipc::pipe::SpawnedUiProcess>| {
+        if let Some(child) = active_child.as_ref() {
+            if let Ok(false) = child.wait(Duration::from_millis(0)) {
+                let _ = allow_set_foreground_for_pid(child.pid());
+                return;
+            }
+        }
+        if let Ok(exe) = std::env::current_exe() {
+            let spawn_args = UiSpawnArgs {
+                executable: exe,
+                pipe_name: config.pipe_name.clone(),
+                auth_token: config.auth_token.clone(),
+                daemon_pid: router.daemon_pid(),
+                extra_args: Vec::new(),
+            };
+            match spawn_ui_process_isolated(&spawn_args) {
+                Ok(child) => {
+                    let _ = allow_set_foreground_for_pid(child.pid());
+                    *active_child = Some(child);
+                }
+                Err(err) => {
+                    eprintln!("Falha ao iniciar processo --ui isolado: {err}");
+                }
+            }
+        }
+    };
+
+    while !tray_state.can_terminate_daemon() {
+        pump_win32_messages();
+
+        if let Some(host) = &tray_host {
+            for action in host.poll_actions() {
+                match action {
+                    TrayAction::OpenUi => spawn_ui(&mut active_ui_child),
+                    TrayAction::ToggleRecording => {
+                        router.set_recording_active(tray_state.is_recording());
+                    }
+                    TrayAction::SaveLast(secs) => {
+                        router.record_save_last_local(secs);
+                    }
+                    TrayAction::Exit => {}
+                }
+            }
+        }
+
+        if let Some(mgr) = &shortcuts {
+            for ev in mgr.poll_events() {
+                match ev.action {
+                    ShortcutAction::OpenUi => spawn_ui(&mut active_ui_child),
+                    ShortcutAction::ToggleRecording => {
+                        let active = router.toggle_recording_local();
+                        tray_state.set_recording(active);
+                        if let Some(host) = &tray_host {
+                            host.sync_menu_labels();
+                        }
+                    }
+                    ShortcutAction::SaveLast => {
+                        router.record_save_last_local(tray_state.save_last_seconds());
+                    }
+                }
+            }
+        }
+
+        let current_ui_requests = router.ui_open_requests();
+        if current_ui_requests > observed_ui_requests {
+            observed_ui_requests = current_ui_requests;
+            spawn_ui(&mut active_ui_child);
+        }
+
+        std::thread::sleep(Duration::from_millis(25));
+    }
+
+    if let Some(mgr) = shortcuts {
+        mgr.shutdown();
+    }
+    server.shutdown();
+    Ok(())
+}
+
+#[cfg(windows)]
+fn pump_win32_messages() {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        DispatchMessageW, PeekMessageW, TranslateMessage, MSG, PM_REMOVE,
+    };
+
+    let mut msg = MSG::default();
+    unsafe {
+        while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn pump_win32_messages() {}

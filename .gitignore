@@ -6,3 +6,8 @@ coverage/
 *.log
 .env*
 !.env.example
+
+# Servidor mínimo local apenas para o painel de preview do ambiente (fora do Git)
+package.json
+package-lock.json
+.preview-server.mjs

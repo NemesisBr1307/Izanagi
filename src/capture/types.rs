@@ -114,6 +114,90 @@ pub struct VideoEncoderInfo {
     pub codec: String,
 }
 
+/// Mensagem diagnóstica canônica exibida quando a janela bloqueia captura (DRM / anti-cheat / afinidade).
+pub const WINDOW_UNAVAILABLE_DIAGNOSTIC: &str = "Janela indisponível";
+
+/// Constantes brutas de `GetWindowDisplayAffinity` (Win32 `WinUser.h`).
+pub const WDA_NONE_RAW: u32 = 0x0000_0000;
+pub const WDA_MONITOR_RAW: u32 = 0x0000_0001;
+pub const WDA_EXCLUDEFROMCAPTURE_RAW: u32 = 0x0000_0011;
+
+/// Build mínima do Windows onde `GraphicsCaptureSession::SetIsBorderRequired(false)` existe.
+/// Em builds consumer do Windows 10 (`< 20348`), a borda amarela do WGC é obrigatória.
+pub const WINDOWS_10_YELLOW_BORDER_MIN_BUILD: u32 = 20_348;
+
+/// Retorna `true` quando a versão do Windows impõe obrigatoriamente a borda amarela do WGC
+/// (Windows 10 consumer builds `< 20348`, onde `SetIsBorderRequired(false)` não é suportado).
+pub const fn is_wgc_yellow_border_mandatory(major: u32, build: u32) -> bool {
+    major == 10 && build > 0 && build < WINDOWS_10_YELLOW_BORDER_MIN_BUILD
+}
+
+/// Classificação da afinidade de exibição de uma janela (`GetWindowDisplayAffinity`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WindowDisplayAffinityKind {
+    None,
+    MonitorOnly,
+    ExcludeFromCapture,
+    Unknown(u32),
+}
+
+impl WindowDisplayAffinityKind {
+    pub const fn from_raw(raw: u32) -> Self {
+        match raw {
+            WDA_NONE_RAW => Self::None,
+            WDA_MONITOR_RAW => Self::MonitorOnly,
+            WDA_EXCLUDEFROMCAPTURE_RAW => Self::ExcludeFromCapture,
+            other => Self::Unknown(other),
+        }
+    }
+
+    /// Qualquer afinidade diferente de `WDA_NONE` indica conteúdo protegido / captura bloqueada.
+    pub const fn is_capture_blocked(self) -> bool {
+        !matches!(self, Self::None)
+    }
+}
+
+/// Causa detectada pelo subsistema de captura para pausar a sessão ativa sem sobrescrever o anel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum CapturePauseTrigger {
+    /// Janela congelada (`IsHungAppWindow == true`) e sem novos quadros `FrameArrived` além da tolerância.
+    HungWindowTimeout { elapsed_ms: u64, tolerance_ms: u64 },
+    /// Afinidade de exibição bloqueando captura (`WDA_MONITOR` ou `WDA_EXCLUDEFROMCAPTURE`).
+    ProtectedDisplayAffinity { affinity: WindowDisplayAffinityKind },
+    /// Anti-cheat / DWM retornando quadros iniciais 100% zerados silenciosamente sem erro WinRT.
+    SilentZeroFrames { consecutive_zero_frames: u32 },
+    /// Janela alvo fechada ou destruída durante a captura.
+    WindowClosed,
+}
+
+impl CapturePauseTrigger {
+    pub const fn diagnostic_message(self) -> Option<&'static str> {
+        match self {
+            Self::ProtectedDisplayAffinity { .. } | Self::SilentZeroFrames { .. } => {
+                Some(WINDOW_UNAVAILABLE_DIAGNOSTIC)
+            }
+            Self::HungWindowTimeout { .. } | Self::WindowClosed => None,
+        }
+    }
+}
+
+/// Metadados de um quadro de vídeo capturado via WGC e convertido para NV12 em memória de vídeo (GPU).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CapturedFrameMeta {
+    pub frame_index: u64,
+    pub system_relative_time_100ns: i64,
+    pub source_texture_width: u32,
+    pub source_texture_height: u32,
+    pub content_width: u32,
+    pub content_height: u32,
+    pub crop_rect: CropRect,
+    pub output_width: u32,
+    pub output_height: u32,
+    pub resized_since_prev: bool,
+}
+
 /// Estado real verificado em execução para um subsistema do sistema operacional.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
@@ -127,7 +211,9 @@ pub enum CapabilityProbeStatus {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Capabilities {
     pub platform: String,
+    pub windows_build_number: Option<u32>,
     pub wgc_window_capture: CapabilityProbeStatus,
+    pub wgc_yellow_border_mandatory: bool,
     pub d3d11_video_processor: CapabilityProbeStatus,
     pub media_foundation: CapabilityProbeStatus,
     pub h264_hardware_encoders: Vec<VideoEncoderInfo>,
@@ -144,6 +230,8 @@ pub struct Capabilities {
 pub enum CaptureError {
     UnsupportedPlatform,
     WgcUnavailable(String),
+    ProtectedWindow(String),
+    VideoProcessorError(String),
     MediaFoundationUnavailable(String),
     AudioLoopbackUnavailable(String),
     CryptoRngFailed(String),
@@ -156,6 +244,12 @@ impl fmt::Display for CaptureError {
                 write!(f, "plataforma não suportada (requer Windows 10/11 x64)")
             }
             Self::WgcUnavailable(msg) => write!(f, "WGC indisponível: {msg}"),
+            Self::ProtectedWindow(msg) => {
+                write!(f, "{WINDOW_UNAVAILABLE_DIAGNOSTIC}: {msg}")
+            }
+            Self::VideoProcessorError(msg) => {
+                write!(f, "falha no D3D11 Video Processor: {msg}")
+            }
             Self::MediaFoundationUnavailable(msg) => {
                 write!(f, "Media Foundation indisponível: {msg}")
             }

@@ -1,5 +1,6 @@
 pub mod fragment;
 pub mod init;
+pub mod samples;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -163,4 +164,13 @@ pub use fragment::{
 pub use init::{
     build_init_segment, default_synthetic_aac_asc, default_synthetic_h264_sps_pps,
     validate_init_segment, InitSegmentConfig, ParsedInitInfo,
+};
+pub use samples::{
+    annex_b_to_avcc, avcc_contains_idr, extract_sps_pps_from_annex_b, parse_annex_b_nalus,
+    prepend_annex_b_sps_pps_if_missing, pts_90k_to_ms, publish_sealed_video_segment,
+    AvccAccessUnit, H264NalUnit, NormalizedVideoTimestamp, SealedVideoSegment,
+    VideoAssemblerConfig, VideoFragmentAssembler, VideoTimestampSequencer,
+    DEFAULT_SEGMENT_DURATION_90K, DEFAULT_SEGMENT_DURATION_MS, NAL_TYPE_AUD, NAL_TYPE_IDR_SLICE,
+    NAL_TYPE_NON_IDR_SLICE, NAL_TYPE_PPS, NAL_TYPE_SEI, NAL_TYPE_SPS, STATIC_MENU_CADENCE_90K,
+    STATIC_MENU_CADENCE_HNS,
 };

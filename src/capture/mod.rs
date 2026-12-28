@@ -1,9 +1,32 @@
+pub mod encoder;
+pub mod health;
+pub mod processor;
 pub mod types;
+pub mod wgc;
 
+pub use encoder::{
+    mft_matches_vendor, select_h264_encoder_candidates, EncodedH264Packet, EncoderCandidate,
+    H264EncoderConfig, H264EncoderInfo, MfH264Encoder, DEFAULT_H264_BITRATE_BPS,
+    DEFAULT_SEGMENT_DURATION_SECS, MAX_H264_BITRATE_BPS, MIN_H264_BITRATE_BPS,
+};
+pub use health::{
+    compute_sparse_sample_points, is_bgra_sample_all_zero, CaptureHealthAction,
+    CaptureHealthMonitor, InitialZeroFrameDetector, Win32WindowHealthProbe, WindowHealthProbe,
+    WindowHealthSnapshot, DEFAULT_HUNG_TOLERANCE_MS, DEFAULT_INITIAL_ZERO_FRAME_LIMIT,
+    MAX_HUNG_TOLERANCE_MS, MIN_HUNG_TOLERANCE_MS,
+};
+pub use processor::{compute_nv12_output_dimensions, plan_gpu_bgra_to_nv12, GpuConvertPlan};
+#[cfg(windows)]
+pub use processor::{ConvertedNv12Frame, D3D11VideoProcessorPipeline};
 pub use types::{
-    compute_ultrawide_16_9_crop, vendor_name, Capabilities, CapabilityProbeStatus, CaptureError,
-    CaptureSource, CaptureSourceKind, CropRect, EncoderMode, GpuAdapterInfo, GpuLuid,
-    VideoEncoderInfo,
+    compute_ultrawide_16_9_crop, is_wgc_yellow_border_mandatory, vendor_name, Capabilities,
+    CapabilityProbeStatus, CaptureError, CapturePauseTrigger, CaptureSource, CaptureSourceKind,
+    CapturedFrameMeta, CropRect, EncoderMode, GpuAdapterInfo, GpuLuid, VideoEncoderInfo,
+    WindowDisplayAffinityKind, WDA_EXCLUDEFROMCAPTURE_RAW, WDA_MONITOR_RAW, WDA_NONE_RAW,
+    WINDOWS_10_YELLOW_BORDER_MIN_BUILD, WINDOW_UNAVAILABLE_DIAGNOSTIC,
+};
+pub use wgc::{
+    CapturedGpuFrame, WgcCaptureConfig, WgcCaptureEvent, WgcStartInfo, WgcWindowCapturer,
 };
 
 /// Sonda capacidades reais do sistema sem abortar quando módulos estiverem indisponíveis.
@@ -18,9 +41,11 @@ pub fn probe_capabilities() -> Capabilities {
         let reason = CaptureError::UnsupportedPlatform.to_string();
         Capabilities {
             platform: format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH),
+            windows_build_number: None,
             wgc_window_capture: CapabilityProbeStatus::Unavailable {
                 reason: reason.clone(),
             },
+            wgc_yellow_border_mandatory: false,
             d3d11_video_processor: CapabilityProbeStatus::Unavailable {
                 reason: reason.clone(),
             },
@@ -57,8 +82,8 @@ pub fn verify_win32_mf_bindings_compile() -> usize {
 #[cfg(windows)]
 mod win_probe {
     use super::types::{
-        vendor_name, Capabilities, CapabilityProbeStatus, EncoderMode, GpuAdapterInfo, GpuLuid,
-        VideoEncoderInfo,
+        is_wgc_yellow_border_mandatory, vendor_name, Capabilities, CapabilityProbeStatus,
+        EncoderMode, GpuAdapterInfo, GpuLuid, VideoEncoderInfo,
     };
     use crossbeam_channel::bounded;
     use std::ffi::c_void;
@@ -267,9 +292,54 @@ mod win_probe {
         guids.len() + interface_iids.len()
     }
 
+    #[repr(C)]
+    struct RtlOsVersionInfoW {
+        dw_os_version_info_size: u32,
+        dw_major_version: u32,
+        dw_minor_version: u32,
+        dw_build_number: u32,
+        dw_platform_id: u32,
+        sz_csd_version: [u16; 128],
+    }
+
+    #[link(name = "ntdll")]
+    extern "system" {
+        fn RtlGetVersion(lp_version_information: *mut RtlOsVersionInfoW) -> i32;
+    }
+
+    fn detect_windows_os_version() -> Option<(u32, u32)> {
+        let mut info = RtlOsVersionInfoW {
+            dw_os_version_info_size: size_of::<RtlOsVersionInfoW>() as u32,
+            dw_major_version: 0,
+            dw_minor_version: 0,
+            dw_build_number: 0,
+            dw_platform_id: 0,
+            sz_csd_version: [0u16; 128],
+        };
+        let status = unsafe { RtlGetVersion(&mut info) };
+        if status == 0 && info.dw_build_number > 0 {
+            Some((info.dw_major_version, info.dw_build_number))
+        } else {
+            None
+        }
+    }
+
     pub fn probe_capabilities_windows() -> Capabilities {
         let _com = ComScope::enter_mta();
         let mut notes = Vec::new();
+
+        let os_version = detect_windows_os_version();
+        let windows_build_number = os_version.map(|(_, build)| build);
+        let wgc_yellow_border_mandatory = os_version
+            .map(|(major, build)| is_wgc_yellow_border_mandatory(major, build))
+            .unwrap_or(false);
+
+        if wgc_yellow_border_mandatory {
+            notes.push(format!(
+                "Windows 10 (build {}) detectado: o WGC impõe borda amarela obrigatória na janela capturada.",
+                windows_build_number.unwrap_or(0)
+            ));
+        }
 
         let wgc_window_capture = probe_wgc();
         let gpu_adapters = probe_dxgi_adapters(&mut notes);
@@ -333,7 +403,9 @@ mod win_probe {
 
         Capabilities {
             platform: format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH),
+            windows_build_number,
             wgc_window_capture,
+            wgc_yellow_border_mandatory,
             d3d11_video_processor,
             media_foundation,
             h264_hardware_encoders,
