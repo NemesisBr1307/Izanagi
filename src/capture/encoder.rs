@@ -247,7 +247,65 @@ mod win_mf {
         MF_TRANSFORM_ASYNC_UNLOCK, MF_VERSION, MFSampleExtension_CleanPoint,
     };
     use windows::Win32::System::Com::CoTaskMemFree;
-    use windows::Win32::System::Variant::VARIANT;
+    use windows::Win32::System::Variant::{VT_BOOL, VT_UI4};
+
+    /// Layout ABI idêntico ao `VARIANT` (`OAIdl.h`, 24 bytes / align 8 em x64) para valores
+    /// escalares (`VT_UI4` e `VT_BOOL`) passados a `ICodecAPI::SetValue`.
+    #[repr(C)]
+    struct RawCodecVariant {
+        vt: u16,
+        w_reserved1: u16,
+        w_reserved2: u16,
+        w_reserved3: u16,
+        val_lo: u64,
+        val_hi: u64,
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    const _: () = {
+        assert!(std::mem::size_of::<RawCodecVariant>() == 24);
+        assert!(std::mem::align_of::<RawCodecVariant>() == 8);
+    };
+
+    impl RawCodecVariant {
+        const fn from_u32(val: u32) -> Self {
+            Self {
+                vt: VT_UI4.0,
+                w_reserved1: 0,
+                w_reserved2: 0,
+                w_reserved3: 0,
+                val_lo: val as u64,
+                val_hi: 0,
+            }
+        }
+
+        const fn from_bool(val: bool) -> Self {
+            Self {
+                vt: VT_BOOL.0,
+                w_reserved1: 0,
+                w_reserved2: 0,
+                w_reserved3: 0,
+                // VARIANT_TRUE = -1i16 (0xFFFF), VARIANT_FALSE = 0i16.
+                val_lo: if val { 0xFFFF } else { 0 },
+                val_hi: 0,
+            }
+        }
+    }
+
+    #[inline]
+    fn cast_variant_ptr<T>(raw: &RawCodecVariant) -> *const T {
+        assert_eq!(
+            std::mem::size_of::<RawCodecVariant>(),
+            std::mem::size_of::<T>(),
+            "tamanho ABI de RawCodecVariant deve coincidir com VARIANT"
+        );
+        assert_eq!(
+            std::mem::align_of::<RawCodecVariant>(),
+            std::mem::align_of::<T>(),
+            "alinhamento ABI de RawCodecVariant deve coincidir com VARIANT"
+        );
+        (raw as *const RawCodecVariant).cast::<T>()
+    }
 
     // Constantes HRESULT e MediaEventType estáveis da ABI do Windows Media Foundation (`mferror.h` / `mfobjects.h`).
     const HR_MF_E_TRANSFORM_NEED_MORE_INPUT: HRESULT = HRESULT(0xC00D_6D72_u32 as i32);
@@ -668,9 +726,10 @@ mod win_mf {
 
         fn apply_force_keyframe(&self) {
             if let Some(ref codec_api) = self.codec_api {
-                let var = VARIANT::from(1u32);
+                let var = RawCodecVariant::from_u32(1);
                 unsafe {
-                    let _ = codec_api.SetValue(&CODECAPI_AVEncVideoForceKeyFrame, &var);
+                    let _ = codec_api
+                        .SetValue(&CODECAPI_AVEncVideoForceKeyFrame, cast_variant_ptr(&var));
                 }
             }
         }
@@ -1358,15 +1417,15 @@ mod win_mf {
 
     fn apply_codec_api_settings(api: &ICodecAPI, config: &H264EncoderConfig) {
         let set_u32 = |guid: &GUID, val: u32| {
-            let var = VARIANT::from(val);
+            let var = RawCodecVariant::from_u32(val);
             unsafe {
-                let _ = api.SetValue(guid, &var);
+                let _ = api.SetValue(guid, cast_variant_ptr(&var));
             }
         };
         let set_bool = |guid: &GUID, val: bool| {
-            let var = VARIANT::from(val);
+            let var = RawCodecVariant::from_bool(val);
             unsafe {
-                let _ = api.SetValue(guid, &var);
+                let _ = api.SetValue(guid, cast_variant_ptr(&var));
             }
         };
 

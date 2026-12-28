@@ -120,7 +120,7 @@ pub fn run_daemon(config: DaemonRunConfig) -> Result<(), String> {
     let mut observed_ui_requests = router.ui_open_requests();
     let mut active_ui_child = None;
 
-    let mut spawn_ui = |active_child: &mut Option<crate::ipc::pipe::SpawnedUiProcess>| {
+    let spawn_ui = |active_child: &mut Option<crate::ipc::pipe::SpawnedUiProcess>| {
         if let Some(child) = active_child.as_ref() {
             if let Ok(false) = child.wait(Duration::from_millis(0)) {
                 let _ = allow_set_foreground_for_pid(child.pid());

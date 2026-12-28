@@ -242,7 +242,7 @@ mod win {
         fn drop(&mut self) {
             if !self.sd.0.is_null() {
                 unsafe {
-                    let _ = LocalFree(Some(HLOCAL(self.sd.0)));
+                    let _ = LocalFree(HLOCAL(self.sd.0));
                 }
             }
         }
@@ -282,7 +282,7 @@ mod win {
         let sid_str = unsafe { sid_pwstr.to_string() }
             .map_err(|e| PipeError::Win32(format!("SID UTF-16 inválido: {e}")));
         unsafe {
-            let _ = LocalFree(Some(HLOCAL(sid_pwstr.0.cast::<c_void>())));
+            let _ = LocalFree(HLOCAL(sid_pwstr.0.cast::<c_void>()));
         }
         sid_str
     }
@@ -841,7 +841,14 @@ mod win {
             }
 
             let mut size: usize = 0;
-            let _ = unsafe { InitializeProcThreadAttributeList(None, 1, 0, &mut size) };
+            let _ = unsafe {
+                InitializeProcThreadAttributeList(
+                    LPPROC_THREAD_ATTRIBUTE_LIST::default(),
+                    1,
+                    0,
+                    &mut size,
+                )
+            };
             if size == 0 {
                 return Err(PipeError::Win32(
                     "InitializeProcThreadAttributeList retornou tamanho 0".to_string(),
@@ -852,7 +859,7 @@ mod win {
             let mut storage = vec![0u64; words];
             let attr_list = LPPROC_THREAD_ATTRIBUTE_LIST(storage.as_mut_ptr().cast::<c_void>());
 
-            unsafe { InitializeProcThreadAttributeList(Some(attr_list), 1, 0, &mut size) }
+            unsafe { InitializeProcThreadAttributeList(attr_list, 1, 0, &mut size) }
                 .map_err(|e| {
                     PipeError::Win32(format!("InitializeProcThreadAttributeList falhou: {e}"))
                 })?;
@@ -996,7 +1003,7 @@ mod win {
         let create_res = unsafe {
             CreateProcessW(
                 PCWSTR::from_raw(exe_wide.as_ptr()),
-                Some(PWSTR(cmd_wide.as_mut_ptr())),
+                PWSTR(cmd_wide.as_mut_ptr()),
                 None,
                 None,
                 true, // obrigatório ao usar PROC_THREAD_ATTRIBUTE_HANDLE_LIST
