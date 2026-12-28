@@ -34,19 +34,36 @@ jobs:
         with:
           clean: false
 
-      - name: Núcleo padrão — cargo check
+      - name: Garantir Cargo.lock sincronizado
+        run: |
+          $ErrorActionPreference = 'Stop'
+          git ls-files --error-unmatch Cargo.lock *> $null
+          $isTracked = ($LASTEXITCODE -eq 0)
+
+          if ($isTracked) {
+            Write-Host 'Cargo.lock versionado no Git: validacao estrita com --locked.'
+          } else {
+            Write-Host 'Cargo.lock ainda nao versionado no Git: gerando lockfile no runner...'
+            if (Test-Path Cargo.lock) {
+              Remove-Item -Force Cargo.lock
+            }
+            cargo generate-lockfile
+            if ($LASTEXITCODE -ne 0) { throw 'Falha ao gerar Cargo.lock' }
+          }
+
+      - name: Nucleo padrao - cargo check
         run: |
           $ErrorActionPreference = 'Stop'
           cargo check --locked --workspace --all-targets --target $env:TARGET
-          if ($LASTEXITCODE -ne 0) { throw 'Falha no cargo check do núcleo padrão' }
+          if ($LASTEXITCODE -ne 0) { throw 'Falha no cargo check do nucleo padrao' }
 
-      - name: Núcleo padrão — cargo test
+      - name: Nucleo padrao - cargo test
         run: |
           $ErrorActionPreference = 'Stop'
           cargo test --locked --workspace --target $env:TARGET
-          if ($LASTEXITCODE -ne 0) { throw 'Falha no cargo test do núcleo padrão' }
+          if ($LASTEXITCODE -ne 0) { throw 'Falha no cargo test do nucleo padrao' }
 
-      - name: Auditoria de fronteira (sem tokio/reqwest no perfil padrão)
+      - name: Auditoria de fronteira (sem tokio/reqwest no perfil padrao)
         run: |
           $ErrorActionPreference = 'Stop'
           $tree = cargo tree --locked --target $env:TARGET --prefix none
@@ -54,14 +71,14 @@ jobs:
 
           $forbidden = $tree | Where-Object { $_ -match '^(tokio|reqwest)\s+v' }
           if ($forbidden) {
-            Write-Host 'Dependências proibidas encontradas na árvore padrão:' -ForegroundColor Red
+            Write-Host 'Dependencias proibidas encontradas na arvore padrao:' -ForegroundColor Red
             $forbidden | ForEach-Object { Write-Host "  $_" -ForegroundColor Red }
-            throw 'Auditoria de fronteira falhou: tokio ou reqwest presentes no perfil padrão'
+            throw 'Auditoria de fronteira falhou: tokio ou reqwest presentes no perfil padrao'
           }
 
-          Write-Host 'Auditoria OK: nenhuma dependência tokio/reqwest na árvore padrão.'
+          Write-Host 'Auditoria OK: nenhuma dependencia tokio/reqwest na arvore padrao.'
 
-      - name: Features opcionais (discord-rpc / drive) — cargo check
+      - name: Features opcionais (discord-rpc / drive) - cargo check
         run: |
           $ErrorActionPreference = 'Stop'
           cargo check --locked --target $env:TARGET --all-features
