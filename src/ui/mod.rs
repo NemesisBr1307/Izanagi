@@ -1,11 +1,33 @@
-use crate::ipc::pipe::{NamedPipeClient, PipeError};
-use crate::ipc::protocol::{
-    DaemonStatusSnapshot, IpcCommand, IpcResponsePayload, OptionalService,
+pub mod export;
+pub mod preview;
+pub mod settings;
+pub mod timeline;
+
+pub use export::{
+    format_ms_short, render_export_controls, render_exports_history_panel, ActiveExportPlan,
+    ExportIpcDispatcher, ExportSplitAction, ExportUiAction, RouterExportDispatcher,
+    SelectionExportController, SplitButtonOutcome,
 };
+pub use preview::{
+    find_nearest_thumbnail, AsyncThumbnailDecoder, CachedGpuTexture, DecodedThumbnailRgba,
+    NearestThumbnailMatch, PreviewTextureManager, ThumbnailCacheStats, ThumbnailLruCache,
+    DEFAULT_DECODE_QUEUE_CAPACITY, DEFAULT_THUMBNAIL_LRU_CAPACITY,
+};
+pub use settings::{render_settings_panel, SettingsDraft, SettingsUiAction};
+pub use timeline::{
+    analyze_selection_pauses, color32_from_rgb, render_timeline_panel, PauseCrossingAnalysis,
+    TimelineState, TimelineUiEvent, DEFAULT_TIMELINE_PAGE_LIMIT, DEFAULT_ZOOM_MS_PER_PX,
+    MAX_ZOOM_MS_PER_PX, MIN_ZOOM_MS_PER_PX,
+};
+
+use crate::ipc::pipe::{NamedPipeClient, PipeError};
+use crate::ipc::protocol::{DaemonStatusSnapshot, IpcCommand, IpcResponsePayload};
+use crate::store::index::{ExportMode, ExportOutcomeRecord};
 use eframe::egui;
 use eframe::egui_wgpu::{WgpuConfiguration, WgpuSetup, WgpuSetupCreateNew};
 use eframe::wgpu::{Backends, InstanceDescriptor, PowerPreference};
-use std::time::Duration;
+use std::path::PathBuf;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone)]
 pub struct UiLaunchConfig {
@@ -38,8 +60,8 @@ pub fn build_ui_native_options() -> eframe::NativeOptions {
         wgpu_options: build_ui_wgpu_configuration(),
         viewport: egui::ViewportBuilder::default()
             .with_title("Izanagi")
-            .with_inner_size([1080.0, 680.0])
-            .with_min_inner_size([820.0, 520.0]),
+            .with_inner_size([1180.0, 740.0])
+            .with_min_inner_size([860.0, 540.0]),
         ..Default::default()
     }
 }
@@ -143,102 +165,304 @@ impl UiLifecycleState {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UiTab {
+    Timeline,
+    Exports,
+    Settings,
+}
+
+struct PipeDispatcher<'a> {
+    config: &'a UiLaunchConfig,
+    client: &'a mut Option<NamedPipeClient>,
+}
+
+impl PipeDispatcher<'_> {
+    fn ensure_connected(&mut self) -> Result<(), PipeError> {
+        if self.client.is_some() {
+            return Ok(());
+        }
+        let connected = NamedPipeClient::connect_and_authenticate(
+            &self.config.pipe_name,
+            &self.config.auth_token,
+            Duration::from_secs(2),
+        )?;
+        *self.client = Some(connected);
+        Ok(())
+    }
+}
+
+impl ExportIpcDispatcher for PipeDispatcher<'_> {
+    fn dispatch(&mut self, command: IpcCommand) -> Result<IpcResponsePayload, String> {
+        self.ensure_connected().map_err(|e| e.to_string())?;
+        let Some(client) = self.client.as_mut() else {
+            return Err(PipeError::Disconnected.to_string());
+        };
+        match client.send_command(command) {
+            Ok(resp) => Ok(resp.payload),
+            Err(err) => {
+                *self.client = None;
+                Err(err.to_string())
+            }
+        }
+    }
+}
+
 struct IzanagiUiApp {
     config: UiLaunchConfig,
     client: Option<NamedPipeClient>,
     status: Option<DaemonStatusSnapshot>,
     lifecycle: UiLifecycleState,
+    active_tab: UiTab,
+    timeline: TimelineState,
+    preview_mgr: PreviewTextureManager,
+    export_ctrl: SelectionExportController,
+    exports_history: Vec<ExportOutcomeRecord>,
+    settings: SettingsDraft,
     save_last_seconds: u32,
+    export_seq_counter: u64,
     feedback: String,
     pending_close_command: bool,
+}
+
+fn current_utc_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
 }
 
 impl IzanagiUiApp {
     fn new(config: UiLaunchConfig) -> Self {
         let save_last_seconds = config.default_save_last_seconds.max(1);
+        let now_ms = current_utc_ms();
         let mut app = Self {
             config,
             client: None,
             status: None,
             lifecycle: UiLifecycleState::new(),
+            active_tab: UiTab::Timeline,
+            timeline: TimelineState::new(now_ms),
+            preview_mgr: PreviewTextureManager::new(DEFAULT_THUMBNAIL_LRU_CAPACITY),
+            export_ctrl: SelectionExportController::new(),
+            exports_history: Vec::new(),
+            settings: SettingsDraft::default(),
             save_last_seconds,
+            export_seq_counter: 1,
             feedback: "Conectando ao daemon local...".to_string(),
             pending_close_command: false,
         };
-        app.ensure_connected();
-        app.refresh_status();
+        app.refresh_all();
         app
     }
 
-    fn ensure_connected(&mut self) {
-        if self.client.is_some() {
-            return;
-        }
-        match NamedPipeClient::connect_and_authenticate(
-            &self.config.pipe_name,
-            &self.config.auth_token,
-            Duration::from_secs(2),
-        ) {
-            Ok(client) => {
-                self.client = Some(client);
-                self.feedback = "Conectado ao daemon local via Named Pipe.".to_string();
-            }
-            Err(err) => {
-                self.feedback = format!("Daemon indisponível: {err}");
-            }
-        }
+    fn send_command(&mut self, command: IpcCommand) -> Result<IpcResponsePayload, String> {
+        let mut disp = PipeDispatcher {
+            config: &self.config,
+            client: &mut self.client,
+        };
+        disp.dispatch(command)
     }
 
-    fn send_command(&mut self, command: IpcCommand) -> Result<IpcResponsePayload, PipeError> {
-        self.ensure_connected();
-        let Some(client) = self.client.as_mut() else {
-            return Err(PipeError::Disconnected);
-        };
-        match client.send_command(command) {
-            Ok(resp) => Ok(resp.payload),
-            Err(err) => {
-                self.client = None;
-                Err(err)
-            }
-        }
+    fn refresh_all(&mut self) {
+        self.refresh_status();
+        self.refresh_config();
+        self.reload_timeline_window();
+        self.refresh_exports_list();
     }
 
     fn refresh_status(&mut self) {
         match self.send_command(IpcCommand::GetStatus) {
             Ok(IpcResponsePayload::Status(snapshot)) => {
                 self.status = Some(snapshot);
+                self.feedback = "Conectado ao daemon local via Named Pipe.".to_string();
             }
             Ok(IpcResponsePayload::Error(err)) => {
                 self.feedback = format!("Erro do daemon: {err}");
             }
             Ok(_) => {}
             Err(err) => {
-                self.feedback = format!("Falha ao consultar status: {err}");
+                self.feedback = format!("Daemon indisponível: {err}");
             }
         }
     }
 
-    fn drain_unconfirmed_plans_over_ipc(&mut self, tracked_ids: &[i64]) -> usize {
-        let mut released = 0usize;
-        for &export_id in tracked_ids {
-            if let Ok(IpcResponsePayload::PlanReleased { deleted: true, .. }) =
-                self.send_command(IpcCommand::ReleasePlan { export_id })
-            {
-                released += 1;
-            }
-        }
-        if let Ok(IpcResponsePayload::AllUnconfirmedPlansReleased { deleted_count }) =
-            self.send_command(IpcCommand::ReleaseAllUnconfirmedPlans)
+    fn refresh_config(&mut self) {
+        if let Ok(IpcResponsePayload::Config {
+            config,
+            shortcuts,
+            games,
+            managed_bytes,
+            free_volume_bytes,
+        }) = self.send_command(IpcCommand::GetConfig)
         {
-            released = released.max(deleted_count);
+            self.settings = SettingsDraft::from_config(
+                config,
+                shortcuts,
+                games,
+                managed_bytes,
+                free_volume_bytes,
+            );
         }
-        released
+    }
+
+    fn reload_timeline_window(&mut self) {
+        let now_ms = current_utc_ms();
+        if self.timeline.window_end_utc_ms < now_ms {
+            self.timeline.window_end_utc_ms = now_ms.saturating_add(60_000);
+        }
+        self.timeline.clear_entries();
+        self.load_timeline_page(None);
+        self.sync_default_selection_for_active_session();
+        self.refresh_visible_thumbnails_descriptors();
+    }
+
+    fn load_timeline_page(&mut self, cursor: Option<crate::store::index::TimelineCursor>) {
+        match self.send_command(IpcCommand::QueryTimeline {
+            from_utc_ms: self.timeline.window_start_utc_ms,
+            to_utc_ms: self.timeline.window_end_utc_ms,
+            cursor,
+            limit: self.timeline.page_limit,
+        }) {
+            Ok(IpcResponsePayload::TimelinePage {
+                items,
+                next_cursor,
+                has_more,
+            }) => {
+                self.timeline.append_page(items, next_cursor, has_more);
+            }
+            Ok(IpcResponsePayload::Error(err)) => {
+                self.feedback = format!("Erro ao paginar timeline: {err}");
+            }
+            _ => {}
+        }
+    }
+
+    fn sync_default_selection_for_active_session(&mut self) {
+        let Some(sid) = self.timeline.selected_session_id else {
+            return;
+        };
+        if self.export_ctrl.session_id == Some(sid) && self.export_ctrl.has_valid_selection() {
+            return;
+        }
+        let Some((min_ms, max_ms)) = self.timeline.session_bounds_ms(sid) else {
+            return;
+        };
+        let game_name = self
+            .timeline
+            .session_entries(sid)
+            .first()
+            .map(|e| e.game_display_name.clone())
+            .unwrap_or_else(|| format!("Sessão #{sid}"));
+        let default_out = max_ms.min(min_ms.saturating_add(30_000)).max(min_ms.saturating_add(1));
+        let mut disp = PipeDispatcher {
+            config: &self.config,
+            client: &mut self.client,
+        };
+        let _ = self.export_ctrl.update_selection(
+            &mut disp,
+            &mut self.lifecycle,
+            sid,
+            game_name,
+            min_ms,
+            default_out,
+        );
+    }
+
+    fn refresh_visible_thumbnails_descriptors(&mut self) {
+        let Some(sid) = self.timeline.selected_session_id else {
+            self.timeline.thumbnails.clear();
+            return;
+        };
+        let Some((min_ms, max_ms)) = self.timeline.session_bounds_ms(sid) else {
+            self.timeline.thumbnails.clear();
+            return;
+        };
+        if let Ok(IpcResponsePayload::ThumbnailsPage { items, .. }) =
+            self.send_command(IpcCommand::ListThumbnails {
+                session_id: sid,
+                from_ms: min_ms,
+                to_ms: max_ms.saturating_add(1),
+                cursor: None,
+                limit: 128,
+            })
+        {
+            self.timeline.thumbnails = items;
+        }
+    }
+
+    fn prefetch_visible_thumbnails(&mut self, viewport_width_px: f32) {
+        if self.lifecycle.are_repaints_suspended() {
+            return;
+        }
+        let (vis_from, vis_to) = self.timeline.visible_range_ms(viewport_width_px);
+        let margin = vis_to.saturating_sub(vis_from) / 4;
+        let active_from = vis_from.saturating_sub(margin);
+        let active_to = vis_to.saturating_add(margin);
+
+        let visible: Vec<_> = self
+            .timeline
+            .thumbnails
+            .iter()
+            .filter(|d| d.timestamp_ms >= active_from && d.timestamp_ms <= active_to)
+            .cloned()
+            .collect();
+
+        let missing = self.preview_mgr.sync_viewport_and_collect_missing(
+            &visible,
+            self.lifecycle.are_repaints_suspended(),
+            16,
+        );
+        if missing.is_empty() {
+            return;
+        }
+        if let Ok(IpcResponsePayload::PreviewBatch { items, .. }) =
+            self.send_command(IpcCommand::PreviewBatch {
+                thumbnail_ids: missing,
+            })
+        {
+            self.preview_mgr.ingest_preview_batch(&items);
+        }
+    }
+
+    fn refresh_exports_list(&mut self) {
+        if let Ok(IpcResponsePayload::ExportsList { items }) =
+            self.send_command(IpcCommand::ListExports { limit: 50 })
+        {
+            self.exports_history = items;
+        }
+    }
+
+    fn build_output_path(&mut self, mode: ExportMode) -> String {
+        let base_dir: PathBuf = self.settings.config.export_root.clone();
+        let game_slug: String = self
+            .export_ctrl
+            .game_name
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+            .take(32)
+            .collect();
+        let slug = if game_slug.is_empty() {
+            "clip".to_string()
+        } else {
+            game_slug
+        };
+        let seq = self.export_seq_counter;
+        self.export_seq_counter = self.export_seq_counter.saturating_add(1);
+        let ts = current_utc_ms();
+        let filename = format!("{slug}_{}_{ts}_{seq}.mp4", mode.as_str());
+        base_dir.join(filename).to_string_lossy().to_string()
     }
 
     fn trigger_send_to_tray_close(&mut self, ctx: &egui::Context) {
-        let tracked = self.lifecycle.tracked_plan_ids().to_vec();
-        let released = self.drain_unconfirmed_plans_over_ipc(&tracked);
-        let disposition = self.lifecycle.on_close_or_send_to_tray(|_| released);
+        self.preview_mgr.clear_all();
+        let mut disp = PipeDispatcher {
+            config: &self.config,
+            client: &mut self.client,
+        };
+        let disposition = self
+            .export_ctrl
+            .on_window_closing(&mut disp, &mut self.lifecycle);
         match disposition {
             UiCloseDisposition::CancelCloseAndDrainPlans { .. } => {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
@@ -268,89 +492,52 @@ impl eframe::App for IzanagiUiApp {
             return;
         }
 
-        // Enquanto minimizada (WM_SIZE / SIZE_MINIMIZED), mantém `--ui` vivo sem agendar repaints.
+        // Enquanto minimizada (WM_SIZE / SIZE_MINIMIZED), mantém `--ui` vivo sem repaints, prefetch ou uploads GPU.
         if self.lifecycle.are_repaints_suspended() {
             return;
         }
 
+        // Sobe até 8 miniaturas já decodificadas fora da thread da UI para texturas GPU (LRU <= 128).
+        let uploaded = self.preview_mgr.pump_decoded_into_egui(
+            ctx,
+            8,
+            self.lifecycle.are_repaints_suspended(),
+        );
+        if uploaded > 0 {
+            ctx.request_repaint();
+        }
+
+        // Barra superior: navegação, status rápido e "Enviar à bandeja".
         egui::TopBottomPanel::top("izanagi_top_bar").show(ctx, |ui| {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.heading("Izanagi");
                 ui.separator();
-                ui.label("Backend gráfico: wgpu DX12 (LowPower)");
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("Enviar à bandeja").clicked() {
-                        self.trigger_send_to_tray_close(ctx);
-                    }
-                    if ui.button("Atualizar").clicked() {
-                        self.refresh_status();
-                    }
-                });
-            });
-        });
+                ui.selectable_value(&mut self.active_tab, UiTab::Timeline, "Timeline & Clipes");
+                ui.selectable_value(
+                    &mut self.active_tab,
+                    UiTab::Exports,
+                    format!("Exportações ({})", self.exports_history.len()),
+                );
+                ui.selectable_value(&mut self.active_tab, UiTab::Settings, "Configurações");
+                ui.separator();
 
-        egui::CentralPanel::default().show(ctx, |ui| {
-            ui.add_space(8.0);
-            ui.label(&self.feedback);
-            ui.add_space(12.0);
-
-            if let Some(status) = &self.status {
-                ui.group(|ui| {
-                    ui.label(format!("PID do daemon: {}", status.daemon_pid));
-                    ui.label(format!(
-                        "Gravação ativa: {}",
-                        if status.recording_active { "Sim" } else { "Não" }
-                    ));
-                    ui.label(format!(
-                        "Planos de exportação em aberto (planning): {}",
-                        status.active_plan_count
-                    ));
-                    ui.label(format!(
-                        "Extensões opcionais compiladas — discord-rpc: {} | drive: {}",
-                        status.discord_rpc_compiled, status.drive_compiled
-                    ));
-                    if status.wgc_yellow_border_mandatory {
-                        ui.colored_label(
-                            egui::Color32::from_rgb(230, 185, 50),
-                            "Windows 10: a borda amarela do WGC é obrigatória na janela capturada.",
-                        );
-                    }
-                    if let Some(diagnostic) = &status.capture_diagnostic {
-                        ui.colored_label(
-                            egui::Color32::from_rgb(220, 80, 80),
-                            format!("Diagnóstico de captura: {diagnostic}"),
-                        );
-                    }
-                });
-            }
-
-            ui.add_space(12.0);
-            ui.horizontal(|ui| {
                 let toggle_text = if self.status.as_ref().is_some_and(|s| s.recording_active) {
-                    "Pausar gravação"
+                    "Pausar captura"
                 } else {
-                    "Iniciar gravação"
+                    "Armar captura"
                 };
                 if ui.button(toggle_text).clicked() {
-                    match self.send_command(IpcCommand::ToggleRecording) {
-                        Ok(IpcResponsePayload::RecordingToggled { recording_active }) => {
-                            self.feedback = if recording_active {
-                                "Gravação iniciada no daemon.".to_string()
-                            } else {
-                                "Gravação pausada no daemon.".to_string()
-                            };
-                            self.refresh_status();
-                        }
-                        Ok(IpcResponsePayload::Error(err)) => {
-                            self.feedback = format!("Erro: {err}");
-                        }
-                        Ok(_) => {}
-                        Err(err) => {
-                            self.feedback = format!("Erro IPC: {err}");
-                        }
+                    if let Ok(IpcResponsePayload::RecordingToggled { recording_active }) =
+                        self.send_command(IpcCommand::ToggleRecording)
+                    {
+                        self.feedback = if recording_active {
+                            "Captura armada no daemon.".to_string()
+                        } else {
+                            "Captura pausada no daemon.".to_string()
+                        };
+                        self.refresh_status();
                     }
                 }
-
                 if ui
                     .button(format!("Salvar últimos {} s", self.save_last_seconds))
                     .clicked()
@@ -362,33 +549,353 @@ impl eframe::App for IzanagiUiApp {
                         Ok(IpcResponsePayload::SaveLastAccepted { seconds, .. }) => {
                             self.feedback = format!("Clipe dos últimos {seconds} s solicitado.");
                             self.refresh_status();
+                            self.refresh_exports_list();
                         }
                         Ok(IpcResponsePayload::Error(err)) => {
-                            self.feedback = format!("Erro: {err}");
+                            self.feedback = format!("Erro SaveLast: {err}");
                         }
-                        Ok(_) => {}
-                        Err(err) => {
-                            self.feedback = format!("Erro IPC: {err}");
-                        }
+                        _ => {}
                     }
                 }
 
-                if ui.button("Testar fronteira Discord").clicked() {
-                    match self.send_command(IpcCommand::Connect {
-                        service: OptionalService::Discord,
-                    }) {
-                        Ok(IpcResponsePayload::Error(err)) => {
-                            self.feedback = format!("Fronteira IPC: {err}");
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .button("Enviar à bandeja")
+                        .on_hover_text(
+                            "Fecha somente a interface (--ui) para liberar memória e dispositivo wgpu DX12; o daemon continua gravando na bandeja.",
+                        )
+                        .clicked()
+                    {
+                        self.trigger_send_to_tray_close(ctx);
+                    }
+                    if ui.button("Atualizar").clicked() {
+                        self.refresh_all();
+                    }
+                });
+            });
+        });
+
+        // Painel central com status do daemon + aba selecionada.
+        egui::CentralPanel::default().show(ctx, |ui| {
+            // Faixa de status e alertas do daemon (incluindo alertas Windows 10).
+            ui.group(|ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.small("GPU UI: wgpu DX12 (LowPower)");
+                    ui.separator();
+                    if let Some(status) = &self.status {
+                        ui.small(format!("Daemon PID {}", status.daemon_pid));
+                        ui.separator();
+                        let state_lbl = if status.recording_active {
+                            "Captura ATIVA"
+                        } else {
+                            "Captura pausada"
+                        };
+                        ui.colored_label(
+                            if status.recording_active {
+                                egui::Color32::from_rgb(90, 215, 130)
+                            } else {
+                                egui::Color32::from_gray(180)
+                            },
+                            state_lbl,
+                        );
+                        if let Some(game) = &status.active_game_name {
+                            ui.separator();
+                            ui.small(format!("Jogo: {game}"));
                         }
-                        Ok(other) => {
-                            self.feedback = format!("Resposta: {other:?}");
-                        }
-                        Err(err) => {
-                            self.feedback = format!("Erro IPC: {err}");
-                        }
+                        ui.separator();
+                        ui.small(format!("Planos planning: {}", status.active_plan_count));
+                    } else {
+                        ui.colored_label(egui::Color32::from_rgb(230, 120, 90), &self.feedback);
+                    }
+                });
+
+                if let Some(status) = &self.status {
+                    if status.wgc_yellow_border_mandatory {
+                        ui.colored_label(
+                            egui::Color32::from_rgb(235, 190, 55),
+                            "⚠ Windows 10: a borda amarela do WGC é obrigatória na janela capturada.",
+                        );
+                    }
+                    if status.process_loopback_reduced {
+                        let reason = status
+                            .process_loopback_reason
+                            .as_deref()
+                            .unwrap_or("Application Loopback por PID indisponível (requer Windows 11 / build >= 20348).");
+                        ui.colored_label(
+                            egui::Color32::from_rgb(235, 175, 55),
+                            format!("⚠ Modo reduzido (vídeo + microfone): {reason}"),
+                        );
+                    }
+                    if let Some(diagnostic) = &status.capture_diagnostic {
+                        ui.colored_label(
+                            egui::Color32::from_rgb(230, 85, 85),
+                            format!("Diagnóstico de captura: {diagnostic}"),
+                        );
                     }
                 }
             });
+
+            ui.add_space(6.0);
+
+            match self.active_tab {
+                UiTab::Timeline => {
+                    let viewport_w = ui.available_width();
+                    self.prefetch_visible_thumbnails(viewport_w);
+
+                    let timeline_events = render_timeline_panel(
+                        ui,
+                        &mut self.timeline,
+                        &mut self.preview_mgr,
+                        self.export_ctrl.requested_in_ms,
+                        self.export_ctrl.requested_out_ms,
+                        self.export_ctrl.snapped_in_ms,
+                        self.export_ctrl.snapped_out_ms,
+                    );
+
+                    for ev in timeline_events {
+                        match ev {
+                            TimelineUiEvent::ReloadWindow => self.reload_timeline_window(),
+                            TimelineUiEvent::LoadNextPage => {
+                                let cursor = self.timeline.next_cursor;
+                                self.load_timeline_page(cursor);
+                            }
+                            TimelineUiEvent::SelectSession {
+                                session_id,
+                                game_name,
+                            } => {
+                                if let Some((min_ms, max_ms)) =
+                                    self.timeline.session_bounds_ms(session_id)
+                                {
+                                    let out_ms = max_ms
+                                        .min(min_ms.saturating_add(30_000))
+                                        .max(min_ms.saturating_add(1));
+                                    let mut disp = PipeDispatcher {
+                                        config: &self.config,
+                                        client: &mut self.client,
+                                    };
+                                    let _ = self.export_ctrl.update_selection(
+                                        &mut disp,
+                                        &mut self.lifecycle,
+                                        session_id,
+                                        game_name,
+                                        min_ms,
+                                        out_ms,
+                                    );
+                                }
+                                self.refresh_visible_thumbnails_descriptors();
+                            }
+                            TimelineUiEvent::SelectionChanged {
+                                session_id,
+                                game_name,
+                                in_ms,
+                                out_ms,
+                            } => {
+                                let mut disp = PipeDispatcher {
+                                    config: &self.config,
+                                    client: &mut self.client,
+                                };
+                                let _ = self.export_ctrl.update_selection(
+                                    &mut disp,
+                                    &mut self.lifecycle,
+                                    session_id,
+                                    game_name,
+                                    in_ms,
+                                    out_ms,
+                                );
+                            }
+                        }
+                    }
+
+                    ui.add_space(6.0);
+
+                    let pause_analysis = self
+                        .export_ctrl
+                        .session_id
+                        .map(|sid| {
+                            analyze_selection_pauses(
+                                &self.timeline.entries,
+                                sid,
+                                self.export_ctrl.requested_in_ms,
+                                self.export_ctrl.requested_out_ms,
+                            )
+                        })
+                        .unwrap_or_default();
+
+                    let drive_compiled = self
+                        .status
+                        .as_ref()
+                        .is_some_and(|s| s.drive_compiled);
+
+                    if let Some(exp_action) = render_export_controls(
+                        ui,
+                        &mut self.export_ctrl,
+                        drive_compiled,
+                        pause_analysis.run_count,
+                        pause_analysis.compacted_pause_ms,
+                        pause_analysis.requires_split_fallback,
+                    ) {
+                        match exp_action {
+                            ExportUiAction::PlanPreview(mode) => {
+                                let out_path = self.build_output_path(mode);
+                                let strategy = self.export_ctrl.multi_run_strategy;
+                                let mut disp = PipeDispatcher {
+                                    config: &self.config,
+                                    client: &mut self.client,
+                                };
+                                let _ = self.export_ctrl.plan_current_selection(
+                                    &mut disp,
+                                    &mut self.lifecycle,
+                                    out_path,
+                                    mode,
+                                    strategy,
+                                    None,
+                                    None,
+                                );
+                                self.refresh_status();
+                            }
+                            ExportUiAction::SplitButton(split_action) => {
+                                let out_path = self.build_output_path(split_action.export_mode());
+                                let mut disp = PipeDispatcher {
+                                    config: &self.config,
+                                    client: &mut self.client,
+                                };
+                                let _ = self.export_ctrl.dispatch_split_button(
+                                    &mut disp,
+                                    &mut self.lifecycle,
+                                    split_action,
+                                    out_path,
+                                    None,
+                                    true,
+                                );
+                                self.refresh_status();
+                                self.refresh_exports_list();
+                            }
+                            ExportUiAction::ConfirmActivePlan => {
+                                let mut disp = PipeDispatcher {
+                                    config: &self.config,
+                                    client: &mut self.client,
+                                };
+                                let _ = self.export_ctrl.confirm_active_plan(
+                                    &mut disp,
+                                    &mut self.lifecycle,
+                                    true,
+                                );
+                                self.refresh_status();
+                                self.refresh_exports_list();
+                            }
+                            ExportUiAction::CancelActivePlan => {
+                                let mut disp = PipeDispatcher {
+                                    config: &self.config,
+                                    client: &mut self.client,
+                                };
+                                let _ = self
+                                    .export_ctrl
+                                    .cancel_active_plan(&mut disp, &mut self.lifecycle);
+                                self.refresh_status();
+                            }
+                            ExportUiAction::SwitchStrategy(strategy) => {
+                                let mut disp = PipeDispatcher {
+                                    config: &self.config,
+                                    client: &mut self.client,
+                                };
+                                let _ = self.export_ctrl.set_multi_run_strategy(
+                                    &mut disp,
+                                    &mut self.lifecycle,
+                                    strategy,
+                                );
+                                self.refresh_status();
+                            }
+                            ExportUiAction::CancelExportJob(_) | ExportUiAction::RefreshExports => {}
+                        }
+                    }
+                }
+                UiTab::Exports => {
+                    if let Some(exp_action) =
+                        render_exports_history_panel(ui, &self.exports_history)
+                    {
+                        match exp_action {
+                            ExportUiAction::CancelExportJob(export_id) => {
+                                match self.send_command(IpcCommand::CancelExport { export_id }) {
+                                    Ok(IpcResponsePayload::ExportCancelled { .. }) => {
+                                        self.feedback = format!("Exportação #{export_id} cancelada.");
+                                    }
+                                    Ok(IpcResponsePayload::Error(err)) => {
+                                        self.feedback = format!("Erro ao cancelar: {err}");
+                                    }
+                                    _ => {}
+                                }
+                                self.refresh_status();
+                                self.refresh_exports_list();
+                            }
+                            ExportUiAction::RefreshExports => self.refresh_exports_list(),
+                            _ => {}
+                        }
+                    }
+                }
+                UiTab::Settings => {
+                    let discord_compiled = self
+                        .status
+                        .as_ref()
+                        .is_some_and(|s| s.discord_rpc_compiled);
+                    let drive_compiled = self
+                        .status
+                        .as_ref()
+                        .is_some_and(|s| s.drive_compiled);
+
+                    if let Some(set_action) = render_settings_panel(
+                        ui,
+                        &mut self.settings,
+                        discord_compiled,
+                        drive_compiled,
+                    ) {
+                        match set_action {
+                            SettingsUiAction::SaveConfig {
+                                expected_revision,
+                                patch,
+                            } => {
+                                match self.send_command(IpcCommand::SetConfig {
+                                    expected_revision,
+                                    patch,
+                                }) {
+                                    Ok(IpcResponsePayload::ConfigUpdated { config }) => {
+                                        let shortcuts = self.settings.shortcuts.clone();
+                                        let games = self.settings.known_games.clone();
+                                        let managed = self.settings.managed_bytes;
+                                        let free = self.settings.free_volume_bytes;
+                                        self.settings = SettingsDraft::from_config(
+                                            config, shortcuts, games, managed, free,
+                                        );
+                                        self.settings.status_message =
+                                            "Configurações salvas no daemon.".to_string();
+                                    }
+                                    Ok(IpcResponsePayload::Error(err)) => {
+                                        self.settings.status_message = format!("Erro ao salvar: {err}");
+                                    }
+                                    Err(err) => {
+                                        self.settings.status_message = format!("Erro IPC: {err}");
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            SettingsUiAction::ReloadConfig => self.refresh_config(),
+                            SettingsUiAction::TestOptionalService(service) => {
+                                match self.send_command(IpcCommand::Connect { service }) {
+                                    Ok(IpcResponsePayload::Error(err)) => {
+                                        self.settings.status_message =
+                                            format!("Fronteira IPC: {err}");
+                                    }
+                                    Ok(other) => {
+                                        self.settings.status_message = format!("Resposta: {other:?}");
+                                    }
+                                    Err(err) => {
+                                        self.settings.status_message = format!("Erro IPC: {err}");
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         });
 
         ctx.request_repaint_after(Duration::from_millis(500));

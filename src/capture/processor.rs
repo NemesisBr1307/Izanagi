@@ -134,9 +134,191 @@ pub fn compute_nv12_output_dimensions(
     }
 }
 
+/// Largura fixa das miniaturas 160×90 da linha do tempo (seção 10).
+pub const THUMBNAIL_WIDTH: u32 = 160;
+/// Altura fixa das miniaturas 160×90 da linha do tempo (seção 10).
+pub const THUMBNAIL_HEIGHT: u32 = 90;
+/// Número máximo de slots STAGING de 160×90 na GPU (seções 2.1 e 10).
+pub const THUMBNAIL_STAGING_SLOT_COUNT: usize = 2;
+
+/// Plano determinístico de redução na GPU para miniatura BGRA 160×90 com preservação de proporção.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThumbnailDownscalePlan {
+    pub source_texture_width: u32,
+    pub source_texture_height: u32,
+    pub src_crop: CropRect,
+    pub dst_rect: CropRect,
+    pub output_width: u32,
+    pub output_height: u32,
+}
+
+/// Calcula o plano de redução na GPU de uma textura BGRA qualquer para `160×90`,
+/// preservando a proporção dentro do quadro de saída (letterbox/pillarbox) e limitando
+/// o retângulo de origem às dimensões físicas da textura.
+pub fn plan_gpu_thumbnail_160x90(
+    texture_w: u32,
+    texture_h: u32,
+    content_w: u32,
+    content_h: u32,
+    ultrawide_16_9_crop: bool,
+) -> Option<ThumbnailDownscalePlan> {
+    let clamped_w = if content_w == 0 {
+        texture_w
+    } else {
+        content_w.min(texture_w)
+    };
+    let clamped_h = if content_h == 0 {
+        texture_h
+    } else {
+        content_h.min(texture_h)
+    };
+    if clamped_w < 2 || clamped_h < 2 {
+        return None;
+    }
+
+    let raw_crop = if ultrawide_16_9_crop {
+        compute_ultrawide_16_9_crop(clamped_w, clamped_h)
+    } else {
+        CropRect {
+            x: 0,
+            y: 0,
+            width: clamped_w,
+            height: clamped_h,
+        }
+    };
+
+    let x = raw_crop.x.min(texture_w.saturating_sub(2));
+    let y = raw_crop.y.min(texture_h.saturating_sub(2));
+    let crop_w = raw_crop.width.min(texture_w.saturating_sub(x));
+    let crop_h = raw_crop.height.min(texture_h.saturating_sub(y));
+    if crop_w < 2 || crop_h < 2 {
+        return None;
+    }
+
+    let src_crop = CropRect {
+        x,
+        y,
+        width: crop_w,
+        height: crop_h,
+    };
+
+    // Ajusta proporcionalmente em 160×90 sem distorção.
+    let (dst_w, dst_h) = if u64::from(crop_w) * u64::from(THUMBNAIL_HEIGHT)
+        >= u64::from(crop_h) * u64::from(THUMBNAIL_WIDTH)
+    {
+        let w = THUMBNAIL_WIDTH;
+        let h = (((u64::from(crop_h) * u64::from(THUMBNAIL_WIDTH)) / u64::from(crop_w)) as u32)
+            .clamp(2, THUMBNAIL_HEIGHT);
+        (w, h)
+    } else {
+        let h = THUMBNAIL_HEIGHT;
+        let w = (((u64::from(crop_w) * u64::from(THUMBNAIL_HEIGHT)) / u64::from(crop_h)) as u32)
+            .clamp(2, THUMBNAIL_WIDTH);
+        (w, h)
+    };
+
+    let dst_x = (THUMBNAIL_WIDTH.saturating_sub(dst_w)) / 2;
+    let dst_y = (THUMBNAIL_HEIGHT.saturating_sub(dst_h)) / 2;
+
+    Some(ThumbnailDownscalePlan {
+        source_texture_width: texture_w,
+        source_texture_height: texture_h,
+        src_crop,
+        dst_rect: CropRect {
+            x: dst_x,
+            y: dst_y,
+            width: dst_w,
+            height: dst_h,
+        },
+        output_width: THUMBNAIL_WIDTH,
+        output_height: THUMBNAIL_HEIGHT,
+    })
+}
+
+/// Copia linhas BGRA de uma textura STAGING mapeada respeitando `row_pitch` (`D3D11_MAPPED_SUBRESOURCE::RowPitch`),
+/// produzindo um buffer contíguo de `width * height * 4` bytes antes do `Unmap`.
+pub fn copy_bgra_rows_with_pitch(
+    src: &[u8],
+    row_pitch: usize,
+    width: u32,
+    height: u32,
+) -> Result<Vec<u8>, String> {
+    let row_bytes = (width as usize)
+        .checked_mul(4)
+        .ok_or_else(|| "overflow no cálculo de row_bytes BGRA".to_string())?;
+    let h = height as usize;
+    if width == 0 || height == 0 {
+        return Err("dimensões BGRA inválidas (0)".to_string());
+    }
+    if row_pitch < row_bytes {
+        return Err(format!(
+            "row_pitch ({row_pitch}) menor que row_bytes ({row_bytes})"
+        ));
+    }
+    let required_src = if h == 1 {
+        row_bytes
+    } else {
+        row_pitch
+            .checked_mul(h - 1)
+            .and_then(|v| v.checked_add(row_bytes))
+            .ok_or_else(|| "overflow no cálculo de tamanho da fonte mapeada".to_string())?
+    };
+    if src.len() < required_src {
+        return Err(format!(
+            "buffer mapeado menor que o necessário ({} < {required_src})",
+            src.len()
+        ));
+    }
+
+    let mut packed = vec![0u8; row_bytes * h];
+    for row in 0..h {
+        let src_offset = row * row_pitch;
+        let dst_offset = row * row_bytes;
+        packed[dst_offset..dst_offset + row_bytes]
+            .copy_from_slice(&src[src_offset..src_offset + row_bytes]);
+    }
+    Ok(packed)
+}
+
+/// Metadados associados a um slot STAGING em voo na GPU para miniatura 160×90.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ThumbnailSlotMeta {
+    pub session_id: i64,
+    pub segment_id: Option<i64>,
+    pub seq: u32,
+    pub generation: u64,
+    pub timestamp_ms: u64,
+}
+
+/// Resultado de tentativa não-bloqueante de iniciar redução 160×90 em um dos 2 slots STAGING.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ThumbnailGpuSubmitOutcome {
+    Submitted { slot_index: usize },
+    SkippedBothSlotsBusy,
+    SkippedInvalidFrame,
+}
+
+/// Resultado de tentativa não-bloqueante (`D3D11_MAP_FLAG_DO_NOT_WAIT`) de ler um slot STAGING.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ThumbnailGpuPollOutcome {
+    Idle,
+    StillDrawing { slot_index: usize },
+    Ready {
+        slot_index: usize,
+        meta: ThumbnailSlotMeta,
+        width: u32,
+        height: u32,
+        bgra_bytes: Vec<u8>,
+    },
+}
+
 #[cfg(windows)]
 mod win_processor {
-    use super::{plan_gpu_bgra_to_nv12, GpuConvertPlan};
+    use super::{
+        copy_bgra_rows_with_pitch, plan_gpu_bgra_to_nv12, plan_gpu_thumbnail_160x90,
+        GpuConvertPlan, ThumbnailGpuPollOutcome, ThumbnailGpuSubmitOutcome, ThumbnailSlotMeta,
+        THUMBNAIL_HEIGHT, THUMBNAIL_STAGING_SLOT_COUNT, THUMBNAIL_WIDTH,
+    };
     use crate::capture::health::{compute_sparse_sample_points, is_bgra_sample_all_zero};
     use std::mem::{align_of, size_of, ManuallyDrop};
     use windows::core::Interface;
@@ -145,9 +327,9 @@ mod win_processor {
         ID3D11Device, ID3D11DeviceContext, ID3D11Resource, ID3D11Texture2D, ID3D11VideoContext,
         ID3D11VideoDevice, ID3D11VideoProcessor, ID3D11VideoProcessorEnumerator,
         ID3D11VideoProcessorInputView, ID3D11VideoProcessorOutputView, D3D11_BIND_RENDER_TARGET,
-        D3D11_BOX, D3D11_CPU_ACCESS_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ,
-        D3D11_TEX2D_VPIV, D3D11_TEX2D_VPOV, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
-        D3D11_USAGE_STAGING, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
+        D3D11_BOX, D3D11_CPU_ACCESS_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_FLAG_DO_NOT_WAIT,
+        D3D11_MAP_READ, D3D11_TEX2D_VPIV, D3D11_TEX2D_VPOV, D3D11_TEXTURE2D_DESC,
+        D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
         D3D11_VIDEO_PROCESSOR_COLOR_SPACE, D3D11_VIDEO_PROCESSOR_CONTENT_DESC,
         D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0,
         D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0,
@@ -157,6 +339,7 @@ mod win_processor {
     use windows::Win32::Graphics::Dxgi::Common::{
         DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_RATIONAL, DXGI_SAMPLE_DESC,
     };
+    use windows::Win32::Graphics::Dxgi::DXGI_ERROR_WAS_STILL_DRAWING;
 
     const SPARSE_SAMPLE_MAX_POINTS: u32 = 16;
 
@@ -597,10 +780,409 @@ mod win_processor {
             Ok(all_zero)
         }
     }
+
+    struct StagingThumbSlot {
+        texture: ID3D11Texture2D,
+        in_flight: Option<ThumbnailSlotMeta>,
+    }
+
+    /// Redimensionador D3D11 dedicado para miniaturas 160×90 com 2 slots STAGING não-bloqueantes
+    /// (seções 2.1 e 10):
+    /// - Deve permanecer exclusivamente na thread dona do `ID3D11DeviceContext` imediato.
+    /// - Executa `VideoProcessorBlt` para RT BGRA 160×90 e `CopyResource` para um dos 2 slots STAGING.
+    /// - Lê em tick posterior com `Map(D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT)`: em
+    ///   `DXGI_ERROR_WAS_STILL_DRAWING`, adia sem flush nem espera ativa; se ambos ocupados, pula amostra.
+    /// - Respeita `RowPitch` e chama `Unmap` antes de entregar os bytes ao worker JPEG/WIC.
+    pub struct D3D11ThumbnailScaler {
+        device: ID3D11Device,
+        context: ID3D11DeviceContext,
+        video_device: ID3D11VideoDevice,
+        video_context: ID3D11VideoContext,
+        cached: Option<CachedProcessorState>,
+        rt_bgra_160x90: ID3D11Texture2D,
+        staging_slots: [StagingThumbSlot; THUMBNAIL_STAGING_SLOT_COUNT],
+        next_submit_slot: usize,
+        frame_counter: u32,
+        skipped_busy_count: u64,
+    }
+
+    impl D3D11ThumbnailScaler {
+        pub fn new(
+            device: ID3D11Device,
+            context: ID3D11DeviceContext,
+        ) -> windows::core::Result<Self> {
+            let video_device: ID3D11VideoDevice = device.cast()?;
+            let video_context: ID3D11VideoContext = context.cast()?;
+
+            let rt_desc = D3D11_TEXTURE2D_DESC {
+                Width: THUMBNAIL_WIDTH,
+                Height: THUMBNAIL_HEIGHT,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
+                CPUAccessFlags: 0,
+                MiscFlags: 0,
+            };
+            let mut rt_opt: Option<ID3D11Texture2D> = None;
+            unsafe {
+                device.CreateTexture2D(&rt_desc, None, Some(&mut rt_opt))?;
+            }
+            let rt_bgra_160x90 = rt_opt.ok_or_else(|| windows::core::Error::from(E_FAIL))?;
+
+            let staging_desc = D3D11_TEXTURE2D_DESC {
+                Width: THUMBNAIL_WIDTH,
+                Height: THUMBNAIL_HEIGHT,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Usage: D3D11_USAGE_STAGING,
+                BindFlags: 0,
+                CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                MiscFlags: 0,
+            };
+
+            let mut slot0_opt: Option<ID3D11Texture2D> = None;
+            let mut slot1_opt: Option<ID3D11Texture2D> = None;
+            unsafe {
+                device.CreateTexture2D(&staging_desc, None, Some(&mut slot0_opt))?;
+                device.CreateTexture2D(&staging_desc, None, Some(&mut slot1_opt))?;
+            }
+            let slot0 = slot0_opt.ok_or_else(|| windows::core::Error::from(E_FAIL))?;
+            let slot1 = slot1_opt.ok_or_else(|| windows::core::Error::from(E_FAIL))?;
+
+            Ok(Self {
+                device,
+                context,
+                video_device,
+                video_context,
+                cached: None,
+                rt_bgra_160x90,
+                staging_slots: [
+                    StagingThumbSlot {
+                        texture: slot0,
+                        in_flight: None,
+                    },
+                    StagingThumbSlot {
+                        texture: slot1,
+                        in_flight: None,
+                    },
+                ],
+                next_submit_slot: 0,
+                frame_counter: 0,
+                skipped_busy_count: 0,
+            })
+        }
+
+        pub fn skipped_busy_count(&self) -> u64 {
+            self.skipped_busy_count
+        }
+
+        pub fn occupied_slot_count(&self) -> usize {
+            self.staging_slots
+                .iter()
+                .filter(|s| s.in_flight.is_some())
+                .count()
+        }
+
+        /// Invalida slots pendentes de gerações anteriores (ex.: após perda de foco / pausa).
+        pub fn invalidate_generation(&mut self, current_generation: u64) {
+            for slot in &mut self.staging_slots {
+                if let Some(meta) = slot.in_flight {
+                    if meta.generation != current_generation {
+                        slot.in_flight = None;
+                    }
+                }
+            }
+        }
+
+        fn ensure_processor(
+            &mut self,
+            input_width: u32,
+            input_height: u32,
+        ) -> windows::core::Result<(ID3D11VideoProcessorEnumerator, ID3D11VideoProcessor)> {
+            let needs_recreate = match &self.cached {
+                Some(c) => {
+                    c.input_width != input_width
+                        || c.input_height != input_height
+                        || c.output_width != THUMBNAIL_WIDTH
+                        || c.output_height != THUMBNAIL_HEIGHT
+                }
+                None => true,
+            };
+
+            if needs_recreate {
+                let content_desc = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
+                    InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
+                    InputFrameRate: DXGI_RATIONAL {
+                        Numerator: 60,
+                        Denominator: 1,
+                    },
+                    InputWidth: input_width,
+                    InputHeight: input_height,
+                    OutputFrameRate: DXGI_RATIONAL {
+                        Numerator: 60,
+                        Denominator: 1,
+                    },
+                    OutputWidth: THUMBNAIL_WIDTH,
+                    OutputHeight: THUMBNAIL_HEIGHT,
+                    Usage: D3D11_VIDEO_USAGE_PLAYBACK_NORMAL,
+                };
+                let enumerator =
+                    unsafe { self.video_device.CreateVideoProcessorEnumerator(&content_desc)? };
+                let processor = unsafe { self.video_device.CreateVideoProcessor(&enumerator, 0)? };
+
+                let rgb_full = build_color_space(false, true, 2);
+                unsafe {
+                    self.video_context
+                        .VideoProcessorSetStreamColorSpace(&processor, 0, &rgb_full);
+                    self.video_context
+                        .VideoProcessorSetOutputColorSpace(&processor, &rgb_full);
+                }
+
+                self.cached = Some(CachedProcessorState {
+                    input_width,
+                    input_height,
+                    output_width: THUMBNAIL_WIDTH,
+                    output_height: THUMBNAIL_HEIGHT,
+                    enumerator,
+                    processor,
+                });
+            }
+
+            let state = self
+                .cached
+                .as_ref()
+                .ok_or_else(|| windows::core::Error::from(E_FAIL))?;
+            Ok((state.enumerator.clone(), state.processor.clone()))
+        }
+
+        /// Reduz `bgra_texture` para 160×90 na GPU e dispara `CopyResource` para um slot STAGING livre.
+        /// Se ambos os slots estiverem ocupados, pula imediatamente sem bloquear a captura.
+        pub fn submit_downscale_to_staging(
+            &mut self,
+            bgra_texture: &ID3D11Texture2D,
+            content_w: u32,
+            content_h: u32,
+            ultrawide_16_9_crop: bool,
+            meta: ThumbnailSlotMeta,
+        ) -> windows::core::Result<ThumbnailGpuSubmitOutcome> {
+            let free_slot = (0..THUMBNAIL_STAGING_SLOT_COUNT)
+                .map(|offset| (self.next_submit_slot + offset) % THUMBNAIL_STAGING_SLOT_COUNT)
+                .find(|&idx| self.staging_slots[idx].in_flight.is_none());
+
+            let Some(slot_index) = free_slot else {
+                self.skipped_busy_count = self.skipped_busy_count.saturating_add(1);
+                return Ok(ThumbnailGpuSubmitOutcome::SkippedBothSlotsBusy);
+            };
+
+            let mut src_desc = D3D11_TEXTURE2D_DESC::default();
+            unsafe {
+                bgra_texture.GetDesc(&mut src_desc);
+            }
+            let Some(plan) = plan_gpu_thumbnail_160x90(
+                src_desc.Width,
+                src_desc.Height,
+                content_w,
+                content_h,
+                ultrawide_16_9_crop,
+            ) else {
+                return Ok(ThumbnailGpuSubmitOutcome::SkippedInvalidFrame);
+            };
+
+            let (enumerator, processor) = self.ensure_processor(src_desc.Width, src_desc.Height)?;
+            let bgra_res: ID3D11Resource = bgra_texture.cast()?;
+            let rt_res: ID3D11Resource = self.rt_bgra_160x90.cast()?;
+            let staging_res: ID3D11Resource = self.staging_slots[slot_index].texture.cast()?;
+
+            let input_view_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
+                FourCC: 0,
+                ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
+                Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 {
+                    Texture2D: D3D11_TEX2D_VPIV {
+                        MipSlice: 0,
+                        ArraySlice: 0,
+                    },
+                },
+            };
+            let mut input_view_opt: Option<ID3D11VideoProcessorInputView> = None;
+            unsafe {
+                self.video_device.CreateVideoProcessorInputView(
+                    &bgra_res,
+                    &enumerator,
+                    &input_view_desc,
+                    Some(&mut input_view_opt),
+                )?;
+            }
+            let input_view = input_view_opt.ok_or_else(|| windows::core::Error::from(E_FAIL))?;
+
+            let output_view_desc = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
+                ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
+                Anonymous: D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0 {
+                    Texture2D: D3D11_TEX2D_VPOV { MipSlice: 0 },
+                },
+            };
+            let mut output_view_opt: Option<ID3D11VideoProcessorOutputView> = None;
+            unsafe {
+                self.video_device.CreateVideoProcessorOutputView(
+                    &rt_res,
+                    &enumerator,
+                    &output_view_desc,
+                    Some(&mut output_view_opt),
+                )?;
+            }
+            let output_view = output_view_opt.ok_or_else(|| windows::core::Error::from(E_FAIL))?;
+
+            let src_rect = RECT {
+                left: plan.src_crop.x as i32,
+                top: plan.src_crop.y as i32,
+                right: (plan.src_crop.x + plan.src_crop.width) as i32,
+                bottom: (plan.src_crop.y + plan.src_crop.height) as i32,
+            };
+            let dst_rect = RECT {
+                left: plan.dst_rect.x as i32,
+                top: plan.dst_rect.y as i32,
+                right: (plan.dst_rect.x + plan.dst_rect.width) as i32,
+                bottom: (plan.dst_rect.y + plan.dst_rect.height) as i32,
+            };
+            let target_rect = RECT {
+                left: 0,
+                top: 0,
+                right: THUMBNAIL_WIDTH as i32,
+                bottom: THUMBNAIL_HEIGHT as i32,
+            };
+
+            let frame_idx = self.frame_counter;
+            self.frame_counter = self.frame_counter.wrapping_add(1);
+            let stream_guard = StreamGuard::new(input_view);
+
+            unsafe {
+                self.video_context.VideoProcessorSetStreamSourceRect(
+                    &processor,
+                    0,
+                    true,
+                    Some(&src_rect as *const RECT),
+                );
+                self.video_context.VideoProcessorSetStreamDestRect(
+                    &processor,
+                    0,
+                    true,
+                    Some(&dst_rect as *const RECT),
+                );
+                self.video_context.VideoProcessorSetOutputTargetRect(
+                    &processor,
+                    true,
+                    Some(&target_rect as *const RECT),
+                );
+                self.video_context.VideoProcessorBlt(
+                    &processor,
+                    &output_view,
+                    frame_idx,
+                    stream_guard.as_slice(),
+                )?;
+                self.context.CopyResource(&staging_res, &rt_res);
+            }
+
+            self.staging_slots[slot_index].in_flight = Some(meta);
+            self.next_submit_slot = (slot_index + 1) % THUMBNAIL_STAGING_SLOT_COUNT;
+            Ok(ThumbnailGpuSubmitOutcome::Submitted { slot_index })
+        }
+
+        /// Tenta ler o slot STAGING mais antigo sem bloquear (`D3D11_MAP_FLAG_DO_NOT_WAIT`).
+        /// Em `DXGI_ERROR_WAS_STILL_DRAWING`, adia mantendo o slot sem executar `Flush`.
+        pub fn poll_ready_bgra_nonblocking(&mut self) -> windows::core::Result<ThumbnailGpuPollOutcome> {
+            self.poll_slot_internal(D3D11_MAP_FLAG_DO_NOT_WAIT.0 as u32)
+        }
+
+        /// Leitura bloqueante de slot STAGING usada exclusivamente em testes de hardware (`#[ignore]`).
+        pub fn readback_ready_bgra_blocking_for_test(
+            &mut self,
+        ) -> windows::core::Result<ThumbnailGpuPollOutcome> {
+            self.poll_slot_internal(0)
+        }
+
+        fn poll_slot_internal(
+            &mut self,
+            map_flags: u32,
+        ) -> windows::core::Result<ThumbnailGpuPollOutcome> {
+            let mut oldest_idx: Option<usize> = None;
+            let mut oldest_ts: u64 = u64::MAX;
+            for (idx, slot) in self.staging_slots.iter().enumerate() {
+                if let Some(meta) = slot.in_flight {
+                    if meta.timestamp_ms <= oldest_ts {
+                        oldest_ts = meta.timestamp_ms;
+                        oldest_idx = Some(idx);
+                    }
+                }
+            }
+
+            let Some(slot_index) = oldest_idx else {
+                return Ok(ThumbnailGpuPollOutcome::Idle);
+            };
+
+            let staging_res: ID3D11Resource = self.staging_slots[slot_index].texture.cast()?;
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            let map_res = unsafe {
+                self.context
+                    .Map(&staging_res, 0, D3D11_MAP_READ, map_flags, Some(&mut mapped))
+            };
+
+            match map_res {
+                Ok(()) => {}
+                Err(err) if err.code() == DXGI_ERROR_WAS_STILL_DRAWING => {
+                    return Ok(ThumbnailGpuPollOutcome::StillDrawing { slot_index });
+                }
+                Err(err) => return Err(err),
+            }
+
+            let row_pitch = mapped.RowPitch as usize;
+            let copy_res = if mapped.pData.is_null() {
+                Err("ponteiro nulo em D3D11_MAPPED_SUBRESOURCE".to_string())
+            } else {
+                let total_bytes = row_pitch.saturating_mul(THUMBNAIL_HEIGHT as usize);
+                let src_slice = unsafe {
+                    std::slice::from_raw_parts(mapped.pData.cast::<u8>(), total_bytes)
+                };
+                copy_bgra_rows_with_pitch(src_slice, row_pitch, THUMBNAIL_WIDTH, THUMBNAIL_HEIGHT)
+            };
+
+            // Sempre executa `Unmap` antes de entregar os bytes ao worker JPEG/WIC (seção 10).
+            unsafe {
+                self.context.Unmap(&staging_res, 0);
+            }
+
+            let meta = self.staging_slots[slot_index]
+                .in_flight
+                .take()
+                .ok_or_else(|| windows::core::Error::from(E_FAIL))?;
+            let bgra_bytes = copy_res.map_err(|_| windows::core::Error::from(E_FAIL))?;
+
+            Ok(ThumbnailGpuPollOutcome::Ready {
+                slot_index,
+                meta,
+                width: THUMBNAIL_WIDTH,
+                height: THUMBNAIL_HEIGHT,
+                bgra_bytes,
+            })
+        }
+
+        pub fn device(&self) -> &ID3D11Device {
+            &self.device
+        }
+    }
 }
 
 #[cfg(windows)]
-pub use win_processor::{ConvertedNv12Frame, D3D11VideoProcessorPipeline};
+pub use win_processor::{ConvertedNv12Frame, D3D11ThumbnailScaler, D3D11VideoProcessorPipeline};
 
 #[cfg(test)]
 mod tests {

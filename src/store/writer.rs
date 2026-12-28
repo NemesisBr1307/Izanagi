@@ -442,36 +442,11 @@ impl SegmentWriter {
 
         // Miniaturas opcionais: gravadas via temporário + fechamento + rename sem `sync_all`.
         let mut thumb_records = Vec::new();
-        if !req.thumbnails.is_empty() {
-            let thumbs_dir_rel = format!("{session_dir_rel}/thumbs");
-            if managed_root.ensure_safe_subdir(&thumbs_dir_rel).is_ok() {
-                for thumb in &req.thumbnails {
-                    if thumb.jpeg_bytes.is_empty() || thumb.width == 0 || thumb.height == 0 {
-                        continue;
-                    }
-                    let thumb_rel =
-                        format!("{thumbs_dir_rel}/{:06}-{}.jpg", req.seq, thumb.timestamp_ms);
-                    let thumb_part_rel = format!("{thumb_rel}.part");
-                    let Ok(thumb_final) = managed_root.resolve_safe_rel_path(&thumb_rel) else {
-                        continue;
-                    };
-                    let Ok(thumb_part) = managed_root.resolve_safe_rel_path(&thumb_part_rel) else {
-                        continue;
-                    };
-                    if write_new_file_unsynced(&thumb_part, &thumb.jpeg_bytes).is_ok() {
-                        if rename_without_overwrite(&thumb_part, &thumb_final).is_ok() {
-                            thumb_records.push(NewThumbnailParams {
-                                timestamp_ms: thumb.timestamp_ms,
-                                rel_path: thumb_rel,
-                                size_bytes: thumb.jpeg_bytes.len() as u64,
-                                width: thumb.width,
-                                height: thumb.height,
-                            });
-                        } else {
-                            let _ = fs::remove_file(&thumb_part);
-                        }
-                    }
-                }
+        for thumb in &req.thumbnails {
+            if let Ok(params) =
+                write_thumbnail_atomic_unsynced(managed_root, req.session_id, req.seq, thumb)
+            {
+                thumb_records.push(params);
             }
         }
 
@@ -615,6 +590,50 @@ pub fn remove_tail_snapshot(
         let _ = remove_dir_if_empty(parent);
     }
     Ok(removed)
+}
+
+/// Persiste atomicamente uma miniatura JPEG em `s<session_id>/thumbs/<seq>-<timestamp_ms>.jpg`
+/// via arquivo temporário `.part` + fechamento + rename sem sobrescrever e **sem `sync_all`**
+/// (seções 7.2 e 10 — compatível com limpeza de órfãos em `recovery.rs` e retenção FIFO).
+pub fn write_thumbnail_atomic_unsynced(
+    managed_root: &ManagedBufferRoot,
+    session_id: i64,
+    seq: u32,
+    thumb: &ThumbnailPayload,
+) -> Result<NewThumbnailParams, StoreError> {
+    managed_root.ensure_online()?;
+    if session_id <= 0 {
+        return Err(StoreError::InvalidState(
+            "session_id deve ser positivo para gravar miniatura".to_string(),
+        ));
+    }
+    if thumb.jpeg_bytes.is_empty() || thumb.width == 0 || thumb.height == 0 {
+        return Err(StoreError::InvalidState(
+            "miniatura JPEG vazia ou com dimensões inválidas".to_string(),
+        ));
+    }
+
+    let thumbs_dir_rel = format!("s{session_id:06}/thumbs");
+    let _ = managed_root.ensure_safe_subdir(&thumbs_dir_rel)?;
+
+    let thumb_rel = format!("{thumbs_dir_rel}/{seq:06}-{}.jpg", thumb.timestamp_ms);
+    let thumb_part_rel = format!("{thumb_rel}.part");
+    let thumb_final = managed_root.resolve_safe_rel_path(&thumb_rel)?;
+    let thumb_part = managed_root.resolve_safe_rel_path(&thumb_part_rel)?;
+
+    write_new_file_unsynced(&thumb_part, &thumb.jpeg_bytes)?;
+    rename_without_overwrite(&thumb_part, &thumb_final).map_err(|err| {
+        let _ = fs::remove_file(&thumb_part);
+        err
+    })?;
+
+    Ok(NewThumbnailParams {
+        timestamp_ms: thumb.timestamp_ms,
+        rel_path: thumb_rel,
+        size_bytes: thumb.jpeg_bytes.len() as u64,
+        width: thumb.width,
+        height: thumb.height,
+    })
 }
 
 /// Remove um arquivo com retentativas curtas contra bloqueios transitórios de antivírus/leitor.

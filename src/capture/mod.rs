@@ -15,9 +15,14 @@ pub use health::{
     WindowHealthSnapshot, DEFAULT_HUNG_TOLERANCE_MS, DEFAULT_INITIAL_ZERO_FRAME_LIMIT,
     MAX_HUNG_TOLERANCE_MS, MIN_HUNG_TOLERANCE_MS,
 };
-pub use processor::{compute_nv12_output_dimensions, plan_gpu_bgra_to_nv12, GpuConvertPlan};
+pub use processor::{
+    compute_nv12_output_dimensions, copy_bgra_rows_with_pitch, plan_gpu_bgra_to_nv12,
+    plan_gpu_thumbnail_160x90, GpuConvertPlan, ThumbnailDownscalePlan, ThumbnailGpuPollOutcome,
+    ThumbnailGpuSubmitOutcome, ThumbnailSlotMeta, THUMBNAIL_HEIGHT, THUMBNAIL_STAGING_SLOT_COUNT,
+    THUMBNAIL_WIDTH,
+};
 #[cfg(windows)]
-pub use processor::{ConvertedNv12Frame, D3D11VideoProcessorPipeline};
+pub use processor::{ConvertedNv12Frame, D3D11ThumbnailScaler, D3D11VideoProcessorPipeline};
 pub use types::{
     compute_ultrawide_16_9_crop, is_wgc_yellow_border_mandatory, vendor_name, Capabilities,
     CapabilityProbeStatus, CaptureError, CapturePauseTrigger, CaptureSource, CaptureSourceKind,

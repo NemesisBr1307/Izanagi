@@ -1,19 +1,23 @@
 use crate::daemon::actor::BreakReason;
 use crate::daemon::clock::{Clock, SystemClock};
+use crate::daemon::config::{AppConfig, ConfigPatch};
+use crate::daemon::shortcuts::ShortcutBinding;
 use crate::media::{
     execute_remux_plan, hex_to_32_bytes, parse_and_verify_fragment_m4s, plan_remux_selection,
     AudioFragmentSegmenter, AudioTrimMap, MultiRunStrategy, RemuxError, RemuxOutputReport,
     RemuxSourceFragment, VideoFragmentAssembler,
 };
 use crate::store::index::{
-    CreateExportPlanParams, CreateSaveLastParams, ExportDbState, ExportMode, ExportRecord,
-    SegmentDbState, SegmentRecord, StoreError, StoreIndex,
+    CreateExportPlanParams, CreateSaveLastParams, ExportDbState, ExportMode, ExportOutcomeRecord,
+    ExportRecord, GameRecord, SegmentDbState, SegmentRecord, StoreError, StoreIndex,
+    ThumbnailCursor, TimelineCursor, TimelineSegmentEntry,
 };
 use crate::store::retention::{MonotonicPlanRegistry, DEFAULT_PLAN_TTL_MS};
 use crate::store::writer::{
     remove_tail_snapshot, ManagedBufferRoot, SaveLastTailSnapshotRequest, SegmentWriter,
 };
 use crate::{generate_request_key_hex, generate_uuid_v4, PROTOCOL_VERSION};
+use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -21,6 +25,8 @@ use std::sync::{Arc, Mutex};
 
 /// Limite rígido de payload JSON por quadro IPC (1 MiB) para evitar alocação abusiva.
 pub const MAX_IPC_FRAME_BYTES: usize = 1024 * 1024;
+/// Orçamento seguro de Base64 por resposta `PreviewBatch` para manter o quadro JSON bem abaixo de 1 MiB.
+pub const MAX_PREVIEW_BATCH_BASE64_BYTES: usize = 700 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -80,7 +86,7 @@ impl std::fmt::Display for IpcError {
 
 impl std::error::Error for IpcError {}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum IpcCommand {
     /// Handshake obrigatório no início de cada conexão do Named Pipe.
@@ -101,6 +107,41 @@ pub enum IpcCommand {
         seconds: u32,
         #[serde(default)]
         upload: bool,
+    },
+    /// Consulta paginada da linha do tempo por janela UTC `[from_utc_ms, to_utc_ms)` (B9, até 500 itens).
+    QueryTimeline {
+        from_utc_ms: i64,
+        to_utc_ms: i64,
+        #[serde(default)]
+        cursor: Option<TimelineCursor>,
+        #[serde(default)]
+        limit: u32,
+    },
+    /// Lista descritores de miniaturas 160×90 da sessão no intervalo `[from_ms, to_ms)` (até 128 por página).
+    ListThumbnails {
+        session_id: i64,
+        from_ms: u64,
+        to_ms: u64,
+        #[serde(default)]
+        cursor: Option<ThumbnailCursor>,
+        #[serde(default)]
+        limit: u32,
+    },
+    /// Lê miniaturas JPEG em lote pelo daemon (único leitor) e devolve em Base64 ou `Gone` por item (<= 1 MiB).
+    PreviewBatch {
+        thumbnail_ids: Vec<i64>,
+    },
+    /// Lista fila e histórico recente de jobs de exportação.
+    ListExports {
+        #[serde(default)]
+        limit: u32,
+    },
+    /// Obtém configuração atual, atalhos, jogos conhecidos e métricas de volume para o estimador de orçamento.
+    GetConfig,
+    /// Aplica patch validado de configuração com controle otimista de revisão (`expected_revision`).
+    SetConfig {
+        expected_revision: u64,
+        patch: ConfigPatch,
     },
     CreateExportPlan {
         session_id: i64,
@@ -185,10 +226,37 @@ pub enum IpcCommand {
     },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct IpcEnvelope {
     pub id: u64,
     pub command: IpcCommand,
+}
+
+/// Descritor leve de uma miniatura 160×90 retornado por `ListThumbnails` (seção 4).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThumbnailDescriptor {
+    pub thumbnail_id: i64,
+    pub segment_id: i64,
+    pub session_id: i64,
+    pub timestamp_ms: u64,
+    pub width: u32,
+    pub height: u32,
+    pub size_bytes: u64,
+}
+
+/// Item individual retornado por `PreviewBatch`: JPEG em Base64 ou `Gone` caso já tenha expirado.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum PreviewBatchItem {
+    Ready {
+        thumbnail_id: i64,
+        width: u32,
+        height: u32,
+        jpeg_base64: String,
+    },
+    Gone {
+        thumbnail_id: i64,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -206,9 +274,21 @@ pub struct DaemonStatusSnapshot {
     pub wgc_yellow_border_mandatory: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capture_diagnostic: Option<String>,
+    #[serde(default)]
+    pub process_loopback_reduced: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process_loopback_reason: Option<String>,
+    #[serde(default)]
+    pub managed_bytes: u64,
+    #[serde(default)]
+    pub free_volume_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_game_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_session_state: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum IpcResponsePayload {
     HelloAck {
@@ -230,6 +310,33 @@ pub enum IpcResponsePayload {
     SaveLastAccepted {
         seconds: u32,
         upload: bool,
+    },
+    TimelinePage {
+        items: Vec<TimelineSegmentEntry>,
+        next_cursor: Option<TimelineCursor>,
+        has_more: bool,
+    },
+    ThumbnailsPage {
+        items: Vec<ThumbnailDescriptor>,
+        next_cursor: Option<ThumbnailCursor>,
+        has_more: bool,
+    },
+    PreviewBatch {
+        items: Vec<PreviewBatchItem>,
+        truncated: bool,
+    },
+    ExportsList {
+        items: Vec<ExportOutcomeRecord>,
+    },
+    Config {
+        config: AppConfig,
+        shortcuts: Vec<ShortcutBinding>,
+        games: Vec<GameRecord>,
+        managed_bytes: u64,
+        free_volume_bytes: u64,
+    },
+    ConfigUpdated {
+        config: AppConfig,
     },
     ExportPlanCreated {
         export_id: i64,
@@ -287,7 +394,7 @@ pub enum IpcResponsePayload {
     Error(IpcError),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct IpcResponse {
     pub id: u64,
     pub payload: IpcResponsePayload,
@@ -393,15 +500,22 @@ struct RouterInner {
     managed_root: Option<ManagedBufferRoot>,
     plans: MonotonicPlanRegistry,
     clock: Arc<dyn Clock>,
+    config: AppConfig,
+    shortcuts: Vec<ShortcutBinding>,
     recording_active: bool,
     ui_open_requests: u64,
     last_save_last_seconds: Option<u32>,
     wgc_yellow_border_mandatory: bool,
     capture_diagnostic: Option<String>,
+    process_loopback_reduced: bool,
+    process_loopback_reason: Option<String>,
+    free_volume_bytes: u64,
+    active_game_name: Option<String>,
+    active_session_state: Option<String>,
 }
 
 /// Roteador IPC do daemon: autentica conexões, aplica fronteira de features opcionais
-/// e sincroniza operações de planos `planning` (`DELETE` no SQLite), remux B8 e `allow_exit`.
+/// e sincroniza operações de planos `planning` (`DELETE` no SQLite), remux B8, timeline/preview B9 e `allow_exit`.
 pub struct IpcRouter {
     auth_token: String,
     daemon_pid: u32,
@@ -425,11 +539,18 @@ impl IpcRouter {
                 managed_root: None,
                 plans: MonotonicPlanRegistry::new(Arc::clone(&clock)),
                 clock,
+                config: AppConfig::default(),
+                shortcuts: ShortcutBinding::default_mvp_bindings(),
                 recording_active: false,
                 ui_open_requests: 0,
                 last_save_last_seconds: None,
                 wgc_yellow_border_mandatory: false,
                 capture_diagnostic: None,
+                process_loopback_reduced: false,
+                process_loopback_reason: None,
+                free_volume_bytes: 50 * crate::daemon::config::GB_DECIMAL,
+                active_game_name: None,
+                active_session_state: None,
             }),
         }
     }
@@ -481,6 +602,11 @@ impl IpcRouter {
             .inner
             .lock()
             .map_err(|_| IpcError::new(IpcErrorCode::Internal, "lock do roteador corrompido"))?;
+        let managed_bytes = guard
+            .store
+            .as_ref()
+            .and_then(|s| s.total_managed_bytes().ok())
+            .unwrap_or(0);
         Ok(DaemonStatusSnapshot {
             protocol_version: PROTOCOL_VERSION,
             daemon_pid: self.daemon_pid,
@@ -493,6 +619,12 @@ impl IpcRouter {
             last_save_last_seconds: guard.last_save_last_seconds,
             wgc_yellow_border_mandatory: guard.wgc_yellow_border_mandatory,
             capture_diagnostic: guard.capture_diagnostic.clone(),
+            process_loopback_reduced: guard.process_loopback_reduced,
+            process_loopback_reason: guard.process_loopback_reason.clone(),
+            managed_bytes,
+            free_volume_bytes: guard.free_volume_bytes,
+            active_game_name: guard.active_game_name.clone(),
+            active_session_state: guard.active_session_state.clone(),
         })
     }
 
@@ -511,6 +643,38 @@ impl IpcRouter {
     pub fn set_capture_diagnostic(&self, diagnostic: Option<String>) {
         if let Ok(mut guard) = self.inner.lock() {
             guard.capture_diagnostic = diagnostic;
+        }
+    }
+
+    pub fn set_process_loopback_status(&self, reduced: bool, reason: Option<String>) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.process_loopback_reduced = reduced;
+            guard.process_loopback_reason = reason;
+        }
+    }
+
+    pub fn set_free_volume_bytes(&self, bytes: u64) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.free_volume_bytes = bytes;
+        }
+    }
+
+    pub fn set_active_session_info(&self, game_name: Option<String>, state: Option<String>) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.active_game_name = game_name;
+            guard.active_session_state = state;
+        }
+    }
+
+    pub fn set_app_config(&self, config: AppConfig) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.config = config;
+        }
+    }
+
+    pub fn set_shortcuts(&self, shortcuts: Vec<ShortcutBinding>) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.shortcuts = shortcuts;
         }
     }
 
@@ -689,6 +853,28 @@ impl IpcRouter {
                     ),
                 }
             }
+            IpcCommand::QueryTimeline {
+                from_utc_ms,
+                to_utc_ms,
+                cursor,
+                limit,
+            } => self.handle_query_timeline(id, from_utc_ms, to_utc_ms, cursor, limit),
+            IpcCommand::ListThumbnails {
+                session_id,
+                from_ms,
+                to_ms,
+                cursor,
+                limit,
+            } => self.handle_list_thumbnails(id, session_id, from_ms, to_ms, cursor, limit),
+            IpcCommand::PreviewBatch { thumbnail_ids } => {
+                self.handle_preview_batch(id, thumbnail_ids)
+            }
+            IpcCommand::ListExports { limit } => self.handle_list_exports(id, limit),
+            IpcCommand::GetConfig => self.handle_get_config(id),
+            IpcCommand::SetConfig {
+                expected_revision,
+                patch,
+            } => self.handle_set_config(id, expected_revision, patch),
             IpcCommand::CreateExportPlan {
                 session_id,
                 game_name,
@@ -861,6 +1047,293 @@ impl IpcRouter {
             IpcCommand::Connect { service } => self.handle_service_toggle(id, service, true),
             IpcCommand::Disconnect { service } => self.handle_service_toggle(id, service, false),
             IpcCommand::RetryUpload { export_id } => self.handle_retry_upload(id, export_id),
+        }
+    }
+
+    fn handle_query_timeline(
+        &self,
+        id: u64,
+        from_utc_ms: i64,
+        to_utc_ms: i64,
+        cursor: Option<TimelineCursor>,
+        limit: u32,
+    ) -> IpcResponse {
+        if to_utc_ms <= from_utc_ms {
+            return IpcResponse::err(
+                id,
+                IpcError::new(
+                    IpcErrorCode::InvalidRequest,
+                    "janela UTC inválida em QueryTimeline (to_utc_ms <= from_utc_ms)",
+                ),
+            );
+        }
+        let guard = match self.inner.lock() {
+            Ok(g) => g,
+            Err(_) => {
+                return IpcResponse::err(
+                    id,
+                    IpcError::new(IpcErrorCode::Internal, "lock do roteador corrompido"),
+                )
+            }
+        };
+        let Some(index) = guard.store.as_ref() else {
+            return IpcResponse::ok(
+                id,
+                IpcResponsePayload::TimelinePage {
+                    items: Vec::new(),
+                    next_cursor: None,
+                    has_more: false,
+                },
+            );
+        };
+        let eff_limit = if limit == 0 { 200 } else { limit as usize };
+        match index.query_timeline_page(from_utc_ms, to_utc_ms, cursor, eff_limit) {
+            Ok(page) => IpcResponse::ok(
+                id,
+                IpcResponsePayload::TimelinePage {
+                    items: page.items,
+                    next_cursor: page.next_cursor,
+                    has_more: page.has_more,
+                },
+            ),
+            Err(err) => IpcResponse::err(id, map_store_error(err)),
+        }
+    }
+
+    fn handle_list_thumbnails(
+        &self,
+        id: u64,
+        session_id: i64,
+        from_ms: u64,
+        to_ms: u64,
+        cursor: Option<ThumbnailCursor>,
+        limit: u32,
+    ) -> IpcResponse {
+        if to_ms <= from_ms {
+            return IpcResponse::err(
+                id,
+                IpcError::new(
+                    IpcErrorCode::InvalidRequest,
+                    "intervalo inválido em ListThumbnails (to_ms <= from_ms)",
+                ),
+            );
+        }
+        let guard = match self.inner.lock() {
+            Ok(g) => g,
+            Err(_) => {
+                return IpcResponse::err(
+                    id,
+                    IpcError::new(IpcErrorCode::Internal, "lock do roteador corrompido"),
+                )
+            }
+        };
+        let Some(index) = guard.store.as_ref() else {
+            return IpcResponse::ok(
+                id,
+                IpcResponsePayload::ThumbnailsPage {
+                    items: Vec::new(),
+                    next_cursor: None,
+                    has_more: false,
+                },
+            );
+        };
+        let eff_limit = if limit == 0 { 128 } else { limit as usize };
+        match index.list_thumbnails_in_range(session_id, from_ms, to_ms, cursor, eff_limit) {
+            Ok((rows, next_cursor, has_more)) => {
+                let items = rows
+                    .into_iter()
+                    .map(|t| ThumbnailDescriptor {
+                        thumbnail_id: t.thumbnail_id,
+                        segment_id: t.segment_id,
+                        session_id: t.session_id,
+                        timestamp_ms: t.timestamp_ms,
+                        width: t.width,
+                        height: t.height,
+                        size_bytes: t.size_bytes,
+                    })
+                    .collect();
+                IpcResponse::ok(
+                    id,
+                    IpcResponsePayload::ThumbnailsPage {
+                        items,
+                        next_cursor,
+                        has_more,
+                    },
+                )
+            }
+            Err(err) => IpcResponse::err(id, map_store_error(err)),
+        }
+    }
+
+    fn handle_preview_batch(&self, id: u64, thumbnail_ids: Vec<i64>) -> IpcResponse {
+        let guard = match self.inner.lock() {
+            Ok(g) => g,
+            Err(_) => {
+                return IpcResponse::err(
+                    id,
+                    IpcError::new(IpcErrorCode::Internal, "lock do roteador corrompido"),
+                )
+            }
+        };
+        let Some(index) = guard.store.as_ref() else {
+            let items = thumbnail_ids
+                .into_iter()
+                .map(|thumbnail_id| PreviewBatchItem::Gone { thumbnail_id })
+                .collect();
+            return IpcResponse::ok(
+                id,
+                IpcResponsePayload::PreviewBatch {
+                    items,
+                    truncated: false,
+                },
+            );
+        };
+
+        let mut items = Vec::with_capacity(thumbnail_ids.len());
+        let mut accumulated_b64_bytes = 0usize;
+        let mut truncated = false;
+
+        for thumb_id in thumbnail_ids {
+            let record_opt = match index.get_thumbnail_for_preview(thumb_id) {
+                Ok(v) => v,
+                Err(_) => None,
+            };
+            let Some((thumb, session_root_path)) = record_opt else {
+                items.push(PreviewBatchItem::Gone {
+                    thumbnail_id: thumb_id,
+                });
+                continue;
+            };
+
+            let resolved_root = match guard.managed_root.as_ref() {
+                Some(r) if r.dir_string() == session_root_path => Some(r.clone()),
+                _ => ManagedBufferRoot::open_existing(Path::new(&session_root_path)).ok(),
+            };
+            let Some(root) = resolved_root else {
+                items.push(PreviewBatchItem::Gone {
+                    thumbnail_id: thumb_id,
+                });
+                continue;
+            };
+            let Ok(abs_path) = root.resolve_safe_rel_path(&thumb.rel_path) else {
+                items.push(PreviewBatchItem::Gone {
+                    thumbnail_id: thumb_id,
+                });
+                continue;
+            };
+
+            // O daemon é o único leitor de JPEG: copia bytes para RAM e fecha o handle antes de responder.
+            let Ok(raw_bytes) = std::fs::read(&abs_path) else {
+                items.push(PreviewBatchItem::Gone {
+                    thumbnail_id: thumb_id,
+                });
+                continue;
+            };
+
+            let jpeg_base64 = base64::engine::general_purpose::STANDARD.encode(&raw_bytes);
+            if !items.is_empty()
+                && accumulated_b64_bytes.saturating_add(jpeg_base64.len())
+                    > MAX_PREVIEW_BATCH_BASE64_BYTES
+            {
+                truncated = true;
+                break;
+            }
+            accumulated_b64_bytes = accumulated_b64_bytes.saturating_add(jpeg_base64.len());
+            items.push(PreviewBatchItem::Ready {
+                thumbnail_id: thumb.thumbnail_id,
+                width: thumb.width,
+                height: thumb.height,
+                jpeg_base64,
+            });
+        }
+
+        IpcResponse::ok(
+            id,
+            IpcResponsePayload::PreviewBatch { items, truncated },
+        )
+    }
+
+    fn handle_list_exports(&self, id: u64, limit: u32) -> IpcResponse {
+        let guard = match self.inner.lock() {
+            Ok(g) => g,
+            Err(_) => {
+                return IpcResponse::err(
+                    id,
+                    IpcError::new(IpcErrorCode::Internal, "lock do roteador corrompido"),
+                )
+            }
+        };
+        let Some(index) = guard.store.as_ref() else {
+            return IpcResponse::ok(
+                id,
+                IpcResponsePayload::ExportsList { items: Vec::new() },
+            );
+        };
+        let eff_limit = if limit == 0 { 50 } else { limit as usize };
+        match index.list_recent_exports(eff_limit) {
+            Ok(items) => IpcResponse::ok(id, IpcResponsePayload::ExportsList { items }),
+            Err(err) => IpcResponse::err(id, map_store_error(err)),
+        }
+    }
+
+    fn handle_get_config(&self, id: u64) -> IpcResponse {
+        let guard = match self.inner.lock() {
+            Ok(g) => g,
+            Err(_) => {
+                return IpcResponse::err(
+                    id,
+                    IpcError::new(IpcErrorCode::Internal, "lock do roteador corrompido"),
+                )
+            }
+        };
+        let managed_bytes = guard
+            .store
+            .as_ref()
+            .and_then(|s| s.total_managed_bytes().ok())
+            .unwrap_or(0);
+        let games = guard
+            .store
+            .as_ref()
+            .and_then(|s| s.list_games().ok())
+            .unwrap_or_default();
+        IpcResponse::ok(
+            id,
+            IpcResponsePayload::Config {
+                config: guard.config.clone(),
+                shortcuts: guard.shortcuts.clone(),
+                games,
+                managed_bytes,
+                free_volume_bytes: guard.free_volume_bytes,
+            },
+        )
+    }
+
+    fn handle_set_config(
+        &self,
+        id: u64,
+        expected_revision: u64,
+        patch: ConfigPatch,
+    ) -> IpcResponse {
+        let mut guard = match self.inner.lock() {
+            Ok(g) => g,
+            Err(_) => {
+                return IpcResponse::err(
+                    id,
+                    IpcError::new(IpcErrorCode::Internal, "lock do roteador corrompido"),
+                )
+            }
+        };
+        match guard.config.apply_patch(expected_revision, patch) {
+            Ok(_) => IpcResponse::ok(
+                id,
+                IpcResponsePayload::ConfigUpdated {
+                    config: guard.config.clone(),
+                },
+            ),
+            Err(err) => IpcResponse::err(
+                id,
+                IpcError::new(IpcErrorCode::InvalidRequest, err.to_string()),
+            ),
         }
     }
 

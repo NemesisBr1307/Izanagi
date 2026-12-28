@@ -88,6 +88,18 @@ pub fn run_daemon(config: DaemonRunConfig) -> Result<(), String> {
         allow_exit,
     ));
 
+    let caps = crate::capture::probe_capabilities();
+    router.set_wgc_yellow_border_mandatory(caps.wgc_yellow_border_mandatory);
+    match caps.process_audio_loopback {
+        crate::capture::CapabilityProbeStatus::Reduced { reason }
+        | crate::capture::CapabilityProbeStatus::Unavailable { reason } => {
+            router.set_process_loopback_status(true, Some(reason));
+        }
+        crate::capture::CapabilityProbeStatus::Available => {
+            router.set_process_loopback_status(false, None);
+        }
+    }
+
     let pipe_cfg = NamedPipeServerConfig::new(
         config.pipe_name.clone(),
         config.pipe_instances.max(MIN_PIPE_INSTANCES),

@@ -367,10 +367,49 @@ pub struct SessionCleanupTarget {
     pub init_path: String,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TimelineCursor {
     pub start_utc_ms: i64,
     pub segment_id: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThumbnailCursor {
+    pub timestamp_ms: u64,
+    pub thumbnail_id: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThumbnailRecord {
+    pub thumbnail_id: i64,
+    pub segment_id: i64,
+    pub session_id: i64,
+    pub timestamp_ms: u64,
+    pub rel_path: String,
+    pub size_bytes: u64,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// Entrada enriquecida de um segmento `ready` retornada na paginação da linha do tempo (B9).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TimelineSegmentEntry {
+    pub segment: SegmentRecord,
+    pub game_id: i64,
+    pub exe_key: String,
+    pub game_display_name: String,
+    pub game_color_rgb: u32,
+    pub session_state: SessionDbState,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// Página determinística de segmentos `ready` ordenados por `(start_utc_ms, segment_id)`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TimelinePage {
+    pub items: Vec<TimelineSegmentEntry>,
+    pub next_cursor: Option<TimelineCursor>,
+    pub has_more: bool,
 }
 
 /// Escritor serial do índice SQLite em modo WAL com chaves estrangeiras ativas (seção 7.1).
@@ -1631,6 +1670,352 @@ impl StoreIndex {
         Ok(self
             .conn
             .query_row("SELECT COUNT(*) FROM exports", [], |r| r.get(0))?)
+    }
+
+    /// Associa uma miniatura JPEG 160×90 gerada fora do caminho crítico a um segmento já `ready`.
+    /// Se o segmento já estiver em `deleting` ou removido pela FIFO, retorna `Ok(None)`.
+    pub fn attach_thumbnail_to_ready_segment(
+        &mut self,
+        segment_id: i64,
+        thumb: &NewThumbnailParams,
+    ) -> Result<Option<i64>, StoreError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let is_ready: Option<i64> = tx
+            .query_row(
+                "SELECT 1 FROM segments WHERE segment_id = ?1 AND state = 'ready'",
+                params![segment_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if is_ready.is_none() {
+            tx.commit()?;
+            return Ok(None);
+        }
+
+        tx.execute(
+            "INSERT OR IGNORE INTO thumbnails (segment_id, timestamp_ms, rel_path, size_bytes, width, height)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                segment_id,
+                thumb.timestamp_ms as i64,
+                thumb.rel_path,
+                thumb.size_bytes as i64,
+                i64::from(thumb.width),
+                i64::from(thumb.height),
+            ],
+        )?;
+
+        let thumb_id: Option<i64> = tx
+            .query_row(
+                "SELECT thumbnail_id FROM thumbnails WHERE segment_id = ?1 AND timestamp_ms = ?2",
+                params![segment_id, thumb.timestamp_ms as i64],
+                |r| r.get(0),
+            )
+            .optional()?;
+        tx.commit()?;
+        Ok(thumb_id)
+    }
+
+    /// Consulta paginada da linha do tempo por janela UTC (`[from_utc_ms, to_utc_ms)`) com
+    /// metadados de jogo/sessão e cursor ordenado por `(start_utc_ms, segment_id)` (até 500 itens).
+    pub fn query_timeline_page(
+        &self,
+        from_utc_ms: i64,
+        to_utc_ms: i64,
+        cursor: Option<TimelineCursor>,
+        limit: usize,
+    ) -> Result<TimelinePage, StoreError> {
+        if to_utc_ms <= from_utc_ms {
+            return Ok(TimelinePage {
+                items: Vec::new(),
+                next_cursor: None,
+                has_more: false,
+            });
+        }
+        let effective_limit = limit.clamp(1, 500);
+        let fetch_limit = (effective_limit + 1) as i64;
+        let mut items = Vec::with_capacity(effective_limit + 1);
+
+        let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<(SegmentTuple, i64, String, String, i64, String, i64, i64)> {
+            Ok((
+                (
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                    r.get(7)?,
+                    r.get(8)?,
+                    r.get(9)?,
+                    r.get(10)?,
+                    r.get(11)?,
+                    r.get(12)?,
+                    r.get(13)?,
+                    r.get(14)?,
+                    r.get(15)?,
+                ),
+                r.get(16)?,
+                r.get(17)?,
+                r.get(18)?,
+                r.get(19)?,
+                r.get(20)?,
+                r.get(21)?,
+                r.get(22)?,
+            ))
+        };
+
+        if let Some(c) = cursor {
+            let mut stmt = self.conn.prepare(
+                "SELECT s.segment_id, s.session_id, s.seq, s.run_no, s.break_reason, s.start_ms, s.end_ms,
+                        s.start_utc_ms, s.end_utc_ms, s.rel_path, s.size_bytes, s.checksum, s.source_mask,
+                        s.audio_trim_json, s.metadata_version, s.state,
+                        g.game_id, g.exe_key, g.display_name, g.color_rgb,
+                        sess.state, sess.width, sess.height
+                 FROM segments s
+                 JOIN sessions sess ON sess.session_id = s.session_id
+                 JOIN games g ON g.game_id = sess.game_id
+                 WHERE s.state = 'ready' AND s.start_utc_ms < ?2 AND s.end_utc_ms > ?1
+                   AND (s.start_utc_ms > ?3 OR (s.start_utc_ms = ?3 AND s.segment_id > ?4))
+                 ORDER BY s.start_utc_ms ASC, s.segment_id ASC
+                 LIMIT ?5",
+            )?;
+            let rows = stmt.query_map(
+                params![from_utc_ms, to_utc_ms, c.start_utc_ms, c.segment_id, fetch_limit],
+                map_row,
+            )?;
+            for row in rows {
+                let (seg_t, game_id, exe_key, display_name, color_rgb, sess_state, width, height) =
+                    row?;
+                items.push(TimelineSegmentEntry {
+                    segment: tuple_to_segment_record(seg_t)?,
+                    game_id,
+                    exe_key,
+                    game_display_name: display_name,
+                    game_color_rgb: color_rgb as u32,
+                    session_state: SessionDbState::from_str(&sess_state)?,
+                    width: width as u32,
+                    height: height as u32,
+                });
+            }
+        } else {
+            let mut stmt = self.conn.prepare(
+                "SELECT s.segment_id, s.session_id, s.seq, s.run_no, s.break_reason, s.start_ms, s.end_ms,
+                        s.start_utc_ms, s.end_utc_ms, s.rel_path, s.size_bytes, s.checksum, s.source_mask,
+                        s.audio_trim_json, s.metadata_version, s.state,
+                        g.game_id, g.exe_key, g.display_name, g.color_rgb,
+                        sess.state, sess.width, sess.height
+                 FROM segments s
+                 JOIN sessions sess ON sess.session_id = s.session_id
+                 JOIN games g ON g.game_id = sess.game_id
+                 WHERE s.state = 'ready' AND s.start_utc_ms < ?2 AND s.end_utc_ms > ?1
+                 ORDER BY s.start_utc_ms ASC, s.segment_id ASC
+                 LIMIT ?3",
+            )?;
+            let rows = stmt.query_map(params![from_utc_ms, to_utc_ms, fetch_limit], map_row)?;
+            for row in rows {
+                let (seg_t, game_id, exe_key, display_name, color_rgb, sess_state, width, height) =
+                    row?;
+                items.push(TimelineSegmentEntry {
+                    segment: tuple_to_segment_record(seg_t)?,
+                    game_id,
+                    exe_key,
+                    game_display_name: display_name,
+                    game_color_rgb: color_rgb as u32,
+                    session_state: SessionDbState::from_str(&sess_state)?,
+                    width: width as u32,
+                    height: height as u32,
+                });
+            }
+        }
+
+        let has_more = items.len() > effective_limit;
+        if has_more {
+            items.truncate(effective_limit);
+        }
+        let next_cursor = if has_more {
+            items.last().map(|last| TimelineCursor {
+                start_utc_ms: last.segment.start_utc_ms,
+                segment_id: last.segment.segment_id,
+            })
+        } else {
+            None
+        };
+
+        Ok(TimelinePage {
+            items,
+            next_cursor,
+            has_more,
+        })
+    }
+
+    /// Lista miniaturas de uma sessão dentro de `[from_ms, to_ms)` com paginação (até 128 por página).
+    /// Exclui segmentos em `deleting` para nunca expor arquivos em remoção pela FIFO (seção 7.3).
+    pub fn list_thumbnails_in_range(
+        &self,
+        session_id: i64,
+        from_ms: u64,
+        to_ms: u64,
+        cursor: Option<ThumbnailCursor>,
+        limit: usize,
+    ) -> Result<(Vec<ThumbnailRecord>, Option<ThumbnailCursor>, bool), StoreError> {
+        if to_ms <= from_ms {
+            return Ok((Vec::new(), None, false));
+        }
+        let effective_limit = limit.clamp(1, 128);
+        let fetch_limit = (effective_limit + 1) as i64;
+        let mut items = Vec::with_capacity(effective_limit + 1);
+
+        let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<ThumbnailRecord> {
+            Ok(ThumbnailRecord {
+                thumbnail_id: r.get(0)?,
+                segment_id: r.get(1)?,
+                session_id: r.get(2)?,
+                timestamp_ms: r.get::<_, i64>(3)? as u64,
+                rel_path: r.get(4)?,
+                size_bytes: r.get::<_, i64>(5)? as u64,
+                width: r.get::<_, i64>(6)? as u32,
+                height: r.get::<_, i64>(7)? as u32,
+            })
+        };
+
+        if let Some(c) = cursor {
+            let mut stmt = self.conn.prepare(
+                "SELECT t.thumbnail_id, t.segment_id, s.session_id, t.timestamp_ms,
+                        t.rel_path, t.size_bytes, t.width, t.height
+                 FROM thumbnails t
+                 JOIN segments s ON s.segment_id = t.segment_id
+                 WHERE s.session_id = ?1 AND s.state = 'ready'
+                   AND t.timestamp_ms >= ?2 AND t.timestamp_ms < ?3
+                   AND (t.timestamp_ms > ?4 OR (t.timestamp_ms = ?4 AND t.thumbnail_id > ?5))
+                 ORDER BY t.timestamp_ms ASC, t.thumbnail_id ASC
+                 LIMIT ?6",
+            )?;
+            let rows = stmt.query_map(
+                params![
+                    session_id,
+                    from_ms as i64,
+                    to_ms as i64,
+                    c.timestamp_ms as i64,
+                    c.thumbnail_id,
+                    fetch_limit
+                ],
+                map_row,
+            )?;
+            for r in rows {
+                items.push(r?);
+            }
+        } else {
+            let mut stmt = self.conn.prepare(
+                "SELECT t.thumbnail_id, t.segment_id, s.session_id, t.timestamp_ms,
+                        t.rel_path, t.size_bytes, t.width, t.height
+                 FROM thumbnails t
+                 JOIN segments s ON s.segment_id = t.segment_id
+                 WHERE s.session_id = ?1 AND s.state = 'ready'
+                   AND t.timestamp_ms >= ?2 AND t.timestamp_ms < ?3
+                 ORDER BY t.timestamp_ms ASC, t.thumbnail_id ASC
+                 LIMIT ?4",
+            )?;
+            let rows = stmt.query_map(
+                params![session_id, from_ms as i64, to_ms as i64, fetch_limit],
+                map_row,
+            )?;
+            for r in rows {
+                items.push(r?);
+            }
+        }
+
+        let has_more = items.len() > effective_limit;
+        if has_more {
+            items.truncate(effective_limit);
+        }
+        let next_cursor = if has_more {
+            items.last().map(|last| ThumbnailCursor {
+                timestamp_ms: last.timestamp_ms,
+                thumbnail_id: last.thumbnail_id,
+            })
+        } else {
+            None
+        };
+
+        Ok((items, next_cursor, has_more))
+    }
+
+    /// Resolve uma miniatura e a `root_path` da sessão somente quando o segmento pai está `ready`.
+    /// Retorna `Ok(None)` (`Gone`) se o segmento estiver `deleting`, `lost` ou já removido pela FIFO.
+    pub fn get_thumbnail_for_preview(
+        &self,
+        thumbnail_id: i64,
+    ) -> Result<Option<(ThumbnailRecord, String)>, StoreError> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT t.thumbnail_id, t.segment_id, s.session_id, t.timestamp_ms,
+                        t.rel_path, t.size_bytes, t.width, t.height, sess.root_path
+                 FROM thumbnails t
+                 JOIN segments s ON s.segment_id = t.segment_id
+                 JOIN sessions sess ON sess.session_id = s.session_id
+                 WHERE t.thumbnail_id = ?1 AND s.state = 'ready'",
+                params![thumbnail_id],
+                |r| {
+                    Ok((
+                        ThumbnailRecord {
+                            thumbnail_id: r.get(0)?,
+                            segment_id: r.get(1)?,
+                            session_id: r.get(2)?,
+                            timestamp_ms: r.get::<_, i64>(3)? as u64,
+                            rel_path: r.get(4)?,
+                            size_bytes: r.get::<_, i64>(5)? as u64,
+                            width: r.get::<_, i64>(6)? as u32,
+                            height: r.get::<_, i64>(7)? as u32,
+                        },
+                        r.get::<_, String>(8)?,
+                    ))
+                },
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    /// Lista jobs de exportação recentes (fila ativa + histórico) para exibição na UI.
+    pub fn list_recent_exports(&self, limit: usize) -> Result<Vec<ExportOutcomeRecord>, StoreError> {
+        let lim = limit.clamp(1, 200) as i64;
+        let mut stmt = self.conn.prepare(
+            "SELECT export_id FROM exports ORDER BY created_utc_ms DESC, export_id DESC LIMIT ?1",
+        )?;
+        let ids: Vec<i64> = stmt
+            .query_map(params![lim], |r| r.get::<_, i64>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut out = Vec::with_capacity(ids.len());
+        for id in ids {
+            if let Some(outcome) = self.get_export_outcome(id)? {
+                out.push(outcome);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Lista todos os jogos conhecidos no índice SQLite com suas cores determinísticas.
+    pub fn list_games(&self) -> Result<Vec<GameRecord>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT game_id, exe_key, display_name, color_rgb FROM games ORDER BY display_name ASC, game_id ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(GameRecord {
+                game_id: r.get(0)?,
+                exe_key: r.get(1)?,
+                display_name: r.get(2)?,
+                color_rgb: r.get::<_, i64>(3)? as u32,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
     }
 }
 
