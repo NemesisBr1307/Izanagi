@@ -267,7 +267,7 @@ impl AppConfig {
             || self.aac_bitrate_bps != other.aac_bitrate_bps
             || self.ultrawide_16_9_crop != other.ultrawide_16_9_crop
             || self.allow_software_h264 != other.allow_software_h264
-            || self.audio != other.audio
+            || self.audio.microphone_enabled != other.audio.microphone_enabled
     }
 
     /// Valida todos os limites, ganhos e restrições de diretório da spec (seções 1, 5, 7.1 e 7.3).

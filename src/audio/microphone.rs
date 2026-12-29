@@ -2,7 +2,9 @@
 use crate::audio::process_loopback::CapturedAudioEvent;
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
+#[cfg(not(windows))]
+use std::sync::Arc;
+use std::sync::Mutex;
 
 /// Telemetria leve compartilhada entre a captura ativa de microfone e o teste de volume (VU meter).
 /// Evita abrir uma segunda instância WASAPI quando já existe gravação de microfone ativa.

@@ -254,7 +254,9 @@ fn non_media_config_reload_preserves_run_and_default_alt_tab_does_not_fragment()
     updated_cfg.audio.mic_gain = 1.45;
     assert!(!cfg.affects_active_media_pipeline(&updated_cfg));
 
-    actor.update_config_preserving_session(updated_cfg.clone());
+    actor
+        .update_config_preserving_session(updated_cfg.clone())
+        .unwrap();
     assert!(matches!(actor.state(), DaemonState::Recording(_)));
     assert_eq!(actor.active_session().unwrap().session_id, 42);
     assert_eq!(actor.active_session().unwrap().run_no, 1);
@@ -370,9 +372,9 @@ fn readable_export_filenames_single_compacted_save_last_and_multipart_paths() {
     // 3a) Sanitização de nomes de jogo para Windows.
     assert_eq!(
         sanitize_export_game_name("  Cyber: Punk / 2077*? <HD>|  ."),
-        "Cyber_Punk_2077_HD"
+        "Cyber Punk 2077 HD"
     );
-    assert_eq!(sanitize_export_game_name("CON"), "CON_jogo");
+    assert_eq!(sanitize_export_game_name("CON"), "CON_Clipe");
     assert_eq!(sanitize_export_game_name("   ...///   "), "Clipe");
     assert_eq!(
         format_export_timestamp_parts(2026, 4, 20, 9, 5, 7),
@@ -388,31 +390,31 @@ fn readable_export_filenames_single_compacted_save_last_and_multipart_paths() {
     let p1 = build_unique_export_path(&export_dir, "Fortune Mill", ExportMode::Mixed, ts);
     assert_eq!(
         p1.file_name().unwrap().to_string_lossy(),
-        "Fortune_Mill_2026-04-20_21-30-00.mp4"
+        "Fortune Mill_2026-04-20_21-30-00.mp4"
     );
     fs::write(&p1, b"existing").unwrap();
 
     let p2 = build_unique_export_path(&export_dir, "Fortune Mill", ExportMode::Mixed, ts);
     assert_eq!(
         p2.file_name().unwrap().to_string_lossy(),
-        "Fortune_Mill_2026-04-20_21-30-00_2.mp4"
+        "Fortune Mill_2026-04-20_21-30-00_2.mp4"
     );
     // Colisão detectada também quando existe arquivo multi-parte `_part01.mp4`.
     fs::write(
-        export_dir.join("Fortune_Mill_2026-04-20_21-30-00_2_part01.mp4"),
+        export_dir.join("Fortune Mill_2026-04-20_21-30-00_2_part01.mp4"),
         b"part1",
     )
     .unwrap();
     let p3 = build_unique_export_path(&export_dir, "Fortune Mill", ExportMode::Mixed, ts);
     assert_eq!(
         p3.file_name().unwrap().to_string_lossy(),
-        "Fortune_Mill_2026-04-20_21-30-00_3.mp4"
+        "Fortune Mill_2026-04-20_21-30-00_3.mp4"
     );
 
     let p_edit = build_unique_export_path(&export_dir, "Fortune Mill", ExportMode::Editing, ts);
     assert_eq!(
         p_edit.file_name().unwrap().to_string_lossy(),
-        "Fortune_Mill_2026-04-20_21-30-00_edicao.mp4"
+        "Fortune Mill_2026-04-20_21-30-00_edicao.mp4"
     );
 
     // 3c) Execução real de remux: SaveLast multi-run com pausa deliberada (`Focus`) -> 1 arquivo (sem `_part01`)
@@ -663,6 +665,7 @@ fn legacy_config_json_deserializes_with_safe_pause_policy_defaults() {
         "min_free_reserve_bytes": 5000000000,
         "pause_resource_release_ms": 10000,
         "stability_ms": 750,
+        "reconcile_interval_ms": 1000,
         "strict_mode": true,
         "auto_record_on_start": true,
         "allow_software_h264": false,

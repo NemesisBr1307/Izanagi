@@ -869,7 +869,10 @@ fn render_mic_vu_tester(
             let x = rect.left() + width * dbfs_to_normalized(tick_db);
             painter.line_segment(
                 [egui::pos2(x, rect.top()), egui::pos2(x, rect.bottom())],
-                egui::Stroke::new(1.0, egui::Color32::from_rgba_unmultiplied(255, 255, 255, 45)),
+                egui::Stroke::new(
+                    1.0_f32,
+                    egui::Color32::from_rgba_unmultiplied(255, 255, 255, 45),
+                ),
             );
         }
 
@@ -887,7 +890,7 @@ fn render_mic_vu_tester(
                 };
                 painter.line_segment(
                     [egui::pos2(px, rect.top() + 1.0), egui::pos2(px, rect.bottom() - 1.0)],
-                    egui::Stroke::new(2.0, peak_color),
+                    egui::Stroke::new(2.0_f32, peak_color),
                 );
             }
         }
@@ -895,7 +898,7 @@ fn render_mic_vu_tester(
         painter.rect_stroke(
             rect,
             3.0,
-            egui::Stroke::new(1.0, egui::Color32::from_gray(75)),
+            egui::Stroke::new(1.0_f32, egui::Color32::from_gray(75)),
             egui::StrokeKind::Inside,
         );
 
