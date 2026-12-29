@@ -1,4 +1,4 @@
-use izanagi::daemon::clock::FakeClock;
+use izanagi::daemon::clock::{FakeClock, DEFAULT_FAKE_QPC_FREQUENCY};
 use izanagi::daemon::config::{AppConfig, ConfigPatch, GB_DECIMAL};
 use izanagi::daemon::shortcuts::ShortcutBinding;
 use izanagi::daemon::{OpenUiDebouncer, UiSpawnDecision, UiSpawnGuard};
@@ -205,7 +205,11 @@ fn set_config_persists_revision_and_switches_buffer_root_without_reverting() {
     let db_a = root_a.dir().join("index.sqlite");
     let store_a = StoreIndex::open(&db_a).unwrap();
 
-    let clock = Arc::new(FakeClock::new(1_700_000_000_000));
+    let clock = Arc::new(FakeClock::new(
+        1_700_000_000_000,
+        0,
+        DEFAULT_FAKE_QPC_FREQUENCY,
+    ));
     let allow_exit = Arc::new(AtomicBool::new(false));
     let router = IpcRouter::new("secret-token", Some(store_a), clock, allow_exit)
         .with_managed_root(root_a);
