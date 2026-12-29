@@ -611,7 +611,7 @@ impl SelectionExportController {
     }
 }
 
-/// Comandos emitidos pelos widgets de exportação para o loop principal do `IzanagiUiApp`.
+/// Comandos emitidos pelos widgets de transporte e exportação para o loop principal do `IzanagiUiApp`.
 #[derive(Debug, Clone)]
 pub enum ExportUiAction {
     PlanPreview(ExportMode),
@@ -619,13 +619,318 @@ pub enum ExportUiAction {
     ConfirmActivePlan,
     CancelActivePlan,
     SwitchStrategy(MultiRunStrategy),
+    SelectMode(ExportMode),
+    ExportPrimary,
+    ClearTrim,
+    TogglePlayPause,
+    SeekRelativeMs(i64),
+    SetInAtPlayhead,
+    SetOutAtPlayhead,
+    SelectSession { session_id: i64, game_name: String },
+    ReloadTimeline,
     CancelExportJob(i64),
     RefreshExports,
     RevealInExplorer(String),
 }
 
-/// Renderiza a barra de seleção In/Out, alerta explícito de pausas compactadas,
-/// leitura do snap IDR e o Split Button de exportação (`Exportar Clipe` / `Exportar para Edição`).
+/// Barra de transporte e exportação no estilo Steam Game Recording:
+/// - Esquerda: seletor compacto de sessão + posição atual / duração legíveis (`00:10.2 / 00:30.0`).
+/// - Centro: `-10s`, `Play / Pause` (com atalho Espaço), `+10s`, mais botões discretos `Início aqui` / `Fim aqui`.
+/// - Direita: seletor compacto de modo (`Mixado` / `Para Edição`), botão principal `Exportar Clipe` e `Limpar corte`.
+/// - Abaixo: resumo humano único (`Corte: 01:51 -> 02:53 (1m02s) · ~62,7 MB`) com nota discreta de pré-roll IDR.
+#[allow(clippy::too_many_arguments)]
+pub fn render_steam_transport_and_export_bar(
+    ui: &mut egui::Ui,
+    controller: &mut SelectionExportController,
+    sessions: &[(i64, String, u32, usize)],
+    selected_session_id: Option<i64>,
+    playhead_ms: u64,
+    session_duration_ms: u64,
+    is_playing: bool,
+    drive_compiled: bool,
+    pause_hint_runs: usize,
+    pause_hint_ms: u64,
+    pause_requires_split: bool,
+) -> Option<ExportUiAction> {
+    let mut action = None;
+
+    egui::Frame::group(ui.style())
+        .fill(egui::Color32::from_rgb(20, 24, 34))
+        .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(44, 52, 68)))
+        .show(ui, |ui| {
+            // Linha principal estilo Steam: Esquerda (Sessão + Relógio) | Centro (Transporte) | Direita (Modo + Exportar).
+            ui.horizontal_wrapped(|ui| {
+                // --- ESQUERDA: seletor compacto de sessão + posição / duração legíveis ---
+                if !sessions.is_empty() {
+                    let current_label = selected_session_id
+                        .and_then(|sid| {
+                            sessions
+                                .iter()
+                                .find(|(id, _, _, _)| *id == sid)
+                                .map(|(id, name, _, _)| format!("#{id} {name}"))
+                        })
+                        .unwrap_or_else(|| "Sessão".to_string());
+
+                    egui::ComboBox::from_id_salt("izanagi_session_selector")
+                        .selected_text(current_label)
+                        .width(155.0_f32)
+                        .show_ui(ui, |ui| {
+                            for (sid, name, color_rgb, count) in sessions {
+                                let selected = selected_session_id == Some(*sid);
+                                let dot_color = crate::ui::timeline::color32_from_rgb(*color_rgb);
+                                let label = egui::RichText::new(format!(
+                                    "#{sid} {name} ({count} seg)"
+                                ))
+                                .color(if selected {
+                                    egui::Color32::WHITE
+                                } else {
+                                    dot_color
+                                });
+                                if ui.selectable_label(selected, label).clicked() && !selected {
+                                    action = Some(ExportUiAction::SelectSession {
+                                        session_id: *sid,
+                                        game_name: name.clone(),
+                                    });
+                                }
+                            }
+                        });
+                } else if ui.small_button("Atualizar").clicked() {
+                    action = Some(ExportUiAction::ReloadTimeline);
+                }
+
+                let time_readout = format!(
+                    "{} / {}",
+                    crate::ui::timeline::format_timeline_clock(playhead_ms, true),
+                    crate::ui::timeline::format_timeline_clock(session_duration_ms, true),
+                );
+                ui.monospace(
+                    egui::RichText::new(time_readout)
+                        .size(12.5_f32)
+                        .color(egui::Color32::from_gray(230)),
+                );
+
+                ui.separator();
+
+                // --- CENTRO: controles de reprodução e marcadores rápidos ---
+                let has_session = selected_session_id.is_some();
+                if ui
+                    .add_enabled(has_session, egui::Button::new("-10s"))
+                    .on_hover_text("Voltar 10 segundos")
+                    .clicked()
+                {
+                    action = Some(ExportUiAction::SeekRelativeMs(-10_000));
+                }
+
+                let play_label = if is_playing { "Pausar" } else { "Play" };
+                let play_fill = if is_playing {
+                    egui::Color32::from_rgb(60, 74, 98)
+                } else {
+                    egui::Color32::from_rgb(48, 92, 148)
+                };
+                if ui
+                    .add_enabled(
+                        has_session,
+                        egui::Button::new(egui::RichText::new(play_label).strong()).fill(play_fill),
+                    )
+                    .on_hover_text("Reproduzir / Pausar (tecla Espaço)")
+                    .clicked()
+                {
+                    action = Some(ExportUiAction::TogglePlayPause);
+                }
+
+                if ui
+                    .add_enabled(has_session, egui::Button::new("+10s"))
+                    .on_hover_text("Avançar 10 segundos")
+                    .clicked()
+                {
+                    action = Some(ExportUiAction::SeekRelativeMs(10_000));
+                }
+
+                ui.separator();
+
+                if ui
+                    .add_enabled_ui(has_session, |ui| ui.small_button("Início aqui"))
+                    .inner
+                    .on_hover_text("Mover a alça de início do corte para a posição atual do playhead")
+                    .clicked()
+                {
+                    action = Some(ExportUiAction::SetInAtPlayhead);
+                }
+                if ui
+                    .add_enabled_ui(has_session, |ui| ui.small_button("Fim aqui"))
+                    .inner
+                    .on_hover_text("Mover a alça de fim do corte para a posição atual do playhead")
+                    .clicked()
+                {
+                    action = Some(ExportUiAction::SetOutAtPlayhead);
+                }
+
+                // --- DIREITA: seletor compacto Mixado / Para Edição + Exportar Clipe + Limpar corte ---
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let can_export = controller.has_valid_selection();
+
+                    if ui
+                        .add_enabled(
+                            can_export,
+                            egui::Button::new(
+                                egui::RichText::new("Exportar Clipe")
+                                    .strong()
+                                    .color(egui::Color32::WHITE),
+                            )
+                            .fill(egui::Color32::from_rgb(38, 132, 212)),
+                        )
+                        .on_hover_text(match controller.selected_mode {
+                            ExportMode::Mixed => ExportSplitAction::ExportClipMixed.tracks_summary(),
+                            ExportMode::Editing => {
+                                ExportSplitAction::ExportForEditingMultitrack.tracks_summary()
+                            }
+                        })
+                        .clicked()
+                    {
+                        action = Some(ExportUiAction::ExportPrimary);
+                    }
+
+                    if drive_compiled
+                        && ui
+                            .add_enabled_ui(can_export, |ui| ui.small_button("Drive"))
+                            .inner
+                            .on_hover_text("Exportar e enviar para o Google Drive")
+                            .clicked()
+                    {
+                        action = Some(ExportUiAction::SplitButton(
+                            ExportSplitAction::ExportAndUploadDrive,
+                        ));
+                    }
+
+                    if ui
+                        .add_enabled_ui(has_session, |ui| ui.small_button("Limpar corte"))
+                        .inner
+                        .on_hover_text("Redefinir o corte para toda a sessão")
+                        .clicked()
+                    {
+                        action = Some(ExportUiAction::ClearTrim);
+                    }
+
+                    // Seletor compacto de modo (`Mixado` / `Para Edição`).
+                    let editing_selected = controller.selected_mode == ExportMode::Editing;
+                    if ui
+                        .selectable_label(editing_selected, "Para Edição")
+                        .on_hover_text(
+                            "Exporta Vídeo + faixas separadas de áudio (Jogo, Discord e Microfone)",
+                        )
+                        .clicked()
+                        && !editing_selected
+                    {
+                        action = Some(ExportUiAction::SelectMode(ExportMode::Editing));
+                    }
+                    let mixed_selected = controller.selected_mode == ExportMode::Mixed;
+                    if ui
+                        .selectable_label(mixed_selected, "Mixado")
+                        .on_hover_text("Exporta Vídeo + trilha de áudio mixada pronta para compartilhar")
+                        .clicked()
+                        && !mixed_selected
+                    {
+                        action = Some(ExportUiAction::SelectMode(ExportMode::Mixed));
+                    }
+                });
+            });
+
+            // Linha secundária limpa: resumo único do corte + nota discreta de pré-roll IDR + opção de pausa se aplicável.
+            if controller.has_valid_selection() {
+                ui.add_space(4.0_f32);
+                let est_bytes = controller
+                    .active_plan
+                    .as_ref()
+                    .map(|p| p.estimated_output_bytes);
+                let summary = crate::ui::timeline::format_trim_summary(
+                    controller.requested_in_ms,
+                    controller.requested_out_ms,
+                    controller.snapped_in_ms,
+                    est_bytes,
+                );
+
+                ui.horizontal_wrapped(|ui| {
+                    ui.small(
+                        egui::RichText::new(&summary.main_line)
+                            .color(egui::Color32::from_gray(225)),
+                    );
+                    if let Some(note) = &summary.preroll_note {
+                        ui.small(
+                            egui::RichText::new(format!("({note})"))
+                                .color(egui::Color32::from_rgb(115, 205, 155)),
+                        )
+                        .on_hover_text(
+                            "Para exportar sem recodificar e sem perder qualidade, o vídeo começa no keyframe IDR imediatamente anterior ao ponto escolhido.",
+                        );
+                    }
+
+                    let plan_runs = controller.active_plan.as_ref().map(|p| p.run_count).unwrap_or(0);
+                    let plan_pause_ms = controller
+                        .active_plan
+                        .as_ref()
+                        .map(|p| p.compacted_pause_ms)
+                        .unwrap_or(0);
+                    let effective_runs = plan_runs.max(pause_hint_runs);
+                    let effective_pause_ms = plan_pause_ms.max(pause_hint_ms);
+
+                    if effective_runs > 1 || effective_pause_ms > 0 {
+                        ui.separator();
+                        ui.small(
+                            egui::RichText::new(format!(
+                                "Pausa de {} na seleção:",
+                                crate::ui::timeline::format_duration_compact(effective_pause_ms)
+                            ))
+                            .color(egui::Color32::from_rgb(235, 190, 75)),
+                        );
+                        let compact_selected =
+                            controller.multi_run_strategy == MultiRunStrategy::CompactWithElst;
+                        if ui
+                            .add_enabled_ui(!pause_requires_split, |ui| {
+                                ui.selectable_label(compact_selected, "Juntar pausas")
+                            })
+                            .inner
+                            .on_hover_text("Gera um único MP4 removendo a pausa")
+                            .clicked()
+                            && !compact_selected
+                        {
+                            action = Some(ExportUiAction::SwitchStrategy(
+                                MultiRunStrategy::CompactWithElst,
+                            ));
+                        }
+                        let split_selected =
+                            controller.multi_run_strategy == MultiRunStrategy::SplitByRunNo;
+                        if ui
+                            .selectable_label(split_selected, "Dividir por trecho")
+                            .on_hover_text("Gera arquivos separados para cada trecho gravado")
+                            .clicked()
+                            && !split_selected
+                        {
+                            action = Some(ExportUiAction::SwitchStrategy(
+                                MultiRunStrategy::SplitByRunNo,
+                            ));
+                        }
+                    }
+                });
+            }
+
+            if let Some(err) = &controller.last_error {
+                ui.add_space(2.0_f32);
+                ui.colored_label(egui::Color32::from_rgb(235, 95, 95), err);
+            } else if !controller.last_feedback.is_empty()
+                && controller.last_feedback != "Selecione um intervalo In/Out na linha do tempo."
+            {
+                ui.add_space(2.0_f32);
+                ui.small(
+                    egui::RichText::new(&controller.last_feedback)
+                        .color(egui::Color32::from_gray(175)),
+                );
+            }
+        });
+
+    action
+}
+
+/// Compatibilidade mantida para chamadas legadas: delega para o novo layout compacto sem botões manuais de IDR.
 pub fn render_export_controls(
     ui: &mut egui::Ui,
     controller: &mut SelectionExportController,
@@ -634,214 +939,22 @@ pub fn render_export_controls(
     pause_hint_ms: u64,
     pause_requires_split: bool,
 ) -> Option<ExportUiAction> {
-    let mut action = None;
-
-    ui.group(|ui| {
-        ui.horizontal_wrapped(|ui| {
-            ui.strong("Seleção e Exportação (sem recodificação)");
-            ui.separator();
-            ui.label(format!(
-                "Solicitado: {} -> {} ({})",
-                format_ms_short(controller.requested_in_ms),
-                format_ms_short(controller.requested_out_ms),
-                format_ms_short(
-                    controller
-                        .requested_out_ms
-                        .saturating_sub(controller.requested_in_ms)
-                )
-            ));
-            if let (Some(ain), Some(aout)) = (controller.snapped_in_ms, controller.snapped_out_ms) {
-                ui.separator();
-                let preroll = controller.idr_preroll_ms();
-                ui.colored_label(
-                    egui::Color32::from_rgb(100, 210, 140),
-                    format!(
-                        "IDR efetivo: {} -> {} (pré-roll: +{} ms)",
-                        format_ms_short(ain),
-                        format_ms_short(aout),
-                        preroll
-                    ),
-                );
-            }
-        });
-
-        let plan_runs = controller.active_plan.as_ref().map(|p| p.run_count).unwrap_or(0);
-        let plan_pause_ms = controller
-            .active_plan
-            .as_ref()
-            .map(|p| p.compacted_pause_ms)
-            .unwrap_or(0);
-        let effective_runs = plan_runs.max(pause_hint_runs);
-        let effective_pause_ms = plan_pause_ms.max(pause_hint_ms);
-
-        // Aviso explícito de pausas compactadas (`Paused(A)` / múltiplos `run_no`).
-        if effective_runs > 1 || effective_pause_ms > 0 {
-            ui.add_space(4.0);
-            egui::Frame::group(ui.style())
-                .fill(egui::Color32::from_rgba_unmultiplied(230, 170, 40, 28))
-                .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(230, 175, 45)))
-                .show(ui, |ui| {
-                    ui.colored_label(
-                        egui::Color32::from_rgb(245, 195, 70),
-                        format!(
-                            "[!] Pausas detectadas na seleção: {} trechos (run_no), {} excluídos na compactação.",
-                            effective_runs,
-                            format_ms_short(effective_pause_ms)
-                        ),
-                    );
-                    ui.horizontal_wrapped(|ui| {
-                        let compact_selected =
-                            controller.multi_run_strategy == MultiRunStrategy::CompactWithElst;
-                        if ui
-                            .add_enabled(
-                                !pause_requires_split,
-                                egui::RadioButton::new(compact_selected, "Compactar pausas (MP4 único via elst)"),
-                            )
-                            .clicked()
-                        {
-                            action = Some(ExportUiAction::SwitchStrategy(
-                                MultiRunStrategy::CompactWithElst,
-                            ));
-                        }
-                        if ui
-                            .radio(
-                                controller.multi_run_strategy == MultiRunStrategy::SplitByRunNo,
-                                "Fallback: dividir em arquivos por trecho (run_no)",
-                            )
-                            .clicked()
-                        {
-                            action = Some(ExportUiAction::SwitchStrategy(
-                                MultiRunStrategy::SplitByRunNo,
-                            ));
-                        }
-                    });
-                    if controller.multi_run_strategy == MultiRunStrategy::CompactWithElst {
-                        ui.checkbox(
-                            &mut controller.multi_run_confirmed,
-                            "Confirmo juntar os trechos removendo as pausas deliberadas",
-                        );
-                    }
-                });
-        }
-
-        ui.add_space(6.0);
-        let can_export = controller.has_valid_selection();
-
-        ui.horizontal_wrapped(|ui| {
-            // Split Button principal: Exportar Clipe (Mixado) + menu suspenso para Edição (Multifaixa) / Drive.
-            if ui
-                .add_enabled(
-                    can_export,
-                    egui::Button::new("Exportar Clipe (Mixado)")
-                        .fill(egui::Color32::from_rgb(42, 130, 195)),
-                )
-                .on_hover_text(ExportSplitAction::ExportClipMixed.tracks_summary())
-                .clicked()
-            {
-                action = Some(ExportUiAction::SplitButton(
-                    ExportSplitAction::ExportClipMixed,
-                ));
-            }
-
-            ui.menu_button("v Modos", |ui| {
-                if ui
-                    .add_enabled(
-                        can_export,
-                        egui::Button::new("Exportar Clipe (Vídeo + Mix)"),
-                    )
-                    .clicked()
-                {
-                    action = Some(ExportUiAction::SplitButton(
-                        ExportSplitAction::ExportClipMixed,
-                    ));
-                    ui.close_menu();
-                }
-                if ui
-                    .add_enabled(
-                        can_export,
-                        egui::Button::new("Exportar para Edição (Vídeo + Jogo/Discord/Mic)"),
-                    )
-                    .clicked()
-                {
-                    action = Some(ExportUiAction::SplitButton(
-                        ExportSplitAction::ExportForEditingMultitrack,
-                    ));
-                    ui.close_menu();
-                }
-                ui.separator();
-                let drive_label = if drive_compiled {
-                    "Exportar e Enviar para o Drive (B13)"
-                } else {
-                    "Exportar e Enviar para o Drive (indisponível — sem feature `drive`)"
-                };
-                if ui
-                    .add_enabled(can_export, egui::Button::new(drive_label))
-                    .clicked()
-                {
-                    action = Some(ExportUiAction::SplitButton(
-                        ExportSplitAction::ExportAndUploadDrive,
-                    ));
-                    ui.close_menu();
-                }
-            });
-
-            if ui
-                .add_enabled(can_export, egui::Button::new("Pré-planejar IDR (Mix)"))
-                .clicked()
-            {
-                action = Some(ExportUiAction::PlanPreview(ExportMode::Mixed));
-            }
-            if ui
-                .add_enabled(can_export, egui::Button::new("Pré-planejar IDR (Edição)"))
-                .clicked()
-            {
-                action = Some(ExportUiAction::PlanPreview(ExportMode::Editing));
-            }
-
-            if let Some(plan) = &controller.active_plan {
-                ui.separator();
-                let confirm_ready = !plan.requires_multi_run_confirmation
-                    || plan.strategy == MultiRunStrategy::SplitByRunNo
-                    || controller.multi_run_confirmed;
-                if ui
-                    .add_enabled(
-                        confirm_ready,
-                        egui::Button::new(format!("Confirmar Plano #{}", plan.export_id)),
-                    )
-                    .clicked()
-                {
-                    action = Some(ExportUiAction::ConfirmActivePlan);
-                }
-                if ui.button("Cancelar Plano").clicked() {
-                    action = Some(ExportUiAction::CancelActivePlan);
-                }
-            }
-        });
-
-        if let Some(plan) = &controller.active_plan {
-            ui.add_space(4.0);
-            let mode_desc = match plan.mode {
-                ExportMode::Mixed => ExportSplitAction::ExportClipMixed.tracks_summary(),
-                ExportMode::Editing => ExportSplitAction::ExportForEditingMultitrack.tracks_summary(),
-            };
-            ui.small(format!(
-                "Plano reservado #{} | {} | {} segmento(s) pinados | estimativa: {:.2} MB | destino: {}",
-                plan.export_id,
-                mode_desc,
-                plan.pinned_segment_ids.len(),
-                plan.estimated_output_bytes as f64 / 1_000_000.0,
-                plan.local_path
-            ));
-        }
-
-        if let Some(err) = &controller.last_error {
-            ui.colored_label(egui::Color32::from_rgb(230, 90, 90), err);
-        } else if !controller.last_feedback.is_empty() {
-            ui.small(&controller.last_feedback);
-        }
-    });
-
-    action
+    let dur = controller
+        .requested_out_ms
+        .saturating_sub(controller.requested_in_ms);
+    render_steam_transport_and_export_bar(
+        ui,
+        controller,
+        &[],
+        controller.session_id,
+        controller.requested_in_ms,
+        dur,
+        false,
+        drive_compiled,
+        pause_hint_runs,
+        pause_hint_ms,
+        pause_requires_split,
+    )
 }
 
 /// Renderiza a fila e o histórico recente de exportações com estado, progresso e cancelamento.

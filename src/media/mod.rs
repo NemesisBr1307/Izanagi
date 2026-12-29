@@ -1,5 +1,6 @@
 pub mod fragment;
 pub mod init;
+pub mod preview_decoder;
 pub mod remux;
 pub mod samples;
 
@@ -175,6 +176,12 @@ pub use remux::{
     InitTrackDescriptor, InspectedExportedMp4, InspectedExportedTrack, MdatLayout64,
     MultiRunStrategy, PlannedRunSlice, PreparedRemuxPlan, RemuxError, RemuxOutputReport,
     RemuxPlanSummary, RemuxSourceFragment, REMUX_STREAM_BUFFER_BYTES,
+};
+pub use preview_decoder::{
+    avcc_sample_to_annex_b, compute_preview_target_size, extract_avcc_from_init_mp4,
+    nv12_to_rgba_scaled, AvcDecoderConfig, DecodedPreviewFrame, PreviewDecodeError,
+    PreviewPlaybackClock, PreviewSegmentSource, SessionMediaLayout, SessionVideoReader,
+    DEFAULT_PREVIEW_MAX_HEIGHT, DEFAULT_PREVIEW_MAX_WIDTH,
 };
 pub use samples::{
     annex_b_to_avcc, avcc_contains_idr, extract_sps_pps_from_annex_b, parse_annex_b_nalus,

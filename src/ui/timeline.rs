@@ -1,29 +1,423 @@
 use crate::ipc::protocol::ThumbnailDescriptor;
 use crate::store::index::{TimelineCursor, TimelineSegmentEntry};
-use crate::ui::export::format_ms_short;
-use crate::ui::preview::{find_nearest_thumbnail, PreviewTextureManager};
+use crate::ui::preview::PreviewTextureManager;
 use eframe::egui;
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 
-/// Zoom mínimo/máximo da linha do tempo em milissegundos por pixel.
-pub const MIN_ZOOM_MS_PER_PX: f64 = 20.0;
-pub const MAX_ZOOM_MS_PER_PX: f64 = 60_000.0;
-pub const DEFAULT_ZOOM_MS_PER_PX: f64 = 150.0;
-pub const DEFAULT_TIMELINE_PAGE_LIMIT: u32 = 128;
+/// Limite padrão de segmentos por página IPC `QueryTimeline` (seção 4: até 500 por consulta).
+pub const DEFAULT_TIMELINE_PAGE_LIMIT: u32 = 250;
+/// Zoom inicial em milissegundos por pixel na faixa da linha do tempo.
+pub const DEFAULT_ZOOM_MS_PER_PX: f64 = 120.0;
+pub const MIN_ZOOM_MS_PER_PX: f64 = 10.0;
+pub const MAX_ZOOM_MS_PER_PX: f64 = 6_000.0;
+/// Duração mínima de um corte ao arrastar as alças In/Out (500 ms).
+pub const MIN_TRIM_DURATION_MS: u64 = 500;
+/// Limite de lacuna entre segmentos do mesmo run acima do qual tratamos como pausa visual.
+const GAP_THRESHOLD_MS: u64 = 1_500;
 
-/// Análise determinística de pausas deliberadas (`Paused(A)` / múltiplos `run_no`) dentro de uma seleção.
+/// Converte RGB `0x00RRGGBB` determinístico do SQLite (`games.color_rgb`) em `egui::Color32`.
+pub fn color32_from_rgb(rgb: u32) -> egui::Color32 {
+    egui::Color32::from_rgb(
+        ((rgb >> 16) & 0xFF) as u8,
+        ((rgb >> 8) & 0xFF) as u8,
+        (rgb & 0xFF) as u8,
+    )
+}
+
+/// Formata tempo de mídia em relógio legível (`MM:SS`, `MM:SS.d`, `HH:MM:SS` ou `HH:MM:SS.d`),
+/// nunca expondo milissegundos crus na interface.
+pub fn format_timeline_clock(ms: u64, with_tenths: bool) -> String {
+    let total_secs = ms / 1_000;
+    let tenths = (ms % 1_000) / 100;
+    let hours = total_secs / 3_600;
+    let mins = (total_secs % 3_600) / 60;
+    let secs = total_secs % 60;
+
+    if hours > 0 {
+        if with_tenths {
+            format!("{hours:02}:{mins:02}:{secs:02}.{tenths}")
+        } else {
+            format!("{hours:02}:{mins:02}:{secs:02}")
+        }
+    } else if with_tenths {
+        format!("{mins:02}:{secs:02}.{tenths}")
+    } else {
+        format!("{mins:02}:{secs:02}")
+    }
+}
+
+/// Formata duração humana compacta (`30s`, `1m02s`, `1h05m10s`).
+pub fn format_duration_compact(ms: u64) -> String {
+    let total_secs = (ms + 500) / 1_000;
+    let hours = total_secs / 3_600;
+    let mins = (total_secs % 3_600) / 60;
+    let secs = total_secs % 60;
+
+    if hours > 0 {
+        format!("{hours}h{mins:02}m{secs:02}s")
+    } else if mins > 0 {
+        format!("{mins}m{secs:02}s")
+    } else {
+        format!("{secs}s")
+    }
+}
+
+/// Formata tamanho em bytes no padrão pt-BR (`62,7 MB`, `1,24 GB`).
+pub fn format_bytes_pt_br(bytes: u64) -> String {
+    if bytes >= 1_000_000_000 {
+        format!("{:.2} GB", bytes as f64 / 1_000_000_000.0).replace('.', ",")
+    } else if bytes >= 1_000_000 {
+        format!("{:.1} MB", bytes as f64 / 1_000_000.0).replace('.', ",")
+    } else if bytes >= 1_000 {
+        format!("{:.0} KB", bytes as f64 / 1_000.0)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+/// Resumo humano único exibido ao lado de `Exportar Clipe`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrimSummaryText {
+    pub main_line: String,
+    pub preroll_note: Option<String>,
+}
+
+/// Constrói o resumo limpo da seleção de corte (ex.: `Corte: 01:51 -> 02:53 (1m02s) · ~62,7 MB`)
+/// e a nota discreta de pré-roll IDR quando o corte sem recodificação começa antes do ponto pedido.
+pub fn format_trim_summary(
+    requested_in_ms: u64,
+    requested_out_ms: u64,
+    snapped_in_ms: Option<u64>,
+    estimated_bytes: Option<u64>,
+) -> TrimSummaryText {
+    let duration_ms = requested_out_ms.saturating_sub(requested_in_ms);
+    let base = format!(
+        "Corte: {} -> {} ({})",
+        format_timeline_clock(requested_in_ms, false),
+        format_timeline_clock(requested_out_ms, false),
+        format_duration_compact(duration_ms),
+    );
+    let main_line = match estimated_bytes {
+        Some(bytes) if bytes > 0 => format!("{base} · ~{}", format_bytes_pt_br(bytes)),
+        _ => base,
+    };
+
+    let preroll_note = snapped_in_ms.and_then(|actual_in| {
+        let diff_ms = requested_in_ms.saturating_sub(actual_in);
+        if diff_ms >= 100 {
+            let secs = format!("{:.1}", diff_ms as f64 / 1_000.0).replace('.', ",");
+            Some(format!("início real -{secs} s para corte sem recodificar"))
+        } else {
+            None
+        }
+    });
+
+    TrimSummaryText {
+        main_line,
+        preroll_note,
+    }
+}
+
+/// Aplica arraste da alça esquerda (In), garantindo `min_ms <= in_ms < out_ms <= max_ms`
+/// e respeitando a duração mínima do corte.
+pub fn apply_trim_in_drag(
+    proposed_in_ms: u64,
+    current_out_ms: u64,
+    min_ms: u64,
+    max_ms: u64,
+) -> (u64, u64) {
+    if max_ms <= min_ms {
+        return (min_ms, max_ms);
+    }
+    let total = max_ms.saturating_sub(min_ms);
+    let min_span = MIN_TRIM_DURATION_MS.min(total).max(1);
+    let out_clamped = current_out_ms.clamp(min_ms.saturating_add(min_span), max_ms);
+    let max_in = out_clamped.saturating_sub(min_span).max(min_ms);
+    let in_clamped = proposed_in_ms.clamp(min_ms, max_in);
+    (in_clamped, out_clamped)
+}
+
+/// Aplica arraste da alça direita (Out), garantindo `min_ms <= in_ms < out_ms <= max_ms`
+/// e respeitando a duração mínima do corte.
+pub fn apply_trim_out_drag(
+    current_in_ms: u64,
+    proposed_out_ms: u64,
+    min_ms: u64,
+    max_ms: u64,
+) -> (u64, u64) {
+    if max_ms <= min_ms {
+        return (min_ms, max_ms);
+    }
+    let total = max_ms.saturating_sub(min_ms);
+    let min_span = MIN_TRIM_DURATION_MS.min(total).max(1);
+    let in_clamped = current_in_ms.clamp(min_ms, max_ms.saturating_sub(min_span));
+    let min_out = in_clamped.saturating_add(min_span).min(max_ms);
+    let out_clamped = proposed_out_ms.clamp(min_out, max_ms);
+    (in_clamped, out_clamped)
+}
+
+/// Desloca todo o intervalo `[orig_in_ms, orig_out_ms]` mantendo exatamente a duração original
+/// dentro dos limites `[min_ms, max_ms]` da sessão.
+pub fn apply_trim_range_shift(
+    delta_ms: i64,
+    orig_in_ms: u64,
+    orig_out_ms: u64,
+    min_ms: u64,
+    max_ms: u64,
+) -> (u64, u64) {
+    if max_ms <= min_ms {
+        return (min_ms, max_ms);
+    }
+    let total = max_ms.saturating_sub(min_ms);
+    let span = orig_out_ms
+        .saturating_sub(orig_in_ms)
+        .clamp(1, total);
+    let base_in = orig_in_ms.clamp(min_ms, max_ms.saturating_sub(span));
+    let max_in = max_ms.saturating_sub(span);
+
+    let shifted_in = if delta_ms >= 0 {
+        base_in.saturating_add(delta_ms as u64).min(max_in)
+    } else {
+        base_in
+            .saturating_sub(delta_ms.unsigned_abs())
+            .max(min_ms)
+    };
+    (shifted_in, shifted_in.saturating_add(span))
+}
+
+/// Trecho gravado contínuo dentro do mapa visual da timeline (escala 1:1 com tempo real).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VisualRunSpan {
+    pub run_no: u32,
+    pub media_start_ms: u64,
+    pub media_end_ms: u64,
+    pub visual_start_ms: u64,
+    pub visual_end_ms: u64,
+}
+
+/// Marcador compacto de pausa/lacuna entre trechos gravados (comprime pausas longas
+/// para nunca esmagar as miniaturas da timeline em um bloco gigante).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VisualGapMarker {
+    pub prev_run_no: u32,
+    pub next_run_no: u32,
+    pub media_start_ms: u64,
+    pub media_end_ms: u64,
+    pub visual_start_ms: u64,
+    pub visual_end_ms: u64,
+    pub real_gap_ms: u64,
+}
+
+/// Mapeamento bidirecional determinístico entre tempo real de mídia (`media_ms`) e tempo visual
+/// exibido na barra da timeline (`visual_ms`).
+///
+/// Trechos gravados ocupam 1:1 de sua duração real; pausas entre `run_no` (ex.: jogo minimizado)
+/// são comprimidas a marcadores estreitos e discretos com tooltip informativo.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TimelineVisualMap {
+    runs: Vec<VisualRunSpan>,
+    gaps: Vec<VisualGapMarker>,
+    total_visual_ms: u64,
+    total_recorded_ms: u64,
+    min_media_ms: u64,
+    max_media_ms: u64,
+}
+
+impl TimelineVisualMap {
+    pub fn from_entries(entries: &[&TimelineSegmentEntry]) -> Self {
+        let spans: Vec<(u32, u64, u64)> = entries
+            .iter()
+            .map(|e| (e.segment.run_no, e.segment.start_ms, e.segment.end_ms))
+            .collect();
+        Self::from_spans(&spans)
+    }
+
+    /// Constrói o mapa a partir de tuplas `(run_no, start_ms, end_ms)`.
+    pub fn from_spans(spans: &[(u32, u64, u64)]) -> Self {
+        if spans.is_empty() {
+            return Self::default();
+        }
+        let mut sorted = spans.to_vec();
+        sorted.sort_by_key(|&(run_no, start, end)| (start, end, run_no));
+
+        // 1) Agrupa segmentos contínuos em runs reais.
+        let mut raw_runs: Vec<(u32, u64, u64)> = Vec::new();
+        for (run_no, start_ms, end_ms) in sorted {
+            let eff_end = end_ms.max(start_ms.saturating_add(1));
+            if let Some(last) = raw_runs.last_mut() {
+                let same_run = last.0 == run_no;
+                let contiguous = start_ms <= last.2.saturating_add(GAP_THRESHOLD_MS);
+                if same_run && contiguous {
+                    last.2 = last.2.max(eff_end);
+                    continue;
+                }
+            }
+            raw_runs.push((run_no, start_ms, eff_end));
+        }
+
+        let min_media_ms = raw_runs.first().map(|r| r.1).unwrap_or(0);
+        let max_media_ms = raw_runs.last().map(|r| r.2).unwrap_or(min_media_ms);
+        let total_recorded_ms: u64 = raw_runs
+            .iter()
+            .map(|r| r.2.saturating_sub(r.1))
+            .sum::<u64>()
+            .max(1);
+
+        let gap_count = raw_runs.len().saturating_sub(1) as u64;
+        // Garante que TODAS as pausas somadas nunca consumam mais do que ~10% da barra visual,
+        // mantendo miniaturas legíveis mesmo com pausas de dezenas de minutos.
+        let max_total_gap_budget = (total_recorded_ms / 10).max(500);
+        let per_gap_cap = if gap_count > 0 {
+            (max_total_gap_budget / gap_count).clamp(250, 2_200)
+        } else {
+            0
+        };
+
+        let mut runs = Vec::with_capacity(raw_runs.len());
+        let mut gaps = Vec::with_capacity(gap_count as usize);
+        let mut visual_cursor: u64 = 0;
+
+        for (idx, &(run_no, start_ms, end_ms)) in raw_runs.iter().enumerate() {
+            if idx > 0 {
+                let (prev_run, _, prev_end) = raw_runs[idx - 1];
+                if start_ms > prev_end {
+                    let real_gap_ms = start_ms - prev_end;
+                    let visual_gap = real_gap_ms.min(per_gap_cap).max(120);
+                    let v0 = visual_cursor;
+                    let v1 = visual_cursor.saturating_add(visual_gap);
+                    gaps.push(VisualGapMarker {
+                        prev_run_no: prev_run,
+                        next_run_no: run_no,
+                        media_start_ms: prev_end,
+                        media_end_ms: start_ms,
+                        visual_start_ms: v0,
+                        visual_end_ms: v1,
+                        real_gap_ms,
+                    });
+                    visual_cursor = v1;
+                }
+            }
+            let dur = end_ms.saturating_sub(start_ms).max(1);
+            let v0 = visual_cursor;
+            let v1 = visual_cursor.saturating_add(dur);
+            runs.push(VisualRunSpan {
+                run_no,
+                media_start_ms: start_ms,
+                media_end_ms: end_ms,
+                visual_start_ms: v0,
+                visual_end_ms: v1,
+            });
+            visual_cursor = v1;
+        }
+
+        Self {
+            runs,
+            gaps,
+            total_visual_ms: visual_cursor.max(1),
+            total_recorded_ms,
+            min_media_ms,
+            max_media_ms,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.runs.is_empty()
+    }
+
+    pub fn runs(&self) -> &[VisualRunSpan] {
+        &self.runs
+    }
+
+    pub fn gaps(&self) -> &[VisualGapMarker] {
+        &self.gaps
+    }
+
+    pub fn total_visual_ms(&self) -> u64 {
+        self.total_visual_ms
+    }
+
+    pub fn total_recorded_ms(&self) -> u64 {
+        self.total_recorded_ms
+    }
+
+    pub fn min_media_ms(&self) -> u64 {
+        self.min_media_ms
+    }
+
+    pub fn max_media_ms(&self) -> u64 {
+        self.max_media_ms
+    }
+
+    pub fn media_to_visual_ms(&self, media_ms: u64) -> u64 {
+        if self.runs.is_empty() {
+            return 0;
+        }
+        if media_ms <= self.min_media_ms {
+            return 0;
+        }
+        if media_ms >= self.max_media_ms {
+            return self.total_visual_ms;
+        }
+        for run in &self.runs {
+            if media_ms >= run.media_start_ms && media_ms <= run.media_end_ms {
+                return run
+                    .visual_start_ms
+                    .saturating_add(media_ms - run.media_start_ms);
+            }
+        }
+        for gap in &self.gaps {
+            if media_ms >= gap.media_start_ms && media_ms <= gap.media_end_ms {
+                let real_span = gap.real_gap_ms.max(1);
+                let vis_span = gap.visual_end_ms.saturating_sub(gap.visual_start_ms);
+                let frac = (media_ms - gap.media_start_ms) as f64 / real_span as f64;
+                return gap
+                    .visual_start_ms
+                    .saturating_add((frac * vis_span as f64).round() as u64);
+            }
+        }
+        self.total_visual_ms
+    }
+
+    pub fn visual_to_media_ms(&self, visual_ms: u64) -> u64 {
+        if self.runs.is_empty() {
+            return 0;
+        }
+        if visual_ms == 0 {
+            return self.min_media_ms;
+        }
+        if visual_ms >= self.total_visual_ms {
+            return self.max_media_ms;
+        }
+        for run in &self.runs {
+            if visual_ms >= run.visual_start_ms && visual_ms <= run.visual_end_ms {
+                return run
+                    .media_start_ms
+                    .saturating_add(visual_ms - run.visual_start_ms);
+            }
+        }
+        for gap in &self.gaps {
+            if visual_ms >= gap.visual_start_ms && visual_ms <= gap.visual_end_ms {
+                let vis_span = gap.visual_end_ms.saturating_sub(gap.visual_start_ms).max(1);
+                let frac = (visual_ms - gap.visual_start_ms) as f64 / vis_span as f64;
+                return gap
+                    .media_start_ms
+                    .saturating_add((frac * gap.real_gap_ms as f64).round() as u64);
+            }
+        }
+        self.max_media_ms
+    }
+}
+
+/// Análise de cruzamento de pausas (`Paused(A)` / múltiplos `run_no`) dentro de uma seleção `[in_ms, out_ms)`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PauseCrossingAnalysis {
     pub run_count: usize,
     pub deliberate_pause_count: usize,
-    pub non_deliberate_break_count: usize,
     pub compacted_pause_ms: u64,
-    pub pause_intervals: Vec<(u64, u64)>,
     pub requires_split_fallback: bool,
 }
 
-/// Inspeciona os segmentos carregados de `session_id` sobrepostos a `[in_ms, out_ms)` para sinalizar
-/// pausas compactadas (`Paused(A)` / `break_reason == "focus"`) ou quebras não deliberadas (`loss`/`device`).
+/// Inspeciona os segmentos carregados da sessão para detectar pausas deliberadas no intervalo selecionado.
 pub fn analyze_selection_pauses(
     entries: &[TimelineSegmentEntry],
     session_id: i64,
@@ -34,98 +428,146 @@ pub fn analyze_selection_pauses(
         return PauseCrossingAnalysis::default();
     }
 
-    let mut overlapping: Vec<&TimelineSegmentEntry> = entries
-        .iter()
-        .filter(|e| {
-            e.segment.session_id == session_id
-                && e.segment.end_ms > in_ms
-                && e.segment.start_ms < out_ms
-        })
-        .collect();
-    overlapping.sort_by_key(|e| (e.segment.start_ms, e.segment.seq));
-
-    let mut runs = BTreeSet::new();
-    let mut analysis = PauseCrossingAnalysis::default();
-    let mut prev: Option<&TimelineSegmentEntry> = None;
-
-    for entry in overlapping {
-        runs.insert(entry.segment.run_no);
-        if let Some(p) = prev {
-            if entry.segment.run_no != p.segment.run_no {
-                let gap_start = p.segment.end_ms;
-                let gap_end = entry.segment.start_ms.max(gap_start);
-                let gap_ms = gap_end.saturating_sub(gap_start);
-                if gap_ms > 0 {
-                    analysis.pause_intervals.push((gap_start, gap_end));
-                    analysis.compacted_pause_ms = analysis.compacted_pause_ms.saturating_add(gap_ms);
-                }
-                if entry.segment.break_reason == "focus" {
-                    analysis.deliberate_pause_count += 1;
-                } else {
-                    analysis.non_deliberate_break_count += 1;
-                    analysis.requires_split_fallback = true;
-                }
-            }
+    let mut runs: BTreeMap<u32, (u64, u64, String)> = BTreeMap::new();
+    for entry in entries {
+        let seg = &entry.segment;
+        if seg.session_id != session_id {
+            continue;
         }
-        prev = Some(entry);
+        if seg.end_ms <= in_ms || seg.start_ms >= out_ms {
+            continue;
+        }
+        runs.entry(seg.run_no)
+            .and_modify(|(min_s, max_e, _)| {
+                *min_s = (*min_s).min(seg.start_ms);
+                *max_e = (*max_e).max(seg.end_ms);
+            })
+            .or_insert((seg.start_ms, seg.end_ms, seg.break_reason.clone()));
     }
 
-    analysis.run_count = runs.len();
-    analysis
+    let run_list: Vec<(u32, u64, u64, String)> = runs
+        .into_iter()
+        .map(|(r, (s, e, br))| (r, s, e, br))
+        .collect();
+    if run_list.len() <= 1 {
+        return PauseCrossingAnalysis {
+            run_count: run_list.len(),
+            deliberate_pause_count: 0,
+            compacted_pause_ms: 0,
+            requires_split_fallback: false,
+        };
+    }
+
+    let mut compacted_pause_ms = 0u64;
+    let mut requires_split_fallback = false;
+    for pair in run_list.windows(2) {
+        let (_, _, prev_end, _) = &pair[0];
+        let (_, next_start, _, next_break) = &pair[1];
+        compacted_pause_ms = compacted_pause_ms.saturating_add(next_start.saturating_sub(*prev_end));
+        if next_break != "focus" {
+            requires_split_fallback = true;
+        }
+    }
+
+    PauseCrossingAnalysis {
+        run_count: run_list.len(),
+        deliberate_pause_count: run_list.len().saturating_sub(1),
+        compacted_pause_ms,
+        requires_split_fallback,
+    }
 }
 
-/// Estado interativo da linha do tempo paginada por janela UTC (B9).
+/// Modo de arraste ativo no editor visual da timeline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TimelineDragMode {
+    #[default]
+    None,
+    Playhead,
+    TrimIn,
+    TrimOut,
+    TrimRange {
+        grab_visual_ms: u64,
+        orig_in_ms: u64,
+        orig_out_ms: u64,
+    },
+}
+
+/// Estado local da linha do tempo paginada na interface `--ui`.
 #[derive(Debug, Clone)]
 pub struct TimelineState {
     pub window_start_utc_ms: i64,
     pub window_end_utc_ms: i64,
-    pub zoom_ms_per_px: f64,
-    pub view_offset_ms: f64,
     pub page_limit: u32,
     pub entries: Vec<TimelineSegmentEntry>,
     pub next_cursor: Option<TimelineCursor>,
     pub has_more: bool,
     pub selected_session_id: Option<i64>,
-    pub scrub_ms: u64,
-    pub hover_ms: Option<u64>,
     pub thumbnails: Vec<ThumbnailDescriptor>,
+    /// Escala em milissegundos visuais por pixel.
+    pub zoom_ms_per_px: f64,
+    /// Deslocamento horizontal em milissegundos visuais a partir do início da sessão.
+    pub scroll_start_ms: u64,
+    /// Posição atual do playhead em tempo real de mídia (`media_ms`).
+    pub playhead_ms: u64,
+    pub drag_mode: TimelineDragMode,
+    /// Marca quando a sessão recém-selecionada ainda precisa de auto-fit inicial.
+    needs_auto_fit: bool,
 }
 
 impl TimelineState {
     pub fn new(now_utc_ms: i64) -> Self {
-        let two_hours_ms = 2 * 3_600 * 1_000;
+        let two_hours_ms = 2 * 60 * 60 * 1_000;
         Self {
             window_start_utc_ms: now_utc_ms.saturating_sub(two_hours_ms),
             window_end_utc_ms: now_utc_ms.saturating_add(60_000),
-            zoom_ms_per_px: DEFAULT_ZOOM_MS_PER_PX,
-            view_offset_ms: 0.0,
             page_limit: DEFAULT_TIMELINE_PAGE_LIMIT,
             entries: Vec::new(),
             next_cursor: None,
             has_more: false,
             selected_session_id: None,
-            scrub_ms: 0,
-            hover_ms: None,
             thumbnails: Vec::new(),
+            zoom_ms_per_px: DEFAULT_ZOOM_MS_PER_PX,
+            scroll_start_ms: 0,
+            playhead_ms: 0,
+            drag_mode: TimelineDragMode::None,
+            needs_auto_fit: true,
         }
+    }
+
+    pub fn is_dragging(&self) -> bool {
+        !matches!(self.drag_mode, TimelineDragMode::None)
+    }
+
+    pub fn is_dragging_trim(&self) -> bool {
+        matches!(
+            self.drag_mode,
+            TimelineDragMode::TrimIn
+                | TimelineDragMode::TrimOut
+                | TimelineDragMode::TrimRange { .. }
+        )
     }
 
     pub fn clear_entries(&mut self) {
         self.entries.clear();
         self.next_cursor = None;
         self.has_more = false;
+        self.thumbnails.clear();
+        self.drag_mode = TimelineDragMode::None;
     }
 
-    /// Anexa uma página retornada por `QueryTimeline` mantendo ordenação e sem duplicar `segment_id`.
+    /// Anexa uma página retornada por `QueryTimeline` evitando duplicatas por `segment_id`.
     pub fn append_page(
         &mut self,
         items: Vec<TimelineSegmentEntry>,
         next_cursor: Option<TimelineCursor>,
         has_more: bool,
     ) {
-        let mut seen: BTreeSet<i64> = self.entries.iter().map(|e| e.segment.segment_id).collect();
         for item in items {
-            if seen.insert(item.segment.segment_id) {
+            if !self
+                .entries
+                .iter()
+                .any(|e| e.segment.segment_id == item.segment.segment_id)
+            {
                 self.entries.push(item);
             }
         }
@@ -137,10 +579,27 @@ impl TimelineState {
         if self.selected_session_id.is_none() {
             if let Some(last) = self.entries.last() {
                 self.selected_session_id = Some(last.segment.session_id);
+                self.playhead_ms = last.segment.start_ms;
+                self.scroll_start_ms = 0;
+                self.needs_auto_fit = true;
             }
         }
     }
 
+    /// Lista sessões distintas presentes na janela carregada (`session_id`, `game_display_name`, `color_rgb`, `seg_count`).
+    pub fn distinct_sessions(&self) -> Vec<(i64, String, u32, usize)> {
+        let mut map: BTreeMap<i64, (String, u32, usize)> = BTreeMap::new();
+        for e in &self.entries {
+            map.entry(e.segment.session_id)
+                .and_modify(|(_, _, c)| *c += 1)
+                .or_insert_with(|| (e.game_display_name.clone(), e.game_color_rgb, 1));
+        }
+        map.into_iter()
+            .map(|(sid, (name, color, count))| (sid, name, color, count))
+            .collect()
+    }
+
+    /// Retorna segmentos da sessão selecionada ordenados por `(start_ms, seq)`.
     pub fn session_entries(&self, session_id: i64) -> Vec<&TimelineSegmentEntry> {
         let mut list: Vec<&TimelineSegmentEntry> = self
             .entries
@@ -152,72 +611,77 @@ impl TimelineState {
     }
 
     pub fn session_bounds_ms(&self, session_id: i64) -> Option<(u64, u64)> {
-        let mut min_start = u64::MAX;
-        let mut max_end = 0u64;
-        let mut found = false;
-        for e in &self.entries {
-            if e.segment.session_id == session_id {
-                min_start = min_start.min(e.segment.start_ms);
-                max_end = max_end.max(e.segment.end_ms);
-                found = true;
-            }
-        }
-        if found && max_end > min_start {
-            Some((min_start, max_end))
-        } else {
-            None
-        }
+        let segs = self.session_entries(session_id);
+        let min_ms = segs.iter().map(|e| e.segment.start_ms).min()?;
+        let max_ms = segs.iter().map(|e| e.segment.end_ms).max()?;
+        Some((min_ms, max_ms))
     }
 
-    pub fn zoom_by(&mut self, factor: f64, anchor_ms: f64) {
-        let old_zoom = self.zoom_ms_per_px;
-        let new_zoom = (old_zoom * factor).clamp(MIN_ZOOM_MS_PER_PX, MAX_ZOOM_MS_PER_PX);
-        let anchor_px = (anchor_ms - self.view_offset_ms) / old_zoom;
-        self.zoom_ms_per_px = new_zoom;
-        self.view_offset_ms = (anchor_ms - anchor_px * new_zoom).max(0.0);
-    }
-
-    pub fn pan_by_px(&mut self, delta_px: f32) {
-        self.view_offset_ms = (self.view_offset_ms - f64::from(delta_px) * self.zoom_ms_per_px).max(0.0);
-    }
-
-    pub fn fit_selected_session(&mut self, viewport_width_px: f32) {
+    pub fn selected_visual_map(&self) -> TimelineVisualMap {
         let Some(sid) = self.selected_session_id else {
-            return;
+            return TimelineVisualMap::default();
         };
-        let Some((min_ms, max_ms)) = self.session_bounds_ms(sid) else {
-            return;
-        };
-        let span = max_ms.saturating_sub(min_ms).max(1_000) as f64;
-        let width = f64::from(viewport_width_px.max(200.0));
-        self.zoom_ms_per_px = (span / width).clamp(MIN_ZOOM_MS_PER_PX, MAX_ZOOM_MS_PER_PX);
-        self.view_offset_ms = min_ms as f64;
+        let segs = self.session_entries(sid);
+        TimelineVisualMap::from_entries(&segs)
     }
 
-    /// Calcula a janela relativa `[from_ms, to_ms)` atualmente visível na viewport de `viewport_width_px`.
+    /// Calcula o intervalo de mídia `[vis_from_ms, vis_to_ms]` visível na viewport atual.
     pub fn visible_range_ms(&self, viewport_width_px: f32) -> (u64, u64) {
-        let start = self.view_offset_ms.max(0.0).floor() as u64;
-        let span = (f64::from(viewport_width_px.max(100.0)) * self.zoom_ms_per_px).ceil() as u64;
-        (start, start.saturating_add(span.max(1_000)))
+        let map = self.selected_visual_map();
+        if map.is_empty() {
+            let span_ms = (viewport_width_px.max(120.0_f32) as f64 * self.zoom_ms_per_px) as u64;
+            return (
+                self.scroll_start_ms,
+                self.scroll_start_ms.saturating_add(span_ms.max(1_000)),
+            );
+        }
+        let vis_span = (viewport_width_px.max(120.0_f32) as f64 * self.zoom_ms_per_px) as u64;
+        let vis_from = self.scroll_start_ms.min(map.total_visual_ms());
+        let vis_to = vis_from
+            .saturating_add(vis_span.max(1_000))
+            .min(map.total_visual_ms());
+        (
+            map.visual_to_media_ms(vis_from),
+            map.visual_to_media_ms(vis_to),
+        )
     }
 
-    pub fn distinct_sessions(&self) -> Vec<(i64, String, u32)> {
-        let mut seen = BTreeSet::new();
-        let mut out = Vec::new();
-        for e in &self.entries {
-            if seen.insert(e.segment.session_id) {
-                out.push((
-                    e.segment.session_id,
-                    e.game_display_name.clone(),
-                    e.game_color_rgb,
-                ));
-            }
+    /// Ajusta zoom e scroll para enquadrar toda a sessão selecionada (com pausas já comprimidas).
+    pub fn fit_selected_session(&mut self, viewport_width_px: f32) {
+        let map = self.selected_visual_map();
+        if map.is_empty() {
+            return;
         }
-        out
+        let span = map.total_visual_ms().max(1_000) as f64;
+        let avail = (viewport_width_px.max(240.0_f32) - 24.0_f32).max(200.0_f32) as f64;
+        self.zoom_ms_per_px = (span / avail).clamp(MIN_ZOOM_MS_PER_PX, MAX_ZOOM_MS_PER_PX);
+        self.scroll_start_ms = 0;
+        self.needs_auto_fit = false;
+    }
+
+    pub fn mark_session_changed(&mut self) {
+        self.scroll_start_ms = 0;
+        self.needs_auto_fit = true;
+        self.drag_mode = TimelineDragMode::None;
+    }
+
+    /// Garante que o playhead continue visível durante reprodução contínua (auto-scroll suave).
+    pub fn ensure_playhead_visible(&mut self, viewport_width_px: f32) {
+        let map = self.selected_visual_map();
+        if map.is_empty() {
+            return;
+        }
+        let ph_vis = map.media_to_visual_ms(self.playhead_ms);
+        let vis_span = (viewport_width_px.max(200.0_f32) as f64 * self.zoom_ms_per_px) as u64;
+        let vis_end = self.scroll_start_ms.saturating_add(vis_span);
+        if ph_vis < self.scroll_start_ms || ph_vis > vis_end {
+            let max_scroll = map.total_visual_ms().saturating_sub(vis_span);
+            self.scroll_start_ms = ph_vis.saturating_sub(vis_span / 5).min(max_scroll);
+        }
     }
 }
 
-/// Eventos emitidos pelo painel interativo da linha do tempo.
+/// Eventos de interação emitidos pela faixa interativa da linha do tempo.
 #[derive(Debug, Clone)]
 pub enum TimelineUiEvent {
     ReloadWindow,
@@ -231,20 +695,19 @@ pub enum TimelineUiEvent {
         game_name: String,
         in_ms: u64,
         out_ms: u64,
+        drag_finished: bool,
+    },
+    PlayheadScrubbed {
+        session_id: i64,
+        playhead_ms: u64,
+        drag_finished: bool,
     },
 }
 
-/// Converte cor RGB 24-bit persistida em `games.color_rgb` para `egui::Color32`.
-pub fn color32_from_rgb(rgb: u32) -> egui::Color32 {
-    egui::Color32::from_rgb(
-        ((rgb >> 16) & 0xFF) as u8,
-        ((rgb >> 8) & 0xFF) as u8,
-        (rgb & 0xFF) as u8,
-    )
-}
-
-/// Renderiza a linha do tempo interativa (zoom, pan, scrub, miniaturas 160×90, alças In/Out,
-/// snap visual ao IDR, pausas hachuradas e Hover Frame Preview).
+/// Renderiza a faixa da linha do tempo estilo editor de vídeo / Steam Game Recording:
+/// régua de tempo limpa (`MM:SS` / `HH:MM:SS`), faixa contínua de miniaturas sem blocos amarelos
+/// gigantes, marcadores estreitos de pausa, área de corte com alças laterais grossas arrastáveis
+/// e playhead branco arrastável com marcador triangular no topo.
 #[allow(clippy::too_many_arguments)]
 pub fn render_timeline_panel(
     ui: &mut egui::Ui,
@@ -253,415 +716,779 @@ pub fn render_timeline_panel(
     requested_in_ms: u64,
     requested_out_ms: u64,
     snapped_in_ms: Option<u64>,
-    snapped_out_ms: Option<u64>,
+    _snapped_out_ms: Option<u64>,
 ) -> Vec<TimelineUiEvent> {
     let mut events = Vec::new();
-    let avail_width = ui.available_width().max(320.0);
 
-    // Barra superior de navegação e paginação UTC.
-    ui.horizontal_wrapped(|ui| {
-        ui.strong("Linha do Tempo");
-        if ui.button("Recarregar janela").clicked() {
-            events.push(TimelineUiEvent::ReloadWindow);
-        }
-        if timeline.has_more && ui.button("Carregar próxima página").clicked() {
-            events.push(TimelineUiEvent::LoadNextPage);
-        }
-        ui.separator();
-        if ui.button("Zoom +").clicked() {
-            timeline.zoom_by(0.7, timeline.scrub_ms as f64);
-        }
-        if ui.button("Zoom -").clicked() {
-            timeline.zoom_by(1.4, timeline.scrub_ms as f64);
-        }
-        if ui.button("Ajustar").clicked() {
-            timeline.fit_selected_session(avail_width);
-        }
-        ui.separator();
-        let cache_stats = preview_mgr.stats();
-        ui.small(format!(
-            "Segmentos: {} | Thumbs GPU LRU: {}/{}",
-            timeline.entries.len(),
-            cache_stats.len,
-            cache_stats.capacity
-        ));
-    });
+    let Some(sel_sid) = timeline.selected_session_id else {
+        egui::Frame::group(ui.style())
+            .fill(egui::Color32::from_rgb(18, 22, 30))
+            .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(42, 48, 62)))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("Nenhum segmento pronto nesta janela.");
+                    if ui.small_button("Atualizar").clicked() {
+                        events.push(TimelineUiEvent::ReloadWindow);
+                    }
+                    if timeline.has_more && ui.small_button("Carregar mais").clicked() {
+                        events.push(TimelineUiEvent::LoadNextPage);
+                    }
+                });
+            });
+        return events;
+    };
 
-    // Seletor de sessões por jogo com cor determinística persistida em SQLite.
-    let sessions = timeline.distinct_sessions();
-    if !sessions.is_empty() {
-        ui.horizontal_wrapped(|ui| {
-            ui.label("Sessões:");
-            for (sid, name, rgb) in &sessions {
-                let selected = timeline.selected_session_id == Some(*sid);
-                let color = color32_from_rgb(*rgb);
-                let btn = egui::Button::new(format!("#{sid} {name}"))
-                    .fill(if selected {
-                        color
-                    } else {
-                        egui::Color32::from_gray(48)
-                    });
-                if ui.add(btn).clicked() {
-                    timeline.selected_session_id = Some(*sid);
-                    timeline.fit_selected_session(avail_width);
-                    events.push(TimelineUiEvent::SelectSession {
-                        session_id: *sid,
-                        game_name: name.clone(),
-                    });
-                }
-            }
-        });
+    let session_entries = timeline.session_entries(sel_sid);
+    if session_entries.is_empty() {
+        ui.label("Nenhum segmento carregado para esta sessão.");
+        return events;
     }
 
-    let Some(active_sid) = timeline.selected_session_id else {
-        ui.add_space(12.0);
-        ui.label("Nenhum segmento pronto na janela UTC atual.");
-        return events;
-    };
+    let game_name = session_entries[0].game_display_name.clone();
+    let game_color = color32_from_rgb(session_entries[0].game_color_rgb);
+    let visual_map = TimelineVisualMap::from_entries(&session_entries);
+    let min_ms = visual_map.min_media_ms();
+    let max_ms = visual_map.max_media_ms();
+    let total_visual_ms = visual_map.total_visual_ms().max(1);
 
-    let Some((min_ms, max_ms)) = timeline.session_bounds_ms(active_sid) else {
-        ui.label("Sessão selecionada sem segmentos prontos.");
-        return events;
-    };
-    let game_name = timeline
-        .entries
-        .iter()
-        .find(|e| e.segment.session_id == active_sid)
-        .map(|e| e.game_display_name.clone())
-        .unwrap_or_else(|| format!("Sessão #{active_sid}"));
+    let avail_w = ui.available_width().max(320.0_f32);
+    if timeline.needs_auto_fit {
+        timeline.fit_selected_session(avail_w);
+    }
 
-    // Canvas interativo da linha do tempo (faixa de segmentos + pausas + strip de miniaturas + alças In/Out).
-    let canvas_height = 148.0;
+    let mut zoom_changed = false;
+    // Micro-barra superior discreta de zoom e paginação.
+    ui.horizontal(|ui| {
+        ui.small(
+            egui::RichText::new(format!(
+                "Duração gravada: {}",
+                format_timeline_clock(visual_map.total_recorded_ms(), false)
+            ))
+            .color(egui::Color32::from_gray(175)),
+        );
+        if !visual_map.gaps().is_empty() {
+            let total_pause: u64 = visual_map.gaps().iter().map(|g| g.real_gap_ms).sum();
+            ui.small(
+                egui::RichText::new(format!(
+                    "· {} pausa(s) ({})",
+                    visual_map.gaps().len(),
+                    format_duration_compact(total_pause)
+                ))
+                .color(egui::Color32::from_rgb(225, 180, 75)),
+            );
+        }
+
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui
+                .small_button("Ajustar")
+                .on_hover_text("Enquadrar toda a sessão na linha do tempo")
+                .clicked()
+            {
+                timeline.fit_selected_session(avail_w);
+                zoom_changed = true;
+            }
+            if ui
+                .small_button("+")
+                .on_hover_text("Aproximar zoom (Ctrl + roda do mouse)")
+                .clicked()
+            {
+                timeline.zoom_ms_per_px =
+                    (timeline.zoom_ms_per_px * 0.72).clamp(MIN_ZOOM_MS_PER_PX, MAX_ZOOM_MS_PER_PX);
+                zoom_changed = true;
+            }
+            if ui
+                .small_button("-")
+                .on_hover_text("Afastar zoom (Ctrl + roda do mouse)")
+                .clicked()
+            {
+                timeline.zoom_ms_per_px =
+                    (timeline.zoom_ms_per_px * 1.38).clamp(MIN_ZOOM_MS_PER_PX, MAX_ZOOM_MS_PER_PX);
+                zoom_changed = true;
+            }
+            if timeline.has_more && ui.small_button("Carregar mais").clicked() {
+                events.push(TimelineUiEvent::LoadNextPage);
+            }
+        });
+    });
+
+    // Área principal da faixa do editor: régua (24 px) + barra de seleção/miniaturas (76 px).
+    let strip_height = 104.0_f32;
     let (rect, response) = ui.allocate_exact_size(
-        egui::vec2(avail_width, canvas_height),
+        egui::vec2(avail_w, strip_height),
         egui::Sense::click_and_drag(),
     );
 
-    // Zoom por roda do mouse sobre a timeline e pan com botão do meio/direito.
+    // Zoom suave com Ctrl + roda do mouse e pan horizontal com roda/scroll horizontal.
     if response.hovered() {
-        let scroll_y = ui.input(|i| i.smooth_scroll_delta.y);
-        if scroll_y.abs() > 0.5 {
-            let anchor = timeline.hover_ms.unwrap_or(timeline.scrub_ms) as f64;
-            let factor = if scroll_y > 0.0 { 0.85 } else { 1.18 };
-            timeline.zoom_by(factor, anchor);
+        let (scroll_delta, ctrl_held, pointer_pos) = ui.input(|i| {
+            (
+                i.smooth_scroll_delta,
+                i.modifiers.ctrl || i.modifiers.command,
+                i.pointer.hover_pos(),
+            )
+        });
+        if ctrl_held && scroll_delta.y.abs() > 0.1_f32 {
+            let anchor_x = pointer_pos
+                .map(|p| (p.x - rect.left()).clamp(0.0_f32, rect.width()))
+                .unwrap_or(rect.width() * 0.5_f32);
+            let anchor_vis = timeline
+                .scroll_start_ms
+                .saturating_add((anchor_x as f64 * timeline.zoom_ms_per_px) as u64);
+            let factor = if scroll_delta.y > 0.0_f32 { 0.85 } else { 1.18 };
+            timeline.zoom_ms_per_px =
+                (timeline.zoom_ms_per_px * factor).clamp(MIN_ZOOM_MS_PER_PX, MAX_ZOOM_MS_PER_PX);
+            let new_offset = (anchor_x as f64 * timeline.zoom_ms_per_px) as u64;
+            timeline.scroll_start_ms = anchor_vis.saturating_sub(new_offset);
+            zoom_changed = true;
+        } else if scroll_delta.x.abs() > 0.1_f32 || scroll_delta.y.abs() > 0.1_f32 {
+            let delta_px = if scroll_delta.x.abs() > scroll_delta.y.abs() {
+                -scroll_delta.x
+            } else {
+                -scroll_delta.y
+            };
+            let delta_ms = (delta_px as f64 * timeline.zoom_ms_per_px * 1.4).round() as i64;
+            if delta_ms >= 0 {
+                timeline.scroll_start_ms = timeline
+                    .scroll_start_ms
+                    .saturating_add(delta_ms as u64);
+            } else {
+                timeline.scroll_start_ms = timeline
+                    .scroll_start_ms
+                    .saturating_sub(delta_ms.unsigned_abs());
+            }
+            zoom_changed = true;
         }
     }
-    if response.dragged_by(egui::PointerButton::Secondary)
-        || response.dragged_by(egui::PointerButton::Middle)
-    {
-        timeline.pan_by_px(response.drag_delta().x);
+
+    let visible_visual_span = (rect.width() as f64 * timeline.zoom_ms_per_px) as u64;
+    let max_scroll_visual = total_visual_ms.saturating_sub(visible_visual_span);
+    if zoom_changed || timeline.scroll_start_ms > max_scroll_visual {
+        timeline.scroll_start_ms = timeline.scroll_start_ms.min(max_scroll_visual);
     }
 
-    let view_offset_ms = timeline.view_offset_ms;
-    let zoom_ms_per_px = timeline.zoom_ms_per_px;
-    let ms_to_x = |ms: u64| -> f32 {
-        rect.left() + (((ms as f64) - view_offset_ms) / zoom_ms_per_px) as f32
+    let vis_to_x = |vis_ms: u64| -> f32 {
+        let rel = vis_ms as f64 - timeline.scroll_start_ms as f64;
+        rect.left() + (rel / timeline.zoom_ms_per_px) as f32
     };
-    let x_to_ms = |x: f32| -> u64 {
-        let rel_px = f64::from((x - rect.left()).max(0.0));
-        let raw = (view_offset_ms + rel_px * zoom_ms_per_px).max(0.0) as u64;
-        raw.clamp(min_ms, max_ms)
+    let x_to_vis = |x: f32| -> u64 {
+        let rel_px = (x - rect.left()).max(0.0_f32) as f64;
+        timeline
+            .scroll_start_ms
+            .saturating_add((rel_px * timeline.zoom_ms_per_px).round() as u64)
+            .min(total_visual_ms)
+    };
+    let media_to_x = |media_ms: u64| -> f32 { vis_to_x(visual_map.media_to_visual_ms(media_ms)) };
+    let x_to_media = |x: f32| -> u64 {
+        visual_map
+            .visual_to_media_ms(x_to_vis(x))
+            .clamp(min_ms, max_ms)
     };
 
-    if let Some(pos) = response.hover_pos() {
-        timeline.hover_ms = Some(x_to_ms(pos.x));
-    } else {
-        timeline.hover_ms = None;
+    let ruler_rect = egui::Rect::from_min_max(
+        rect.min,
+        egui::pos2(rect.right(), rect.top() + 24.0_f32),
+    );
+    let track_rect = egui::Rect::from_min_max(
+        egui::pos2(rect.left(), ruler_rect.bottom()),
+        rect.max,
+    );
+    let trim_bar_rect = egui::Rect::from_min_max(
+        egui::pos2(rect.left(), track_rect.top()),
+        egui::pos2(rect.right(), track_rect.top() + 14.0_f32),
+    );
+    let thumb_band = egui::Rect::from_min_max(
+        egui::pos2(rect.left(), trim_bar_rect.bottom()),
+        egui::pos2(rect.right(), track_rect.bottom() - 4.0_f32),
+    );
+
+    let has_trim = requested_out_ms > requested_in_ms;
+    let trim_in_x = media_to_x(requested_in_ms);
+    let trim_out_x = media_to_x(requested_out_ms);
+    let playhead_x = media_to_x(timeline.playhead_ms);
+
+    // Hitboxes generosas para as alças In/Out e deslocamento do intervalo inteiro.
+    let handle_hit_half_w = 8.0_f32;
+    let in_handle_hit = egui::Rect::from_min_max(
+        egui::pos2(trim_in_x - handle_hit_half_w, track_rect.top()),
+        egui::pos2(trim_in_x + handle_hit_half_w, track_rect.bottom()),
+    );
+    let out_handle_hit = egui::Rect::from_min_max(
+        egui::pos2(trim_out_x - handle_hit_half_w, track_rect.top()),
+        egui::pos2(trim_out_x + handle_hit_half_w, track_rect.bottom()),
+    );
+    let range_drag_hit = egui::Rect::from_min_max(
+        egui::pos2(
+            (trim_in_x + handle_hit_half_w).min(trim_out_x),
+            trim_bar_rect.top(),
+        ),
+        egui::pos2(
+            (trim_out_x - handle_hit_half_w).max(trim_in_x),
+            trim_bar_rect.bottom() + 4.0_f32,
+        ),
+    );
+
+    // Cursores contextuais intuitivos de editor de vídeo.
+    if let Some(hover_pos) = response.hover_pos() {
+        if has_trim && (in_handle_hit.contains(hover_pos) || out_handle_hit.contains(hover_pos)) {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+        } else if has_trim && range_drag_hit.width() > 6.0_f32 && range_drag_hit.contains(hover_pos)
+        {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+        } else if rect.contains(hover_pos) {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
     }
 
-    // Clique / arrasto com botão esquerdo move scrub (Shift+clique ajusta Out, Ctrl+clique ajusta In).
-    if response.clicked() || response.dragged_by(egui::PointerButton::Primary) {
+    // Início de interação (clique simples ou início de arraste).
+    if response.drag_started() {
         if let Some(pos) = response.interact_pointer_pos() {
-            let target_ms = x_to_ms(pos.x);
-            let mods = ui.input(|i| i.modifiers);
-            if mods.shift {
-                let new_out = target_ms.max(requested_in_ms.saturating_add(100));
-                events.push(TimelineUiEvent::SelectionChanged {
-                    session_id: active_sid,
-                    game_name: game_name.clone(),
-                    in_ms: requested_in_ms,
-                    out_ms: new_out.min(max_ms),
-                });
-            } else if mods.ctrl {
-                let new_in = target_ms.min(requested_out_ms.saturating_sub(100));
-                events.push(TimelineUiEvent::SelectionChanged {
-                    session_id: active_sid,
-                    game_name: game_name.clone(),
-                    in_ms: new_in.max(min_ms),
-                    out_ms: requested_out_ms,
-                });
+            if has_trim && in_handle_hit.contains(pos) {
+                timeline.drag_mode = TimelineDragMode::TrimIn;
+            } else if has_trim && out_handle_hit.contains(pos) {
+                timeline.drag_mode = TimelineDragMode::TrimOut;
+            } else if has_trim
+                && range_drag_hit.width() > 6.0_f32
+                && range_drag_hit.contains(pos)
+            {
+                timeline.drag_mode = TimelineDragMode::TrimRange {
+                    grab_visual_ms: x_to_vis(pos.x),
+                    orig_in_ms: requested_in_ms,
+                    orig_out_ms: requested_out_ms,
+                };
             } else {
-                timeline.scrub_ms = target_ms;
+                timeline.drag_mode = TimelineDragMode::Playhead;
+                let new_ph = x_to_media(pos.x);
+                timeline.playhead_ms = new_ph;
+                events.push(TimelineUiEvent::PlayheadScrubbed {
+                    session_id: sel_sid,
+                    playhead_ms: new_ph,
+                    drag_finished: false,
+                });
+            }
+        }
+    } else if response.clicked() {
+        if let Some(pos) = response.interact_pointer_pos() {
+            if !has_trim
+                || (!in_handle_hit.contains(pos)
+                    && !out_handle_hit.contains(pos)
+                    && !range_drag_hit.contains(pos))
+            {
+                let new_ph = x_to_media(pos.x);
+                timeline.playhead_ms = new_ph;
+                events.push(TimelineUiEvent::PlayheadScrubbed {
+                    session_id: sel_sid,
+                    playhead_ms: new_ph,
+                    drag_finished: true,
+                });
             }
         }
     }
 
-    let session_entries = timeline.session_entries(active_sid);
+    // Arraste contínuo com feedback imediato no frame atual.
+    if response.dragged() {
+        if let Some(pos) = response.interact_pointer_pos() {
+            match timeline.drag_mode {
+                TimelineDragMode::Playhead => {
+                    let new_ph = x_to_media(pos.x);
+                    if new_ph != timeline.playhead_ms {
+                        timeline.playhead_ms = new_ph;
+                        events.push(TimelineUiEvent::PlayheadScrubbed {
+                            session_id: sel_sid,
+                            playhead_ms: new_ph,
+                            drag_finished: false,
+                        });
+                    }
+                }
+                TimelineDragMode::TrimIn => {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+                    let proposed_in = x_to_media(pos.x);
+                    let (new_in, new_out) =
+                        apply_trim_in_drag(proposed_in, requested_out_ms, min_ms, max_ms);
+                    timeline.playhead_ms = new_in;
+                    events.push(TimelineUiEvent::SelectionChanged {
+                        session_id: sel_sid,
+                        game_name: game_name.clone(),
+                        in_ms: new_in,
+                        out_ms: new_out,
+                        drag_finished: false,
+                    });
+                    events.push(TimelineUiEvent::PlayheadScrubbed {
+                        session_id: sel_sid,
+                        playhead_ms: new_in,
+                        drag_finished: false,
+                    });
+                }
+                TimelineDragMode::TrimOut => {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+                    let proposed_out = x_to_media(pos.x);
+                    let (new_in, new_out) =
+                        apply_trim_out_drag(requested_in_ms, proposed_out, min_ms, max_ms);
+                    timeline.playhead_ms = new_out;
+                    events.push(TimelineUiEvent::SelectionChanged {
+                        session_id: sel_sid,
+                        game_name: game_name.clone(),
+                        in_ms: new_in,
+                        out_ms: new_out,
+                        drag_finished: false,
+                    });
+                    events.push(TimelineUiEvent::PlayheadScrubbed {
+                        session_id: sel_sid,
+                        playhead_ms: new_out,
+                        drag_finished: false,
+                    });
+                }
+                TimelineDragMode::TrimRange {
+                    grab_visual_ms,
+                    orig_in_ms,
+                    orig_out_ms,
+                } => {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+                    let cur_vis = x_to_vis(pos.x);
+                    let delta_ms = cur_vis as i64 - grab_visual_ms as i64;
+                    let (new_in, new_out) =
+                        apply_trim_range_shift(delta_ms, orig_in_ms, orig_out_ms, min_ms, max_ms);
+                    events.push(TimelineUiEvent::SelectionChanged {
+                        session_id: sel_sid,
+                        game_name: game_name.clone(),
+                        in_ms: new_in,
+                        out_ms: new_out,
+                        drag_finished: false,
+                    });
+                }
+                TimelineDragMode::None => {}
+            }
+        }
+    }
+
+    if response.drag_stopped() {
+        let prev_mode = timeline.drag_mode;
+        timeline.drag_mode = TimelineDragMode::None;
+        match prev_mode {
+            TimelineDragMode::Playhead => {
+                events.push(TimelineUiEvent::PlayheadScrubbed {
+                    session_id: sel_sid,
+                    playhead_ms: timeline.playhead_ms,
+                    drag_finished: true,
+                });
+            }
+            TimelineDragMode::TrimIn
+            | TimelineDragMode::TrimOut
+            | TimelineDragMode::TrimRange { .. } => {
+                events.push(TimelineUiEvent::SelectionChanged {
+                    session_id: sel_sid,
+                    game_name: game_name.clone(),
+                    in_ms: requested_in_ms,
+                    out_ms: requested_out_ms,
+                    drag_finished: true,
+                });
+            }
+            TimelineDragMode::None => {}
+        }
+    }
+
+    // ==================== PINTURA DA TIMELINE ====================
     let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, 4.0, egui::Color32::from_rgb(24, 26, 32));
-    painter.rect_stroke(
-        rect,
-        4.0,
-        egui::Stroke::new(1.0_f32, egui::Color32::from_gray(70)),
-        egui::StrokeKind::Inside,
+
+    // Fundo escuro de editor.
+    painter.rect_filled(rect, 5.0_f32, egui::Color32::from_rgb(16, 20, 28));
+    painter.rect_filled(ruler_rect, 0.0_f32, egui::Color32::from_rgb(22, 27, 38));
+    painter.line_segment(
+        [
+            egui::pos2(rect.left(), ruler_rect.bottom()),
+            egui::pos2(rect.right(), ruler_rect.bottom()),
+        ],
+        egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(44, 52, 68)),
     );
 
-    let seg_band = egui::Rect::from_min_max(
-        egui::pos2(rect.left(), rect.top() + 8.0),
-        egui::pos2(rect.right(), rect.top() + 34.0),
-    );
-    let thumb_band = egui::Rect::from_min_max(
-        egui::pos2(rect.left(), rect.top() + 40.0),
-        egui::pos2(rect.right(), rect.top() + 130.0),
-    );
-
-    // 1) Desenha blocos de segmentos e hachura de pausas deliberadas (`Paused(A)` / múltiplos `run_no`).
-    let mut prev_seg_end: Option<(u64, u32)> = None;
-    for entry in &session_entries {
-        let seg = &entry.segment;
-        let x0 = ms_to_x(seg.start_ms).clamp(rect.left(), rect.right());
-        let x1 = ms_to_x(seg.end_ms).clamp(rect.left(), rect.right());
-        if x1 > x0 {
-            let color = color32_from_rgb(entry.game_color_rgb);
-            let seg_rect = egui::Rect::from_min_max(
-                egui::pos2(x0, seg_band.top()),
-                egui::pos2(x1, seg_band.bottom()),
+    // 1) Régua de tempo limpa (`MM:SS` / `HH:MM:SS`) com espaçamento adaptativo sem sobreposição.
+    let step_ms = pick_ruler_step_ms(timeline.zoom_ms_per_px, 84.0_f32);
+    let first_tick = (timeline.scroll_start_ms / step_ms) * step_ms;
+    let vis_end = timeline
+        .scroll_start_ms
+        .saturating_add(visible_visual_span)
+        .min(total_visual_ms);
+    let mut tick_vis = first_tick;
+    while tick_vis <= vis_end.saturating_add(step_ms) {
+        let tx = vis_to_x(tick_vis);
+        if tx >= rect.left() - 2.0_f32 && tx <= rect.right() + 2.0_f32 {
+            let media_t = visual_map.visual_to_media_ms(tick_vis);
+            painter.line_segment(
+                [
+                    egui::pos2(tx, ruler_rect.bottom() - 7.0_f32),
+                    egui::pos2(tx, ruler_rect.bottom()),
+                ],
+                egui::Stroke::new(1.0_f32, egui::Color32::from_gray(115)),
             );
-            painter.rect_filled(seg_rect, 2.0, color);
+            painter.text(
+                egui::pos2(tx + 3.0_f32, ruler_rect.top() + 3.0_f32),
+                egui::Align2::LEFT_TOP,
+                format_timeline_clock(media_t, false),
+                egui::FontId::monospace(10.5_f32),
+                egui::Color32::from_gray(175),
+            );
+        }
+        // Marca menor intermediária.
+        let half_tick = tick_vis.saturating_add(step_ms / 2);
+        let hx = vis_to_x(half_tick);
+        if hx >= rect.left() && hx <= rect.right() {
+            painter.line_segment(
+                [
+                    egui::pos2(hx, ruler_rect.bottom() - 4.0_f32),
+                    egui::pos2(hx, ruler_rect.bottom()),
+                ],
+                egui::Stroke::new(1.0_f32, egui::Color32::from_gray(70)),
+            );
+        }
+        if tick_vis > total_visual_ms {
+            break;
+        }
+        tick_vis = tick_vis.saturating_add(step_ms);
+    }
+
+    // 2) Faixa contínua de trechos gravados (fundo sutil com acento da cor do jogo).
+    for run in visual_map.runs() {
+        let rx0 = vis_to_x(run.visual_start_ms).clamp(rect.left(), rect.right());
+        let rx1 = vis_to_x(run.visual_end_ms).clamp(rect.left(), rect.right());
+        if rx1 <= rx0 + 0.5_f32 {
+            continue;
+        }
+        let run_rect = egui::Rect::from_min_max(
+            egui::pos2(rx0, thumb_band.top()),
+            egui::pos2(rx1, thumb_band.bottom()),
+        );
+        painter.rect_filled(run_rect, 2.0_f32, egui::Color32::from_rgb(24, 30, 42));
+        // Filete colorido sutil no rodapé da faixa indicando a cor do jogo.
+        let accent_bar = egui::Rect::from_min_max(
+            egui::pos2(rx0, thumb_band.bottom() - 3.0_f32),
+            egui::pos2(rx1, thumb_band.bottom()),
+        );
+        painter.rect_filled(accent_bar, 0.0_f32, game_color);
+    }
+
+    // 3) Faixa contínua de miniaturas lado a lado preenchendo os trechos gravados.
+    let tile_h = (thumb_band.height() - 4.0_f32).max(28.0_f32);
+    let tile_w = (tile_h * (16.0_f32 / 9.0_f32)).clamp(56.0_f32, 118.0_f32);
+    if !timeline.thumbnails.is_empty() {
+        for run in visual_map.runs() {
+            let rx0 = vis_to_x(run.visual_start_ms).clamp(rect.left(), rect.right());
+            let rx1 = vis_to_x(run.visual_end_ms).clamp(rect.left(), rect.right());
+            if rx1 <= rx0 + 4.0_f32 {
+                continue;
+            }
+            let mut cursor_x = rx0;
+            while cursor_x < rx1 {
+                let next_x = (cursor_x + tile_w).min(rx1);
+                let cell_w = next_x - cursor_x;
+                if cell_w < 3.0_f32 {
+                    break;
+                }
+                let mid_media = x_to_media(cursor_x + cell_w * 0.5_f32);
+                let cell_rect = egui::Rect::from_min_max(
+                    egui::pos2(cursor_x, thumb_band.top()),
+                    egui::pos2(next_x, thumb_band.bottom() - 3.0_f32),
+                );
+                if let Some(nearest) =
+                    crate::ui::preview::find_nearest_thumbnail(&timeline.thumbnails, mid_media)
+                {
+                    if let Some(tex) = preview_mgr.get_texture(nearest.descriptor.thumbnail_id) {
+                        let u_max = (cell_w / tile_w).clamp(0.05_f32, 1.0_f32);
+                        painter.image(
+                            tex.id(),
+                            cell_rect,
+                            egui::Rect::from_min_max(
+                                egui::pos2(0.0_f32, 0.0_f32),
+                                egui::pos2(u_max, 1.0_f32),
+                            ),
+                            egui::Color32::WHITE,
+                        );
+                    }
+                }
+                cursor_x = next_x;
+            }
+        }
+    }
+
+    // 4) Marcadores compactos e discretos para pausas reais entre trechos (sem bloco amarelo gigante!).
+    let mut hovered_gap: Option<VisualGapMarker> = None;
+    for gap in visual_map.gaps() {
+        let raw_x0 = vis_to_x(gap.visual_start_ms);
+        let raw_x1 = vis_to_x(gap.visual_end_ms);
+        if raw_x1 < rect.left() || raw_x0 > rect.right() {
+            continue;
+        }
+        let center_x = (raw_x0 + raw_x1) * 0.5_f32;
+        let half_w = ((raw_x1 - raw_x0) * 0.5_f32).clamp(3.0_f32, 9.0_f32);
+        let marker_rect = egui::Rect::from_min_max(
+            egui::pos2((center_x - half_w).max(rect.left()), thumb_band.top()),
+            egui::pos2((center_x + half_w).min(rect.right()), thumb_band.bottom()),
+        );
+        painter.rect_filled(
+            marker_rect,
+            2.0_f32,
+            egui::Color32::from_rgba_unmultiplied(28, 24, 16, 235),
+        );
+        painter.rect_stroke(
+            marker_rect,
+            2.0_f32,
+            egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(225, 175, 55)),
+            egui::StrokeKind::Inside,
+        );
+        // Pequeno ícone de pausa (`||`) no centro do marcador estreito.
+        let cy = marker_rect.center().y;
+        painter.line_segment(
+            [
+                egui::pos2(center_x - 1.5_f32, cy - 6.0_f32),
+                egui::pos2(center_x - 1.5_f32, cy + 6.0_f32),
+            ],
+            egui::Stroke::new(1.5_f32, egui::Color32::from_rgb(240, 195, 75)),
+        );
+        painter.line_segment(
+            [
+                egui::pos2(center_x + 1.5_f32, cy - 6.0_f32),
+                egui::pos2(center_x + 1.5_f32, cy + 6.0_f32),
+            ],
+            egui::Stroke::new(1.5_f32, egui::Color32::from_rgb(240, 195, 75)),
+        );
+
+        if let Some(pos) = response.hover_pos() {
+            if marker_rect.expand(4.0_f32).contains(pos) {
+                hovered_gap = Some(*gap);
+            }
+        }
+    }
+
+    // 5) Máscara escurecida fora do corte + destaque de seleção + pré-roll IDR + alças grossas In/Out.
+    if has_trim {
+        let sx0 = trim_in_x.clamp(rect.left(), rect.right());
+        let sx1 = trim_out_x.clamp(rect.left(), rect.right());
+
+        // Escurece área fora do corte para destacar imediatamente o clipe selecionado.
+        if sx0 > rect.left() {
+            let left_dim = egui::Rect::from_min_max(
+                egui::pos2(rect.left(), thumb_band.top()),
+                egui::pos2(sx0, thumb_band.bottom()),
+            );
+            painter.rect_filled(
+                left_dim,
+                0.0_f32,
+                egui::Color32::from_rgba_unmultiplied(8, 10, 16, 155),
+            );
+        }
+        if sx1 < rect.right() {
+            let right_dim = egui::Rect::from_min_max(
+                egui::pos2(sx1, thumb_band.top()),
+                egui::pos2(rect.right(), thumb_band.bottom()),
+            );
+            painter.rect_filled(
+                right_dim,
+                0.0_f32,
+                egui::Color32::from_rgba_unmultiplied(8, 10, 16, 155),
+            );
+        }
+
+        // Indicação sutil do pré-roll IDR automático (quando `snapped_in_ms < requested_in_ms`).
+        if let Some(ain) = snapped_in_ms {
+            if ain < requested_in_ms {
+                let ix0 = media_to_x(ain).clamp(rect.left(), rect.right());
+                if sx0 > ix0 + 1.0_f32 {
+                    let pre_rect = egui::Rect::from_min_max(
+                        egui::pos2(ix0, thumb_band.top()),
+                        egui::pos2(sx0, thumb_band.bottom()),
+                    );
+                    painter.rect_filled(
+                        pre_rect,
+                        0.0_f32,
+                        egui::Color32::from_rgba_unmultiplied(80, 210, 140, 48),
+                    );
+                }
+            }
+        }
+
+        // Barra superior arrastável do intervalo selecionado (para deslocar o corte mantendo a duração).
+        let sel_accent = egui::Color32::from_rgb(66, 165, 245);
+        if sx1 > sx0 + 2.0_f32 {
+            let top_bar = egui::Rect::from_min_max(
+                egui::pos2(sx0, trim_bar_rect.top() + 1.0_f32),
+                egui::pos2(sx1, trim_bar_rect.bottom()),
+            );
+            painter.rect_filled(top_bar, 2.0_f32, egui::Color32::from_rgb(40, 120, 200));
+            if top_bar.width() >= 70.0_f32 {
+                let dur_lbl =
+                    format_duration_compact(requested_out_ms.saturating_sub(requested_in_ms));
+                painter.text(
+                    top_bar.center(),
+                    egui::Align2::CENTER_CENTER,
+                    dur_lbl,
+                    egui::FontId::proportional(10.5_f32),
+                    egui::Color32::WHITE,
+                );
+            }
+
+            let sel_box = egui::Rect::from_min_max(
+                egui::pos2(sx0, trim_bar_rect.top() + 1.0_f32),
+                egui::pos2(sx1, thumb_band.bottom()),
+            );
             painter.rect_stroke(
-                seg_rect,
-                2.0,
-                egui::Stroke::new(1.0_f32, egui::Color32::from_black_alpha(120)),
+                sel_box,
+                2.0_f32,
+                egui::Stroke::new(2.0_f32, sel_accent),
                 egui::StrokeKind::Inside,
             );
         }
 
-        if let Some((prev_end, prev_run)) = prev_seg_end {
-            if seg.run_no != prev_run && seg.start_ms > prev_end {
-                let gx0 = ms_to_x(prev_end).clamp(rect.left(), rect.right());
-                let gx1 = ms_to_x(seg.start_ms).clamp(rect.left(), rect.right());
-                if gx1 > gx0 + 1.0 {
-                    let gap_rect = egui::Rect::from_min_max(
-                        egui::pos2(gx0, seg_band.top()),
-                        egui::pos2(gx1, thumb_band.bottom()),
-                    );
-                    painter.rect_filled(
-                        gap_rect,
-                        0.0,
-                        egui::Color32::from_rgba_unmultiplied(230, 175, 45, 48),
-                    );
-                    // Hachura diagonal visual para pausa deliberada.
-                    let mut hx = gx0;
-                    while hx < gx1 {
-                        painter.line_segment(
-                            [
-                                egui::pos2(hx, gap_rect.bottom()),
-                                egui::pos2((hx + 12.0).min(gx1), gap_rect.top()),
-                            ],
-                            egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(235, 190, 60)),
-                        );
-                        hx += 10.0;
-                    }
-                }
-            }
-        }
-        prev_seg_end = Some((seg.end_ms, seg.run_no));
-    }
-
-    // 2) Strip de miniaturas 160×90 na área visível (com placeholder em cache frio / `Gone`).
-    let thumb_w = 112.0f32;
-    let thumb_h = 63.0f32;
-    let mut last_drawn_right = rect.left() - 4.0;
-    for desc in &timeline.thumbnails {
-        let tx = ms_to_x(desc.timestamp_ms);
-        if tx + thumb_w < rect.left() || tx > rect.right() {
-            continue;
-        }
-        if tx < last_drawn_right + 4.0 {
-            continue;
-        }
-        let tile = egui::Rect::from_min_size(
-            egui::pos2(tx, thumb_band.top() + 12.0),
-            egui::vec2(thumb_w, thumb_h),
-        );
-        if let Some(cached) = preview_mgr.get_texture(desc.thumbnail_id) {
-            painter.image(
-                cached.texture.id(),
-                tile,
-                egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-                egui::Color32::WHITE,
-            );
-        } else {
-            let bg = if preview_mgr.is_gone(desc.thumbnail_id) {
-                egui::Color32::from_rgb(65, 42, 42)
-            } else {
-                egui::Color32::from_rgb(42, 46, 56)
-            };
-            painter.rect_filled(tile, 2.0, bg);
-            let txt = if preview_mgr.is_gone(desc.thumbnail_id) {
-                "Expirada"
-            } else {
-                "160×90..."
-            };
-            painter.text(
-                tile.center(),
-                egui::Align2::CENTER_CENTER,
-                txt,
-                egui::FontId::proportional(11.0),
-                egui::Color32::from_gray(190),
+        // Alça grossa esquerda (In).
+        if trim_in_x >= rect.left() - 8.0_f32 && trim_in_x <= rect.right() + 8.0_f32 {
+            draw_trim_handle(
+                &painter,
+                trim_in_x.clamp(rect.left(), rect.right()),
+                trim_bar_rect.top() + 1.0_f32,
+                thumb_band.bottom(),
+                true,
+                matches!(timeline.drag_mode, TimelineDragMode::TrimIn),
             );
         }
-        painter.rect_stroke(
-            tile,
-            2.0,
-            egui::Stroke::new(1.0_f32, egui::Color32::from_gray(85)),
-            egui::StrokeKind::Inside,
-        );
-        last_drawn_right = tile.right();
-    }
-
-    // 3) Sobreposição visual do ajuste IDR efetivo (verde) e da seleção solicitada In/Out (azul).
-    if let (Some(ain), Some(aout)) = (snapped_in_ms, snapped_out_ms) {
-        if aout > ain {
-            let sx0 = ms_to_x(ain).clamp(rect.left(), rect.right());
-            let sx1 = ms_to_x(aout).clamp(rect.left(), rect.right());
-            let idr_rect = egui::Rect::from_min_max(
-                egui::pos2(sx0, rect.top()),
-                egui::pos2(sx1, rect.bottom()),
-            );
-            painter.rect_filled(
-                idr_rect,
-                0.0,
-                egui::Color32::from_rgba_unmultiplied(70, 210, 120, 32),
-            );
-            painter.line_segment(
-                [egui::pos2(sx0, rect.top()), egui::pos2(sx0, rect.bottom())],
-                egui::Stroke::new(2.0_f32, egui::Color32::from_rgb(80, 225, 130)),
+        // Alça grossa direita (Out).
+        if trim_out_x >= rect.left() - 8.0_f32 && trim_out_x <= rect.right() + 8.0_f32 {
+            draw_trim_handle(
+                &painter,
+                trim_out_x.clamp(rect.left(), rect.right()),
+                trim_bar_rect.top() + 1.0_f32,
+                thumb_band.bottom(),
+                false,
+                matches!(timeline.drag_mode, TimelineDragMode::TrimOut),
             );
         }
     }
 
-    if requested_out_ms > requested_in_ms {
-        let rx0 = ms_to_x(requested_in_ms).clamp(rect.left(), rect.right());
-        let rx1 = ms_to_x(requested_out_ms).clamp(rect.left(), rect.right());
-        let sel_rect = egui::Rect::from_min_max(
-            egui::pos2(rx0, rect.top()),
-            egui::pos2(rx1, rect.bottom()),
-        );
-        painter.rect_filled(
-            sel_rect,
-            0.0,
-            egui::Color32::from_rgba_unmultiplied(60, 150, 240, 42),
-        );
+    // 6) Playhead branco arrastável com marcador triangular no topo da régua.
+    if playhead_x >= rect.left() - 1.0_f32 && playhead_x <= rect.right() + 1.0_f32 {
+        let px = playhead_x.clamp(rect.left(), rect.right());
         painter.line_segment(
-            [egui::pos2(rx0, rect.top()), egui::pos2(rx0, rect.bottom())],
-            egui::Stroke::new(2.5_f32, egui::Color32::from_rgb(85, 175, 255)),
+            [
+                egui::pos2(px, ruler_rect.top() + 10.0_f32),
+                egui::pos2(px, rect.bottom()),
+            ],
+            egui::Stroke::new(2.0_f32, egui::Color32::WHITE),
         );
-        painter.line_segment(
-            [egui::pos2(rx1, rect.top()), egui::pos2(rx1, rect.bottom())],
-            egui::Stroke::new(2.5_f32, egui::Color32::from_rgb(85, 175, 255)),
-        );
+        let cap = vec![
+            egui::pos2(px - 6.5_f32, ruler_rect.top() + 1.0_f32),
+            egui::pos2(px + 6.5_f32, ruler_rect.top() + 1.0_f32),
+            egui::pos2(px, ruler_rect.top() + 12.0_f32),
+        ];
+        painter.add(egui::Shape::convex_polygon(
+            cap,
+            egui::Color32::WHITE,
+            egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(20, 26, 36)),
+        ));
     }
 
-    // 4) Linha de scrub atual.
-    let scrub_x = ms_to_x(timeline.scrub_ms).clamp(rect.left(), rect.right());
-    painter.line_segment(
-        [egui::pos2(scrub_x, rect.top()), egui::pos2(scrub_x, rect.bottom())],
-        egui::Stroke::new(1.5_f32, egui::Color32::from_rgb(245, 245, 245)),
+    // Borda externa da faixa.
+    painter.rect_stroke(
+        rect,
+        5.0_f32,
+        egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(48, 56, 72)),
+        egui::StrokeKind::Inside,
     );
 
-    // 5) Hover Frame Preview: mostra a miniatura 160×90 mais próxima, horário real e distância Δ ms.
-    if let Some(hover_ms) = timeline.hover_ms {
-        let hx = ms_to_x(hover_ms).clamp(rect.left(), rect.right());
-        painter.line_segment(
-            [egui::pos2(hx, rect.top()), egui::pos2(hx, rect.bottom())],
-            egui::Stroke::new(1.0_f32, egui::Color32::from_rgba_unmultiplied(255, 255, 255, 140)),
-        );
-        if let Some(nearest) = find_nearest_thumbnail(&timeline.thumbnails, hover_ms) {
-            let preview_w = 160.0f32;
-            let preview_h = 90.0f32;
-            let box_x = (hx - preview_w * 0.5).clamp(rect.left() + 4.0, (rect.right() - preview_w - 4.0).max(rect.left() + 4.0));
-            let box_rect = egui::Rect::from_min_size(
-                egui::pos2(box_x, rect.top() + 6.0),
-                egui::vec2(preview_w, preview_h + 22.0),
+    // Tooltip discreto para marcador de pausa ou tempo sob o cursor.
+    if let Some(gap) = hovered_gap {
+        response.on_hover_text(format!(
+            "Pausa / sem gravação ({})",
+            format_duration_compact(gap.real_gap_ms)
+        ));
+    } else if response.hovered() && !timeline.is_dragging() {
+        if let Some(pos) = response.hover_pos() {
+            let hover_media_ms = x_to_media(pos.x);
+            let hint_x = pos.x.clamp(rect.left() + 26.0_f32, rect.right() - 26.0_f32);
+            let label = format_timeline_clock(hover_media_ms, true);
+            let galley = painter.layout_no_wrap(
+                label,
+                egui::FontId::monospace(10.5_f32),
+                egui::Color32::from_gray(240),
             );
-            painter.rect_filled(box_rect, 4.0, egui::Color32::from_rgba_unmultiplied(15, 18, 24, 235));
-            let img_rect = egui::Rect::from_min_size(box_rect.min, egui::vec2(preview_w, preview_h));
-            if let Some(cached) = preview_mgr.get_texture(nearest.descriptor.thumbnail_id) {
-                painter.image(
-                    cached.texture.id(),
-                    img_rect,
-                    egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-                    egui::Color32::WHITE,
-                );
-            } else {
-                painter.text(
-                    img_rect.center(),
-                    egui::Align2::CENTER_CENTER,
-                    "Carregando 160×90...",
-                    egui::FontId::proportional(11.0),
-                    egui::Color32::LIGHT_GRAY,
-                );
-            }
-            painter.text(
-                egui::pos2(box_rect.left() + 6.0, box_rect.bottom() - 11.0),
-                egui::Align2::LEFT_CENTER,
-                format!(
-                    "Thumb {} (d {:+} ms)",
-                    format_ms_short(nearest.descriptor.timestamp_ms),
-                    nearest.signed_delta_ms
+            let pill = egui::Rect::from_center_size(
+                egui::pos2(hint_x, ruler_rect.center().y),
+                galley.size() + egui::vec2(10.0_f32, 4.0_f32),
+            );
+            painter.rect_filled(
+                pill,
+                3.0_f32,
+                egui::Color32::from_rgba_unmultiplied(15, 20, 30, 230),
+            );
+            painter.galley(
+                egui::pos2(
+                    pill.left() + 5.0_f32,
+                    pill.center().y - galley.size().y * 0.5_f32,
                 ),
-                egui::FontId::proportional(11.0),
+                galley,
                 egui::Color32::WHITE,
             );
         }
-    }
-
-    // 6) Controles precisos das alças In/Out e Scrub.
-    ui.add_space(4.0);
-    let mut in_val = requested_in_ms.clamp(min_ms, max_ms.saturating_sub(1));
-    let mut out_val = requested_out_ms.clamp(in_val.saturating_add(1).min(max_ms), max_ms);
-    let mut sel_changed = false;
-
-    ui.horizontal_wrapped(|ui| {
-        ui.label("Scrub:");
-        ui.add(egui::Slider::new(&mut timeline.scrub_ms, min_ms..=max_ms).suffix(" ms"));
-        if ui.button("Marcar In").clicked() {
-            in_val = timeline.scrub_ms.min(out_val.saturating_sub(100));
-            sel_changed = true;
-        }
-        if ui.button("Marcar Out").clicked() {
-            out_val = timeline.scrub_ms.max(in_val.saturating_add(100)).min(max_ms);
-            sel_changed = true;
-        }
-        ui.separator();
-        ui.label("In (ms):");
-        if ui
-            .add(egui::DragValue::new(&mut in_val).speed(100.0).range(min_ms..=max_ms.saturating_sub(1)))
-            .changed()
-        {
-            if out_val <= in_val {
-                out_val = (in_val + 1_000).min(max_ms);
-            }
-            sel_changed = true;
-        }
-        ui.label("Out (ms):");
-        if ui
-            .add(egui::DragValue::new(&mut out_val).speed(100.0).range(in_val.saturating_add(1)..=max_ms))
-            .changed()
-        {
-            sel_changed = true;
-        }
-    });
-
-    if sel_changed && out_val > in_val {
-        events.push(TimelineUiEvent::SelectionChanged {
-            session_id: active_sid,
-            game_name,
-            in_ms: in_val,
-            out_ms: out_val,
-        });
     }
 
     events
+}
+
+fn draw_trim_handle(
+    painter: &egui::Painter,
+    x: f32,
+    top: f32,
+    bottom: f32,
+    _is_left: bool,
+    active: bool,
+) {
+    let w = 10.0_f32;
+    let rect = egui::Rect::from_min_max(
+        egui::pos2(x - w * 0.5_f32, top),
+        egui::pos2(x + w * 0.5_f32, bottom),
+    );
+    let fill = if active {
+        egui::Color32::from_rgb(100, 195, 255)
+    } else {
+        egui::Color32::from_rgb(66, 165, 245)
+    };
+    painter.rect_filled(rect, 3.0_f32, fill);
+    painter.rect_stroke(
+        rect,
+        3.0_f32,
+        egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(18, 30, 48)),
+        egui::StrokeKind::Inside,
+    );
+    // Duas ranhuras verticais de grip para sinalizar visualmente que a alça é arrastável.
+    let cy = rect.center().y;
+    let grip_col = egui::Color32::from_rgb(14, 24, 38);
+    for dx in [-1.5_f32, 1.5_f32] {
+        painter.line_segment(
+            [
+                egui::pos2(rect.center().x + dx, cy - 10.0_f32),
+                egui::pos2(rect.center().x + dx, cy + 10.0_f32),
+            ],
+            egui::Stroke::new(1.2_f32, grip_col),
+        );
+    }
+}
+
+fn pick_ruler_step_ms(zoom_ms_per_px: f64, min_px_per_tick: f32) -> u64 {
+    let target_ms = (zoom_ms_per_px * f64::from(min_px_per_tick)).max(1_000.0);
+    const CANDIDATES: &[u64] = &[
+        1_000,
+        2_000,
+        5_000,
+        10_000,
+        15_000,
+        30_000,
+        60_000,
+        120_000,
+        300_000,
+        600_000,
+        900_000,
+        1_800_000,
+        3_600_000,
+    ];
+    for &step in CANDIDATES {
+        if step as f64 >= target_ms {
+            return step;
+        }
+    }
+    3_600_000
 }

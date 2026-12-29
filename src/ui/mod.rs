@@ -3,15 +3,17 @@ pub mod export;
 pub mod preview;
 pub mod settings;
 pub mod timeline;
+pub mod video_preview;
 
 pub use dialogs::{
     enumerate_open_windows, DialogOutcome, DialogRequest, DialogTarget, NativeDialogController,
     OpenWindowEntry,
 };
 pub use export::{
-    format_ms_short, render_export_controls, render_exports_history_panel, ActiveExportPlan,
-    ExportIpcDispatcher, ExportSplitAction, ExportUiAction, RouterExportDispatcher,
-    SelectionExportController, SplitButtonOutcome,
+    format_ms_short, render_export_controls, render_exports_history_panel,
+    render_steam_transport_and_export_bar, ActiveExportPlan, ExportIpcDispatcher,
+    ExportSplitAction, ExportUiAction, RouterExportDispatcher, SelectionExportController,
+    SplitButtonOutcome,
 };
 pub use preview::{
     find_nearest_thumbnail, AsyncThumbnailDecoder, CachedGpuTexture, DecodedThumbnailRgba,
@@ -23,10 +25,14 @@ pub use settings::{
     SettingsUiAction,
 };
 pub use timeline::{
-    analyze_selection_pauses, color32_from_rgb, render_timeline_panel, PauseCrossingAnalysis,
-    TimelineState, TimelineUiEvent, DEFAULT_TIMELINE_PAGE_LIMIT, DEFAULT_ZOOM_MS_PER_PX,
-    MAX_ZOOM_MS_PER_PX, MIN_ZOOM_MS_PER_PX,
+    analyze_selection_pauses, apply_trim_in_drag, apply_trim_out_drag, apply_trim_range_shift,
+    color32_from_rgb, format_bytes_pt_br, format_duration_compact, format_timeline_clock,
+    format_trim_summary, render_timeline_panel, PauseCrossingAnalysis, TimelineDragMode,
+    TimelineState, TimelineUiEvent, TimelineVisualMap, TrimSummaryText, VisualGapMarker,
+    VisualRunSpan, DEFAULT_TIMELINE_PAGE_LIMIT, DEFAULT_ZOOM_MS_PER_PX, MAX_ZOOM_MS_PER_PX,
+    MIN_TRIM_DURATION_MS, MIN_ZOOM_MS_PER_PX,
 };
+pub use video_preview::{AsyncVideoPreviewPlayer, VideoViewportAction};
 
 use crate::ipc::pipe::{NamedPipeClient, PipeError};
 use crate::ipc::protocol::{
@@ -219,7 +225,9 @@ struct IzanagiUiApp {
     prev_tab: UiTab,
     timeline: TimelineState,
     preview_mgr: PreviewTextureManager,
+    video_preview: AsyncVideoPreviewPlayer,
     export_ctrl: SelectionExportController,
+    auto_plan_due_at: Option<std::time::Instant>,
     exports_history: Vec<ExportOutcomeRecord>,
     settings: SettingsDraft,
     mic_test: MicTestUiState,
@@ -383,7 +391,9 @@ impl IzanagiUiApp {
             prev_tab: UiTab::Timeline,
             timeline: TimelineState::new(now_ms),
             preview_mgr: PreviewTextureManager::new(DEFAULT_THUMBNAIL_LRU_CAPACITY),
+            video_preview: AsyncVideoPreviewPlayer::new(),
             export_ctrl: SelectionExportController::new(),
+            auto_plan_due_at: None,
             exports_history: Vec::new(),
             settings: SettingsDraft::default(),
             mic_test: MicTestUiState::default(),
@@ -431,6 +441,8 @@ impl IzanagiUiApp {
 
                 if storage_swapped {
                     self.preview_mgr.clear_all();
+                    self.video_preview.clear();
+                    self.auto_plan_due_at = None;
                     self.timeline = TimelineState::new(current_utc_ms());
                     self.export_ctrl = SelectionExportController::new();
                     self.refresh_config(false);
@@ -608,6 +620,7 @@ impl IzanagiUiApp {
 
         self.sync_default_selection_for_active_session();
         self.refresh_visible_thumbnails_descriptors();
+        self.sync_video_preview_layout();
     }
 
     fn load_timeline_page(&mut self, cursor: Option<crate::store::index::TimelineCursor>) {
@@ -650,6 +663,7 @@ impl IzanagiUiApp {
         let default_out = max_ms
             .min(min_ms.saturating_add(30_000))
             .max(min_ms.saturating_add(1));
+        self.timeline.playhead_ms = self.timeline.playhead_ms.clamp(min_ms, max_ms);
         let mut disp = PipeDispatcher {
             client: &mut self.client,
         };
@@ -661,6 +675,208 @@ impl IzanagiUiApp {
             min_ms,
             default_out,
         );
+        self.schedule_auto_plan();
+    }
+
+    fn sync_video_preview_layout(&mut self) {
+        let Some(sid) = self.timeline.selected_session_id else {
+            self.video_preview.clear();
+            return;
+        };
+        if let Ok(IpcResponsePayload::SessionMediaLayout {
+            session_id,
+            init_abs_path,
+            width,
+            height,
+            segments,
+        }) = self.send_command(IpcCommand::GetSessionMediaLayout { session_id: sid })
+        {
+            let layout = crate::media::SessionMediaLayout {
+                session_id,
+                init_path: PathBuf::from(init_abs_path),
+                width,
+                height,
+                segments: segments
+                    .into_iter()
+                    .map(|s| crate::media::PreviewSegmentSource {
+                        segment_id: s.segment_id,
+                        seq: s.seq,
+                        run_no: s.run_no,
+                        start_ms: s.start_ms,
+                        end_ms: s.end_ms,
+                        path: PathBuf::from(s.abs_path),
+                    })
+                    .collect(),
+            };
+            self.video_preview
+                .set_session_layout(layout, self.timeline.playhead_ms);
+        }
+    }
+
+    fn schedule_auto_plan(&mut self) {
+        if self.export_ctrl.has_valid_selection() {
+            self.auto_plan_due_at = Some(std::time::Instant::now() + Duration::from_millis(300));
+        } else {
+            self.auto_plan_due_at = None;
+        }
+    }
+
+    fn maybe_run_auto_plan(&mut self) {
+        let Some(due) = self.auto_plan_due_at else {
+            return;
+        };
+        if self.active_tab != UiTab::Timeline
+            || self.timeline.is_dragging_trim()
+            || self.lifecycle.are_repaints_suspended()
+            || self.client.is_none()
+        {
+            return;
+        }
+        if std::time::Instant::now() < due {
+            return;
+        }
+        self.auto_plan_due_at = None;
+        if !self.export_ctrl.has_valid_selection() {
+            return;
+        }
+        let mode = self.export_ctrl.selected_mode;
+        let strategy = self.export_ctrl.multi_run_strategy;
+        let out_path = self.build_output_path(mode);
+        let mut disp = PipeDispatcher {
+            client: &mut self.client,
+        };
+        let _ = self.export_ctrl.plan_current_selection(
+            &mut disp,
+            &mut self.lifecycle,
+            out_path,
+            mode,
+            strategy,
+            None,
+            None,
+        );
+    }
+
+    fn cancel_timeline_plan_if_any(&mut self) {
+        self.auto_plan_due_at = None;
+        if self.export_ctrl.active_plan().is_some() {
+            let mut disp = PipeDispatcher {
+                client: &mut self.client,
+            };
+            let _ = self
+                .export_ctrl
+                .cancel_active_plan(&mut disp, &mut self.lifecycle);
+        }
+    }
+
+    fn select_timeline_session(&mut self, session_id: i64, game_name: String) {
+        self.video_preview.pause();
+        self.timeline.selected_session_id = Some(session_id);
+        self.timeline.mark_session_changed();
+        if let Some((min_ms, max_ms)) = self.timeline.session_bounds_ms(session_id) {
+            self.timeline.playhead_ms = min_ms;
+            let out_ms = max_ms
+                .min(min_ms.saturating_add(30_000))
+                .max(min_ms.saturating_add(1));
+            let mut disp = PipeDispatcher {
+                client: &mut self.client,
+            };
+            let _ = self.export_ctrl.update_selection(
+                &mut disp,
+                &mut self.lifecycle,
+                session_id,
+                game_name,
+                min_ms,
+                out_ms,
+            );
+            self.schedule_auto_plan();
+        }
+        self.refresh_visible_thumbnails_descriptors();
+        self.sync_video_preview_layout();
+    }
+
+    fn seek_playhead_to(&mut self, target_ms: u64) {
+        let Some(sid) = self.timeline.selected_session_id else {
+            return;
+        };
+        let Some((min_ms, max_ms)) = self.timeline.session_bounds_ms(sid) else {
+            return;
+        };
+        let clamped = target_ms.clamp(min_ms, max_ms);
+        self.timeline.playhead_ms = clamped;
+        self.video_preview.request_seek(sid, clamped);
+    }
+
+    fn toggle_video_playback(&mut self) {
+        if self.video_preview.is_playing() {
+            self.video_preview.pause();
+            return;
+        }
+        let Some(sid) = self.timeline.selected_session_id else {
+            return;
+        };
+        let Some((min_ms, max_ms)) = self.timeline.session_bounds_ms(sid) else {
+            return;
+        };
+        if self.video_preview.loaded_session_id() != Some(sid) {
+            self.sync_video_preview_layout();
+        }
+        let (play_min, play_max) = if self.export_ctrl.has_valid_selection()
+            && self.timeline.playhead_ms >= self.export_ctrl.requested_in_ms
+            && self.timeline.playhead_ms <= self.export_ctrl.requested_out_ms
+        {
+            (
+                self.export_ctrl.requested_in_ms.clamp(min_ms, max_ms),
+                self.export_ctrl.requested_out_ms.clamp(min_ms, max_ms),
+            )
+        } else {
+            (min_ms, max_ms)
+        };
+        self.video_preview
+            .start_play(self.timeline.playhead_ms, play_min, play_max);
+    }
+
+    fn execute_primary_export(&mut self) {
+        self.video_preview.pause();
+        self.auto_plan_due_at = None;
+        if !self.export_ctrl.has_valid_selection() {
+            return;
+        }
+        let mode = self.export_ctrl.selected_mode;
+        let strategy = self.export_ctrl.multi_run_strategy;
+        if strategy == crate::media::MultiRunStrategy::CompactWithElst {
+            self.export_ctrl.multi_run_confirmed = true;
+        }
+        let can_reuse_plan = self.export_ctrl.active_plan().is_some_and(|p| {
+            p.mode == mode
+                && p.strategy == strategy
+                && p.requested_in_ms == self.export_ctrl.requested_in_ms
+                && p.requested_out_ms == self.export_ctrl.requested_out_ms
+        });
+
+        let split_action = match mode {
+            ExportMode::Mixed => ExportSplitAction::ExportClipMixed,
+            ExportMode::Editing => ExportSplitAction::ExportForEditingMultitrack,
+        };
+        let out_path = self.build_output_path(mode);
+        let mut disp = PipeDispatcher {
+            client: &mut self.client,
+        };
+        if can_reuse_plan {
+            let _ = self
+                .export_ctrl
+                .confirm_active_plan(&mut disp, &mut self.lifecycle, false);
+        } else {
+            let _ = self.export_ctrl.dispatch_split_button(
+                &mut disp,
+                &mut self.lifecycle,
+                split_action,
+                out_path,
+                None,
+                false,
+            );
+        }
+        self.refresh_status();
+        self.refresh_exports_list();
     }
 
     fn refresh_visible_thumbnails_descriptors(&mut self) {
@@ -824,6 +1040,8 @@ impl IzanagiUiApp {
 
     fn trigger_send_to_tray_close(&mut self, ctx: &egui::Context) {
         self.stop_mic_test();
+        self.video_preview.clear();
+        self.auto_plan_due_at = None;
         self.preview_mgr.clear_all();
         let mut disp = PipeDispatcher {
             client: &mut self.client,
@@ -864,6 +1082,7 @@ impl eframe::App for IzanagiUiApp {
         // Enquanto minimizada (WM_SIZE / SIZE_MINIMIZED), mantém `--ui` vivo sem repaints, prefetch, VU ou uploads GPU.
         if self.lifecycle.are_repaints_suspended() {
             self.stop_mic_test();
+            self.video_preview.pause();
             return;
         }
 
@@ -912,7 +1131,13 @@ impl eframe::App for IzanagiUiApp {
             8,
             self.lifecycle.are_repaints_suspended(),
         );
-        if uploaded > 0 {
+        let (played_ms, video_uploaded) = self
+            .video_preview
+            .tick_and_upload(ctx, self.lifecycle.are_repaints_suspended());
+        if let Some(ms) = played_ms {
+            self.timeline.playhead_ms = ms;
+        }
+        if uploaded > 0 || video_uploaded {
             ctx.request_repaint();
         }
 
@@ -1022,8 +1247,6 @@ impl eframe::App for IzanagiUiApp {
                             ui.separator();
                             ui.small(format!("Jogo: {game}"));
                         }
-                        ui.separator();
-                        ui.small(format!("Planos planning: {}", status.active_plan_count));
                     } else {
                         ui.colored_label(egui::Color32::from_rgb(230, 120, 90), &self.feedback);
                     }
@@ -1148,22 +1371,66 @@ impl eframe::App for IzanagiUiApp {
                 if self.prev_tab == UiTab::Settings {
                     self.stop_mic_test();
                 }
-                if self.active_tab == UiTab::Timeline
-                    && (self.timeline_needs_refresh || self.timeline.entries.is_empty())
-                {
-                    self.reload_timeline_window();
+                if self.prev_tab == UiTab::Timeline {
+                    self.video_preview.pause();
+                    self.cancel_timeline_plan_if_any();
+                }
+                if self.active_tab == UiTab::Timeline {
+                    if self.timeline_needs_refresh || self.timeline.entries.is_empty() {
+                        self.reload_timeline_window();
+                    } else if self.export_ctrl.has_valid_selection()
+                        && self.export_ctrl.active_plan().is_none()
+                    {
+                        self.schedule_auto_plan();
+                    }
                 } else if self.active_tab == UiTab::Exports {
                     self.refresh_exports_list();
                 }
                 self.prev_tab = self.active_tab;
             }
             self.poll_mic_test();
+            self.maybe_run_auto_plan();
 
             match self.active_tab {
                 UiTab::Timeline => {
+                    // Atalho `Espaço` para Play/Pause quando nenhum campo de texto tem foco.
+                    if !ctx.wants_keyboard_input()
+                        && ctx.input(|i| i.key_pressed(egui::Key::Space))
+                    {
+                        self.toggle_video_playback();
+                    }
+
                     let viewport_w = ui.available_width();
+                    if self.video_preview.is_playing() {
+                        self.timeline.ensure_playhead_visible(viewport_w);
+                    }
                     self.prefetch_visible_thumbnails(viewport_w);
 
+                    // 1) Player de vídeo 16:9 centralizado e adaptativo no topo.
+                    let selected_game_name = self.timeline.selected_session_id.and_then(|sid| {
+                        self.timeline
+                            .session_entries(sid)
+                            .first()
+                            .map(|e| e.game_display_name.clone())
+                    });
+                    let player_max_h = (ui.available_height() - 215.0_f32).clamp(200.0_f32, 460.0_f32);
+                    if let Some(VideoViewportAction::TogglePlayPause) =
+                        self.video_preview.render_viewport(
+                            ui,
+                            self.timeline.selected_session_id,
+                            selected_game_name.as_deref(),
+                            self.timeline.playhead_ms,
+                            &self.timeline.thumbnails,
+                            &self.preview_mgr,
+                            player_max_h,
+                        )
+                    {
+                        self.toggle_video_playback();
+                    }
+
+                    ui.add_space(6.0_f32);
+
+                    // 2) Faixa interativa da linha do tempo (miniaturas + régua + alças In/Out + playhead).
                     let timeline_events = render_timeline_panel(
                         ui,
                         &mut self.timeline,
@@ -1185,32 +1452,18 @@ impl eframe::App for IzanagiUiApp {
                                 session_id,
                                 game_name,
                             } => {
-                                if let Some((min_ms, max_ms)) =
-                                    self.timeline.session_bounds_ms(session_id)
-                                {
-                                    let out_ms = max_ms
-                                        .min(min_ms.saturating_add(30_000))
-                                        .max(min_ms.saturating_add(1));
-                                    let mut disp = PipeDispatcher {
-                                        client: &mut self.client,
-                                    };
-                                    let _ = self.export_ctrl.update_selection(
-                                        &mut disp,
-                                        &mut self.lifecycle,
-                                        session_id,
-                                        game_name,
-                                        min_ms,
-                                        out_ms,
-                                    );
-                                }
-                                self.refresh_visible_thumbnails_descriptors();
+                                self.select_timeline_session(session_id, game_name);
                             }
                             TimelineUiEvent::SelectionChanged {
                                 session_id,
                                 game_name,
                                 in_ms,
                                 out_ms,
+                                drag_finished,
                             } => {
+                                if self.video_preview.is_playing() {
+                                    self.video_preview.pause();
+                                }
                                 let mut disp = PipeDispatcher {
                                     client: &mut self.client,
                                 };
@@ -1222,12 +1475,28 @@ impl eframe::App for IzanagiUiApp {
                                     in_ms,
                                     out_ms,
                                 );
+                                if drag_finished {
+                                    self.schedule_auto_plan();
+                                } else {
+                                    self.auto_plan_due_at = None;
+                                }
+                            }
+                            TimelineUiEvent::PlayheadScrubbed {
+                                session_id,
+                                playhead_ms,
+                                drag_finished: _,
+                            } => {
+                                if self.video_preview.is_playing() {
+                                    self.video_preview.pause();
+                                }
+                                self.video_preview.request_seek(session_id, playhead_ms);
                             }
                         }
                     }
 
-                    ui.add_space(6.0);
+                    ui.add_space(6.0_f32);
 
+                    // 3) Barra de transporte estilo Steam + Exportar Clipe em um clique.
                     let pause_analysis = self
                         .export_ctrl
                         .session_id
@@ -1245,34 +1514,145 @@ impl eframe::App for IzanagiUiApp {
                         .status
                         .as_ref()
                         .is_some_and(|s| s.drive_compiled);
+                    let sessions = self.timeline.distinct_sessions();
+                    let session_duration_ms = self
+                        .timeline
+                        .selected_session_id
+                        .and_then(|sid| self.timeline.session_bounds_ms(sid))
+                        .map(|(_, max_ms)| max_ms)
+                        .unwrap_or(0);
 
-                    if let Some(exp_action) = render_export_controls(
+                    if let Some(exp_action) = render_steam_transport_and_export_bar(
                         ui,
                         &mut self.export_ctrl,
+                        &sessions,
+                        self.timeline.selected_session_id,
+                        self.timeline.playhead_ms,
+                        session_duration_ms,
+                        self.video_preview.is_playing(),
                         drive_compiled,
                         pause_analysis.run_count,
                         pause_analysis.compacted_pause_ms,
                         pause_analysis.requires_split_fallback,
                     ) {
                         match exp_action {
-                            ExportUiAction::PlanPreview(mode) => {
-                                let out_path = self.build_output_path(mode);
-                                let strategy = self.export_ctrl.multi_run_strategy;
-                                let mut disp = PipeDispatcher {
-                                    client: &mut self.client,
+                            ExportUiAction::SelectSession {
+                                session_id,
+                                game_name,
+                            } => {
+                                self.select_timeline_session(session_id, game_name);
+                            }
+                            ExportUiAction::ReloadTimeline => self.reload_timeline_window(),
+                            ExportUiAction::TogglePlayPause => self.toggle_video_playback(),
+                            ExportUiAction::SeekRelativeMs(delta_ms) => {
+                                let next = if delta_ms >= 0 {
+                                    self.timeline
+                                        .playhead_ms
+                                        .saturating_add(delta_ms as u64)
+                                } else {
+                                    self.timeline
+                                        .playhead_ms
+                                        .saturating_sub(delta_ms.unsigned_abs())
                                 };
-                                let _ = self.export_ctrl.plan_current_selection(
-                                    &mut disp,
-                                    &mut self.lifecycle,
-                                    out_path,
-                                    mode,
-                                    strategy,
-                                    None,
-                                    None,
-                                );
-                                self.refresh_status();
+                                self.seek_playhead_to(next);
+                            }
+                            ExportUiAction::SetInAtPlayhead => {
+                                if let Some(sid) = self.timeline.selected_session_id {
+                                    if let Some((min_ms, max_ms)) =
+                                        self.timeline.session_bounds_ms(sid)
+                                    {
+                                        let (new_in, new_out) = apply_trim_in_drag(
+                                            self.timeline.playhead_ms,
+                                            self.export_ctrl.requested_out_ms,
+                                            min_ms,
+                                            max_ms,
+                                        );
+                                        let game_name = self.export_ctrl.game_name.clone();
+                                        let mut disp = PipeDispatcher {
+                                            client: &mut self.client,
+                                        };
+                                        let _ = self.export_ctrl.update_selection(
+                                            &mut disp,
+                                            &mut self.lifecycle,
+                                            sid,
+                                            game_name,
+                                            new_in,
+                                            new_out,
+                                        );
+                                        self.schedule_auto_plan();
+                                    }
+                                }
+                            }
+                            ExportUiAction::SetOutAtPlayhead => {
+                                if let Some(sid) = self.timeline.selected_session_id {
+                                    if let Some((min_ms, max_ms)) =
+                                        self.timeline.session_bounds_ms(sid)
+                                    {
+                                        let (new_in, new_out) = apply_trim_out_drag(
+                                            self.export_ctrl.requested_in_ms,
+                                            self.timeline.playhead_ms,
+                                            min_ms,
+                                            max_ms,
+                                        );
+                                        let game_name = self.export_ctrl.game_name.clone();
+                                        let mut disp = PipeDispatcher {
+                                            client: &mut self.client,
+                                        };
+                                        let _ = self.export_ctrl.update_selection(
+                                            &mut disp,
+                                            &mut self.lifecycle,
+                                            sid,
+                                            game_name,
+                                            new_in,
+                                            new_out,
+                                        );
+                                        self.schedule_auto_plan();
+                                    }
+                                }
+                            }
+                            ExportUiAction::ClearTrim => {
+                                if let Some(sid) = self.timeline.selected_session_id {
+                                    if let Some((min_ms, max_ms)) =
+                                        self.timeline.session_bounds_ms(sid)
+                                    {
+                                        let game_name = self.export_ctrl.game_name.clone();
+                                        let mut disp = PipeDispatcher {
+                                            client: &mut self.client,
+                                        };
+                                        let _ = self.export_ctrl.update_selection(
+                                            &mut disp,
+                                            &mut self.lifecycle,
+                                            sid,
+                                            game_name,
+                                            min_ms,
+                                            max_ms.max(min_ms.saturating_add(1)),
+                                        );
+                                        self.schedule_auto_plan();
+                                    }
+                                }
+                            }
+                            ExportUiAction::SelectMode(mode) => {
+                                if self.export_ctrl.selected_mode != mode {
+                                    self.cancel_timeline_plan_if_any();
+                                    self.export_ctrl.selected_mode = mode;
+                                    self.schedule_auto_plan();
+                                }
+                            }
+                            ExportUiAction::ExportPrimary => {
+                                self.execute_primary_export();
+                            }
+                            ExportUiAction::PlanPreview(mode) => {
+                                self.export_ctrl.selected_mode = mode;
+                                self.schedule_auto_plan();
                             }
                             ExportUiAction::SplitButton(split_action) => {
+                                self.video_preview.pause();
+                                self.auto_plan_due_at = None;
+                                if self.export_ctrl.multi_run_strategy
+                                    == crate::media::MultiRunStrategy::CompactWithElst
+                                {
+                                    self.export_ctrl.multi_run_confirmed = true;
+                                }
                                 let out_path = self.build_output_path(split_action.export_mode());
                                 let mut disp = PipeDispatcher {
                                     client: &mut self.client,
@@ -1289,24 +1669,10 @@ impl eframe::App for IzanagiUiApp {
                                 self.refresh_exports_list();
                             }
                             ExportUiAction::ConfirmActivePlan => {
-                                let mut disp = PipeDispatcher {
-                                    client: &mut self.client,
-                                };
-                                let _ = self.export_ctrl.confirm_active_plan(
-                                    &mut disp,
-                                    &mut self.lifecycle,
-                                    false,
-                                );
-                                self.refresh_status();
-                                self.refresh_exports_list();
+                                self.execute_primary_export();
                             }
                             ExportUiAction::CancelActivePlan => {
-                                let mut disp = PipeDispatcher {
-                                    client: &mut self.client,
-                                };
-                                let _ = self
-                                    .export_ctrl
-                                    .cancel_active_plan(&mut disp, &mut self.lifecycle);
+                                self.cancel_timeline_plan_if_any();
                                 self.refresh_status();
                             }
                             ExportUiAction::SwitchStrategy(strategy) => {
@@ -1318,7 +1684,7 @@ impl eframe::App for IzanagiUiApp {
                                     &mut self.lifecycle,
                                     strategy,
                                 );
-                                self.refresh_status();
+                                self.schedule_auto_plan();
                             }
                             ExportUiAction::CancelExportJob(_)
                             | ExportUiAction::RefreshExports
@@ -1497,8 +1863,14 @@ impl eframe::App for IzanagiUiApp {
             }
         });
 
-        let repaint_ms = if self.mic_test.active && self.active_tab == UiTab::Settings {
+        let repaint_ms = if self.active_tab == UiTab::Timeline
+            && (self.video_preview.is_playing() || self.video_preview.decoding_pending)
+        {
+            16
+        } else if self.mic_test.active && self.active_tab == UiTab::Settings {
             55
+        } else if self.active_tab == UiTab::Timeline && self.auto_plan_due_at.is_some() {
+            100
         } else {
             500
         };

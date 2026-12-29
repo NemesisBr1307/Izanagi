@@ -141,6 +141,10 @@ pub enum IpcCommand {
     PreviewBatch {
         thumbnail_ids: Vec<i64>,
     },
+    /// Retorna caminhos absolutos de `init.mp4` e segmentos `.m4s` `ready` da sessão para preview H.264 na UI.
+    GetSessionMediaLayout {
+        session_id: i64,
+    },
     /// Lista fila e histórico recente de jobs de exportação.
     ListExports {
         #[serde(default)]
@@ -284,6 +288,17 @@ pub struct ThumbnailDescriptor {
     pub size_bytes: u64,
 }
 
+/// Referência de um segmento `.m4s` pronto resolvida pelo daemon para decodificação sob demanda do preview.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionSegmentMedia {
+    pub segment_id: i64,
+    pub seq: u32,
+    pub run_no: u32,
+    pub start_ms: u64,
+    pub end_ms: u64,
+    pub abs_path: String,
+}
+
 /// Item individual retornado por `PreviewBatch`: JPEG em Base64 ou `Gone` caso já tenha expirado.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
@@ -379,6 +394,13 @@ pub enum IpcResponsePayload {
     PreviewBatch {
         items: Vec<PreviewBatchItem>,
         truncated: bool,
+    },
+    SessionMediaLayout {
+        session_id: i64,
+        init_abs_path: String,
+        width: u32,
+        height: u32,
+        segments: Vec<SessionSegmentMedia>,
     },
     ExportsList {
         items: Vec<ExportOutcomeRecord>,
@@ -1147,6 +1169,9 @@ impl IpcRouter {
             IpcCommand::PreviewBatch { thumbnail_ids } => {
                 self.handle_preview_batch(id, thumbnail_ids)
             }
+            IpcCommand::GetSessionMediaLayout { session_id } => {
+                self.handle_get_session_media_layout(id, session_id)
+            }
             IpcCommand::ListExports { limit } => self.handle_list_exports(id, limit),
             IpcCommand::GetConfig => self.handle_get_config(id),
             IpcCommand::SetConfig {
@@ -1515,6 +1540,83 @@ impl IpcRouter {
             }
             Err(err) => IpcResponse::err(id, map_store_error(err)),
         }
+    }
+
+    fn handle_get_session_media_layout(&self, id: u64, session_id: i64) -> IpcResponse {
+        let guard = match self.inner.lock() {
+            Ok(g) => g,
+            Err(_) => {
+                return IpcResponse::err(
+                    id,
+                    IpcError::new(IpcErrorCode::Internal, "lock do roteador corrompido"),
+                )
+            }
+        };
+        let Some(index) = guard.store.as_ref() else {
+            return IpcResponse::err(
+                id,
+                IpcError::new(IpcErrorCode::InvalidState, "StoreIndex indisponível"),
+            );
+        };
+        let Some(root) = guard.managed_root.as_ref() else {
+            return IpcResponse::err(
+                id,
+                IpcError::new(
+                    IpcErrorCode::InvalidState,
+                    "ManagedBufferRoot indisponível no roteador IPC",
+                ),
+            );
+        };
+
+        let session = match index.get_session(session_id) {
+            Ok(Some(s)) => s,
+            Ok(None) => {
+                return IpcResponse::err(
+                    id,
+                    IpcError::new(
+                        IpcErrorCode::NotFound,
+                        format!("sessão {session_id} não encontrada"),
+                    ),
+                )
+            }
+            Err(err) => return IpcResponse::err(id, map_store_error(err)),
+        };
+
+        let init_abs = match root.resolve_safe_rel_path(&session.init_path) {
+            Ok(p) => p.to_string_lossy().into_owned(),
+            Err(err) => return IpcResponse::err(id, map_store_error(err)),
+        };
+
+        let mut ready_segments = match index.list_ready_segments_for_session(session_id) {
+            Ok(s) => s,
+            Err(err) => return IpcResponse::err(id, map_store_error(err)),
+        };
+        ready_segments.sort_by_key(|s| (s.run_no, s.seq, s.start_ms));
+
+        let mut segments = Vec::with_capacity(ready_segments.len());
+        for seg in ready_segments {
+            if let Ok(abs) = root.resolve_safe_rel_path(&seg.rel_path) {
+                segments.push(SessionSegmentMedia {
+                    segment_id: seg.segment_id,
+                    seq: seg.seq,
+                    run_no: seg.run_no,
+                    start_ms: seg.start_ms,
+                    end_ms: seg.end_ms,
+                    abs_path: abs.to_string_lossy().into_owned(),
+                });
+            }
+        }
+
+        IpcResponse::ok(
+            id,
+            IpcResponsePayload::SessionMediaLayout {
+                session_id,
+                init_abs_path: init_abs,
+                width: session.width,
+                height: session.height,
+                segments,
+            },
+        )
     }
 
     fn handle_preview_batch(&self, id: u64, thumbnail_ids: Vec<i64>) -> IpcResponse {
