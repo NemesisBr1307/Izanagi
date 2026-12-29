@@ -943,6 +943,17 @@ mod win {
     }
 
     impl SpawnedUiProcess {
+        pub(crate) fn exit_code(&self) -> Option<u32> {
+            let mut code = 0;
+            unsafe {
+                windows::Win32::System::Threading::GetExitCodeProcess(
+                    self.process_handle.raw(),
+                    &mut code,
+                )
+            }
+            .ok()?;
+            Some(code)
+        }
         pub fn pid(&self) -> u32 {
             self.pid
         }

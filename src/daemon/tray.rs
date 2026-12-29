@@ -96,7 +96,8 @@ impl TrayState {
     }
 
     pub fn set_save_last_seconds(&self, seconds: u32) {
-        self.save_last_seconds.store(seconds.max(1), Ordering::SeqCst);
+        self.save_last_seconds
+            .store(seconds.max(1), Ordering::SeqCst);
     }
 
     pub fn apply_action(&self, action: TrayAction) {
@@ -131,44 +132,10 @@ impl Default for TrayState {
     }
 }
 
-/// Gera um ícone RGBA 32×32 vetorial determinístico do Izanagi em memória (sem depender de arquivo externo).
+/// O Windows reduz o ícone conforme o DPI da bandeja.
 pub fn build_izanagi_tray_icon() -> Result<Icon, TrayError> {
-    const SIZE: usize = 32;
-    let mut rgba = vec![0u8; SIZE * SIZE * 4];
-    let center = (SIZE as f32 - 1.0) * 0.5;
-    let outer_r = 14.5_f32;
-    let inner_r = 6.0_f32;
-
-    for y in 0..SIZE {
-        for x in 0..SIZE {
-            let dx = x as f32 - center;
-            let dy = y as f32 - center;
-            let dist = (dx * dx + dy * dy).sqrt();
-            let idx = (y * SIZE + x) * 4;
-
-            if dist <= inner_r {
-                // Núcleo vermelho carmesim (indicador de gravação / clipe).
-                rgba[idx] = 230;
-                rgba[idx + 1] = 57;
-                rgba[idx + 2] = 70;
-                rgba[idx + 3] = 255;
-            } else if dist <= outer_r {
-                // Anel escuro de alto contraste.
-                rgba[idx] = 22;
-                rgba[idx + 1] = 26;
-                rgba[idx + 2] = 34;
-                rgba[idx + 3] = 255;
-            } else if dist <= outer_r + 1.0 {
-                // Borda suave prateada.
-                rgba[idx] = 200;
-                rgba[idx + 1] = 208;
-                rgba[idx + 2] = 220;
-                rgba[idx + 3] = 220;
-            }
-        }
-    }
-
-    Icon::from_rgba(rgba, SIZE as u32, SIZE as u32).map_err(|e| TrayError::IconBuild(e.to_string()))
+    let rgba = crate::icon::rgba(32).map_err(TrayError::IconBuild)?;
+    Icon::from_rgba(rgba, 32, 32).map_err(|e| TrayError::IconBuild(e.to_string()))
 }
 
 /// Host Win32 real do ícone de bandeja via `tray-icon` (mantido vivo enquanto `--daemon` roda).
@@ -187,7 +154,7 @@ impl SystemTrayHost {
     pub fn create(state: TrayState) -> Result<Self, TrayError> {
         let icon = build_izanagi_tray_icon()?;
 
-        let open_ui_item = MenuItem::new("Abrir interface", true, None);
+        let open_ui_item = MenuItem::new("Abrir Izanagi", true, None);
         let toggle_recording_item = MenuItem::new(state.toggle_recording_label(), true, None);
         let save_last_item = MenuItem::new(state.save_last_label(), true, None);
         let separator = PredefinedMenuItem::separator();
@@ -213,6 +180,7 @@ impl SystemTrayHost {
         let tray_icon = TrayIconBuilder::new()
             .with_menu(Box::new(menu))
             .with_tooltip("Izanagi — Gravador e clipador nativo")
+            .with_menu_on_left_click(false)
             .with_icon(icon)
             .build()
             .map_err(|e| TrayError::TrayCreate(e.to_string()))?;

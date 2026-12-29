@@ -138,7 +138,7 @@ pub fn run_daemon(config: DaemonRunConfig) -> Result<(), String> {
         match GlobalShortcutManager::start(ShortcutBinding::default_mvp_bindings()) {
             Ok(mgr) => Some(mgr),
             Err(err) => {
-                eprintln!("Aviso: atalhos globais indisponíveis: {err}");
+                crate::logging::log(format!("Aviso: atalhos globais indisponíveis: {err}"));
                 None
             }
         }
@@ -146,6 +146,11 @@ pub fn run_daemon(config: DaemonRunConfig) -> Result<(), String> {
         None
     };
 
+    crate::logging::log(format!(
+        "Pipe ativo. Bandeja={} ícone 32x32. Atalhos={}",
+        tray_host.is_some(),
+        shortcuts.is_some()
+    ));
     let _hook = foreground::Hook::install();
     let capture_index = StoreIndex::open(&db).map_err(|e| e.to_string())?;
     let export_index = StoreIndex::open(&db).map_err(|e| e.to_string())?;
@@ -162,11 +167,12 @@ pub fn run_daemon(config: DaemonRunConfig) -> Result<(), String> {
     };
     let mut observed_ui_requests = 0;
     let mut active_ui_child = None;
+    let mut focus_pending = false;
 
     let spawn_ui = |active_child: &mut Option<crate::ipc::pipe::SpawnedUiProcess>| {
         if let Some(child) = active_child.as_ref() {
             if let Ok(false) = child.wait(Duration::from_millis(0)) {
-                foreground::signal_ui(child.pid(), false);
+                crate::logging::log(format!("Reutilizando UI pid={}", child.pid()));
                 return;
             }
         }
@@ -181,16 +187,22 @@ pub fn run_daemon(config: DaemonRunConfig) -> Result<(), String> {
             match spawn_ui_process_isolated(&spawn_args) {
                 Ok(child) => {
                     router.bind_ui(child.pid());
+                    crate::logging::log(format!("UI iniciada pid={}", child.pid()));
                     let _ = allow_set_foreground_for_pid(child.pid());
                     *active_child = Some(child);
                 }
                 Err(err) => {
-                    eprintln!("Falha ao iniciar processo --ui isolado: {err}");
+                    crate::logging::log(format!("Falha ao iniciar processo --ui isolado: {err}"));
                 }
             }
         }
     };
 
+    let request_ui = || {
+        if let Err(err) = router.request_ui() {
+            crate::logging::log(format!("Erro ao solicitar interface: {err}"));
+        }
+    };
     while !tray_state.can_terminate_daemon() {
         pump_win32_messages();
         if capture.is_finished() || exports.is_finished() {
@@ -207,7 +219,10 @@ pub fn run_daemon(config: DaemonRunConfig) -> Result<(), String> {
         if let Some(host) = &tray_host {
             for action in host.poll_actions() {
                 match action {
-                    TrayAction::OpenUi => spawn_ui(&mut active_ui_child),
+                    TrayAction::OpenUi => {
+                        crate::logging::log("Bandeja: abrir");
+                        request_ui();
+                    }
                     TrayAction::ToggleRecording => {
                         router.set_recording_active(tray_state.is_recording());
                     }
@@ -222,7 +237,7 @@ pub fn run_daemon(config: DaemonRunConfig) -> Result<(), String> {
         if let Some(mgr) = &shortcuts {
             for ev in mgr.poll_events() {
                 match ev.action {
-                    ShortcutAction::OpenUi => spawn_ui(&mut active_ui_child),
+                    ShortcutAction::OpenUi => request_ui(),
                     ShortcutAction::ToggleRecording => {
                         let active = router.toggle_recording_local();
                         tray_state.set_recording(active);
@@ -240,7 +255,22 @@ pub fn run_daemon(config: DaemonRunConfig) -> Result<(), String> {
         let current_ui_requests = router.ui_open_requests();
         if current_ui_requests > observed_ui_requests {
             observed_ui_requests = current_ui_requests;
+            focus_pending = true;
             spawn_ui(&mut active_ui_child);
+        }
+        if let Some(child) = active_ui_child.as_ref() {
+            if matches!(child.wait(Duration::ZERO), Ok(true)) {
+                crate::logging::log(format!(
+                    "UI pid={} encerrada, código={:?}",
+                    child.pid(),
+                    child.exit_code()
+                ));
+                active_ui_child = None;
+                focus_pending = false;
+            } else if focus_pending && foreground::signal_ui(child.pid(), false) {
+                focus_pending = false;
+                router.confirm_ui_visible(observed_ui_requests);
+            }
         }
 
         std::thread::sleep(Duration::from_millis(25));

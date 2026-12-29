@@ -17,9 +17,7 @@ use izanagi::media::AudioTrimMap;
 use izanagi::store::index::{
     ExportMode, NewSessionParams, PrepareSegmentParams, ReserveSegmentParams, StoreIndex,
 };
-use izanagi::ui::{
-    build_ui_wgpu_configuration, UiCloseDisposition, UiLifecycleState,
-};
+use izanagi::ui::{build_ui_wgpu_configuration, UiCloseDisposition, UiLifecycleState};
 use izanagi::{generate_request_key_hex, generate_uuid_v4, PROTOCOL_VERSION};
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
@@ -344,8 +342,8 @@ fn open_ui_enforces_allow_set_foreground_window_handoff() {
 }
 
 #[test]
-fn ui_lifecycle_minimize_suspends_repaints_and_wm_close_drains_release_plan_without_stopping_daemon()
-{
+fn ui_lifecycle_minimize_suspends_repaints_and_wm_close_drains_release_plan_without_stopping_daemon(
+) {
     let pipe_name = unique_test_pipe_name("lifecycle");
     let token = generate_request_key_hex().expect("gerar token IPC");
     let clock = Arc::new(FakeClock::new_10mhz(1_700_000_000_000));
@@ -534,6 +532,18 @@ fn tray_allow_exit_wgpu_dx12_low_power_and_handle_list_isolation() {
     let _icon = build_izanagi_tray_icon().expect("construir ícone RGBA 32x32 da bandeja");
 
     // 2) UI wgpu travada em Backends::DX12 + PowerPreference::LowPower.
+    #[cfg(windows)]
+    assert!(
+        eframe::wgpu::Instance::enabled_backend_features().contains(Backends::DX12),
+        "Selecionar DX12 na configuração requer compilar o backend dx12 do wgpu"
+    );
+    let native = izanagi::ui::build_ui_native_options();
+    assert!(native.centered);
+    assert_eq!(native.viewport.visible, Some(true));
+    assert!(native
+        .viewport
+        .inner_size
+        .is_some_and(|size| size.x > 0.0 && size.y > 0.0));
     let wgpu_cfg = build_ui_wgpu_configuration();
     match wgpu_cfg.wgpu_setup {
         WgpuSetup::CreateNew(setup) => {

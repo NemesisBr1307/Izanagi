@@ -22,6 +22,7 @@ pub use timeline::{
 
 use crate::ipc::pipe::{NamedPipeClient, PipeError};
 use crate::ipc::protocol::{DaemonStatusSnapshot, IpcCommand, IpcResponsePayload};
+use crate::logging::log;
 use crate::store::index::{ExportMode, ExportOutcomeRecord};
 use eframe::egui;
 use eframe::egui_wgpu::{WgpuConfiguration, WgpuSetup, WgpuSetupCreateNew};
@@ -56,10 +57,13 @@ pub fn build_ui_wgpu_configuration() -> WgpuConfiguration {
 /// Opções nativas do `eframe` para o processo gráfico `--ui`.
 pub fn build_ui_native_options() -> eframe::NativeOptions {
     eframe::NativeOptions {
+        centered: true,
         renderer: eframe::Renderer::Wgpu,
         wgpu_options: build_ui_wgpu_configuration(),
         viewport: egui::ViewportBuilder::default()
             .with_title("Izanagi")
+            .with_visible(true)
+            .with_active(true)
             .with_inner_size([1180.0, 740.0])
             .with_min_inner_size([860.0, 540.0]),
         ..Default::default()
@@ -173,29 +177,11 @@ enum UiTab {
 }
 
 struct PipeDispatcher<'a> {
-    config: &'a UiLaunchConfig,
     client: &'a mut Option<NamedPipeClient>,
-}
-
-impl PipeDispatcher<'_> {
-    fn ensure_connected(&mut self) -> Result<(), PipeError> {
-        if self.client.is_some() {
-            return Ok(());
-        }
-        let connected = NamedPipeClient::connect_expected(
-            &self.config.pipe_name,
-            &self.config.auth_token,
-            Duration::from_secs(2),
-            self.config.daemon_pid,
-        )?;
-        *self.client = Some(connected);
-        Ok(())
-    }
 }
 
 impl ExportIpcDispatcher for PipeDispatcher<'_> {
     fn dispatch(&mut self, command: IpcCommand) -> Result<IpcResponsePayload, String> {
-        self.ensure_connected().map_err(|e| e.to_string())?;
         let Some(client) = self.client.as_mut() else {
             return Err(PipeError::Disconnected.to_string());
         };
@@ -212,6 +198,10 @@ impl ExportIpcDispatcher for PipeDispatcher<'_> {
 struct IzanagiUiApp {
     config: UiLaunchConfig,
     client: Option<NamedPipeClient>,
+    connecting: Option<crossbeam_channel::Receiver<Result<Connection, String>>>,
+    retry_at: std::time::Instant,
+    first_frame: bool,
+    last_open_request: Option<u64>,
     last_poll: std::time::Instant,
     status: Option<DaemonStatusSnapshot>,
     lifecycle: UiLifecycleState,
@@ -234,13 +224,136 @@ fn current_utc_ms() -> i64 {
         .unwrap_or(0)
 }
 
+pub fn launcher_client(pipe: &str) -> Result<NamedPipeClient, String> {
+    NamedPipeClient::connect_and_authenticate(pipe, "", Duration::from_millis(350))
+        .map_err(|e| e.to_string())
+}
+
+// O aceite do pedido não garante que o filho conseguiu criar a superfície.
+pub fn request_window(mut client: NamedPipeClient) -> Result<(), String> {
+    let pid = client.daemon_pid().ok_or("PID ausente")?;
+    // Após atualizar o executável, um daemon antigo ainda pode estar residente.
+    // Não o instrua a lançar sua própria cópia a cada tentativa de reconexão.
+    let probe = client
+        .send_command(IpcCommand::UiWindowStatus { request_count: 0 })
+        .map_err(|e| e.to_string())?;
+    if !matches!(probe.payload, IpcResponsePayload::UiWindowStatus { .. }) {
+        return Err("Daemon incompatível. Saia pela bandeja e abra a versão atual.".into());
+    }
+    let resp = client
+        .open_ui_with_foreground_handoff(pid)
+        .map_err(|e| e.to_string())?;
+    let IpcResponsePayload::UiOpenAccepted { request_count, .. } = resp.payload else {
+        return Err(format!("OpenUi recusado: {:?}", resp.payload));
+    };
+    log(format!("OpenUi aceito pid={pid} pedido={request_count}"));
+    let deadline = std::time::Instant::now() + Duration::from_secs(12);
+    while std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(100));
+        match client
+            .send_command(IpcCommand::UiWindowStatus { request_count })
+            .map_err(|e| e.to_string())?
+            .payload
+        {
+            IpcResponsePayload::UiWindowStatus { visible: true } => {
+                log("Abertura confirmada pelo daemon");
+                return Ok(());
+            }
+            IpcResponsePayload::UiWindowStatus { visible: false } => {}
+            _ => {
+                return Err("Daemon incompatível. Saia pela bandeja e abra a versão atual.".into())
+            }
+        }
+    }
+    Err("Janela não confirmada. Consulte ui.log e daemon.log.".into())
+}
+
+enum Connection {
+    Connected(NamedPipeClient, DaemonStatusSnapshot),
+    Delegated,
+}
+
+impl IzanagiUiApp {
+    fn reconnect(&mut self, ctx: &egui::Context) {
+        if let Some(rx) = &self.connecting {
+            let result = match rx.try_recv() {
+                Ok(result) => result,
+                Err(crossbeam_channel::TryRecvError::Empty) => return,
+                Err(_) => Err("Tentativa interrompida".into()),
+            };
+            self.connecting = None;
+            match result {
+                Ok(Connection::Connected(client, status)) => {
+                    log(format!("IPC conectado ao daemon pid={}", status.daemon_pid));
+                    self.client = Some(client);
+                    self.status = Some(status);
+                    self.feedback = "Conectado ao daemon".into();
+                    self.refresh_config();
+                    self.reload_timeline_window();
+                    self.refresh_exports_list();
+                    return;
+                }
+                Ok(Connection::Delegated) => {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    return;
+                }
+                Err(e) => {
+                    let msg = format!("Desconectado. Reconectando… {e}");
+                    if self.feedback != msg {
+                        log(&msg);
+                    }
+                    self.feedback = msg;
+                    self.retry_at = std::time::Instant::now() + Duration::from_secs(2);
+                }
+            }
+        }
+        if self.client.is_some() || std::time::Instant::now() < self.retry_at {
+            return;
+        }
+        let config = self.config.clone();
+        let ctx = ctx.clone();
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        self.connecting = Some(rx);
+        std::thread::spawn(move || {
+            let result = (|| -> Result<Connection, String> {
+                if config.auth_token.is_empty() {
+                    request_window(launcher_client(&config.pipe_name)?)?;
+                    return Ok(Connection::Delegated);
+                }
+                let mut client = NamedPipeClient::connect_expected(
+                    &config.pipe_name,
+                    &config.auth_token,
+                    Duration::from_secs(2),
+                    config.daemon_pid,
+                )
+                .map_err(|e| e.to_string())?;
+                match client
+                    .send_command(IpcCommand::GetStatus)
+                    .map_err(|e| e.to_string())?
+                    .payload
+                {
+                    IpcResponsePayload::Status(status) => Ok(Connection::Connected(client, status)),
+                    _ => Err("Resposta de status inválida".into()),
+                }
+            })();
+            if tx.send(result).is_ok() {
+                ctx.request_repaint();
+            }
+        });
+    }
+}
+
 impl IzanagiUiApp {
     fn new(config: UiLaunchConfig) -> Self {
         let save_last_seconds = config.default_save_last_seconds.max(1);
         let now_ms = current_utc_ms();
-        let mut app = Self {
+        Self {
             config,
             client: None,
+            connecting: None,
+            retry_at: std::time::Instant::now(),
+            first_frame: true,
+            last_open_request: None,
             last_poll: std::time::Instant::now(),
             status: None,
             lifecycle: UiLifecycleState::new(),
@@ -254,14 +367,11 @@ impl IzanagiUiApp {
             export_seq_counter: 1,
             feedback: "Conectando ao daemon local...".to_string(),
             pending_close_command: false,
-        };
-        app.refresh_all();
-        app
+        }
     }
 
     fn send_command(&mut self, command: IpcCommand) -> Result<IpcResponsePayload, String> {
         let mut disp = PipeDispatcher {
-            config: &self.config,
             client: &mut self.client,
         };
         disp.dispatch(command)
@@ -363,7 +473,6 @@ impl IzanagiUiApp {
             .min(min_ms.saturating_add(30_000))
             .max(min_ms.saturating_add(1));
         let mut disp = PipeDispatcher {
-            config: &self.config,
             client: &mut self.client,
         };
         let _ = self.export_ctrl.update_selection(
@@ -464,7 +573,6 @@ impl IzanagiUiApp {
     fn trigger_send_to_tray_close(&mut self, ctx: &egui::Context) {
         self.preview_mgr.clear_all();
         let mut disp = PipeDispatcher {
-            config: &self.config,
             client: &mut self.client,
         };
         let disposition = self
@@ -505,10 +613,41 @@ impl eframe::App for IzanagiUiApp {
             return;
         }
 
+        if self.first_frame {
+            self.first_frame = false;
+            log(format!("Primeiro quadro {:?}", ctx.screen_rect()));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        }
+        if self.client.is_none() {
+            self.status = None;
+            self.reconnect(ctx);
+            if self.client.is_none() {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.heading("Izanagi");
+                    ui.label(&self.feedback);
+                    ui.spinner();
+                });
+                ctx.request_repaint_after(Duration::from_millis(250));
+                return;
+            }
+        }
         if self.last_poll.elapsed() >= Duration::from_millis(500) {
             self.last_poll = std::time::Instant::now();
             self.refresh_status();
             self.refresh_exports_list();
+        }
+
+        // O daemon restaura o HWND. A própria thread gráfica também solicita
+        // foco uma vez por reabertura, inclusive via bandeja ou atalho.
+        if let Some(status) = &self.status {
+            let request = status.ui_open_requests;
+            if self
+                .last_open_request
+                .replace(request)
+                .is_some_and(|last| request > last)
+            {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            }
         }
 
         // Sobe até 8 miniaturas já decodificadas fora da thread da UI para texturas GPU (LRU <= 128).
@@ -687,7 +826,6 @@ impl eframe::App for IzanagiUiApp {
                                         .min(min_ms.saturating_add(30_000))
                                         .max(min_ms.saturating_add(1));
                                     let mut disp = PipeDispatcher {
-                                        config: &self.config,
                                         client: &mut self.client,
                                     };
                                     let _ = self.export_ctrl.update_selection(
@@ -708,7 +846,6 @@ impl eframe::App for IzanagiUiApp {
                                 out_ms,
                             } => {
                                 let mut disp = PipeDispatcher {
-                                    config: &self.config,
                                     client: &mut self.client,
                                 };
                                 let _ = self.export_ctrl.update_selection(
@@ -756,7 +893,6 @@ impl eframe::App for IzanagiUiApp {
                                 let out_path = self.build_output_path(mode);
                                 let strategy = self.export_ctrl.multi_run_strategy;
                                 let mut disp = PipeDispatcher {
-                                    config: &self.config,
                                     client: &mut self.client,
                                 };
                                 let _ = self.export_ctrl.plan_current_selection(
@@ -773,7 +909,6 @@ impl eframe::App for IzanagiUiApp {
                             ExportUiAction::SplitButton(split_action) => {
                                 let out_path = self.build_output_path(split_action.export_mode());
                                 let mut disp = PipeDispatcher {
-                                    config: &self.config,
                                     client: &mut self.client,
                                 };
                                 let _ = self.export_ctrl.dispatch_split_button(
@@ -789,7 +924,6 @@ impl eframe::App for IzanagiUiApp {
                             }
                             ExportUiAction::ConfirmActivePlan => {
                                 let mut disp = PipeDispatcher {
-                                    config: &self.config,
                                     client: &mut self.client,
                                 };
                                 let _ = self.export_ctrl.confirm_active_plan(
@@ -802,7 +936,6 @@ impl eframe::App for IzanagiUiApp {
                             }
                             ExportUiAction::CancelActivePlan => {
                                 let mut disp = PipeDispatcher {
-                                    config: &self.config,
                                     client: &mut self.client,
                                 };
                                 let _ = self
@@ -812,7 +945,6 @@ impl eframe::App for IzanagiUiApp {
                             }
                             ExportUiAction::SwitchStrategy(strategy) => {
                                 let mut disp = PipeDispatcher {
-                                    config: &self.config,
                                     client: &mut self.client,
                                 };
                                 let _ = self.export_ctrl.set_multi_run_strategy(
@@ -919,30 +1051,64 @@ impl eframe::App for IzanagiUiApp {
     }
 }
 
-/// Executa o shell gráfico `--ui` travado em `wgpu` DX12 + `PowerPreference::LowPower`.
+/// A segunda tentativa continua em DX12 e prefere outro adaptador compatível.
 pub fn run_ui(config: UiLaunchConfig) -> Result<(), String> {
-    let options = build_ui_native_options();
+    let mut options = build_ui_native_options();
+    let icon = crate::icon::rgba(64)?;
+    log("Ícone da janela 64x64 pronto");
+    options.viewport = options.viewport.with_icon(egui::IconData {
+        rgba: icon,
+        width: 64,
+        height: 64,
+    });
+    match run_window(config.clone(), options.clone()) {
+        Ok(()) => Ok(()),
+        Err(e @ eframe::Error::Wgpu(_)) => {
+            log(format!(
+                "Falha DX12 LowPower: {e}. Repetindo em DX12 HighPerformance"
+            ));
+            if let WgpuSetup::CreateNew(setup) = &mut options.wgpu_options.wgpu_setup {
+                setup.power_preference = PowerPreference::HighPerformance;
+            }
+            run_window(config, options)
+                .map_err(|second| format!("DX12 LowPower: {e}. DX12 HighPerformance: {second}"))
+        }
+        Err(e) => Err(format!("Falha ao executar interface eframe: {e}")),
+    }
+}
+
+fn run_window(config: UiLaunchConfig, options: eframe::NativeOptions) -> eframe::Result<()> {
     eframe::run_native(
         "Izanagi",
         options,
         Box::new(move |cc| {
+            if let Some(state) = &cc.wgpu_render_state {
+                let info = state.adapter.get_info();
+                log(format!(
+                    "Superfície pronta {:?} {}",
+                    info.backend, info.name
+                ));
+            }
             #[cfg(windows)]
             if config.daemon_pid != 0 {
                 use windows::Win32::{Foundation::CloseHandle, System::Threading::*};
-                let parent = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, config.daemon_pid) }?;
-                let context = cc.egui_ctx.clone();
-                let raw = parent.0 as usize;
-                std::thread::spawn(move || {
-                    let parent = windows::Win32::Foundation::HANDLE(raw as _);
-                    unsafe {
-                        let _ = WaitForSingleObject(parent, INFINITE);
-                        let _ = CloseHandle(parent);
+                match unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, config.daemon_pid) } {
+                    Ok(parent) => {
+                        let context = cc.egui_ctx.clone();
+                        let raw = parent.0 as usize;
+                        std::thread::spawn(move || {
+                            let parent = windows::Win32::Foundation::HANDLE(raw as _);
+                            unsafe {
+                                let _ = WaitForSingleObject(parent, INFINITE);
+                                let _ = CloseHandle(parent);
+                            }
+                            context.send_viewport_cmd(egui::ViewportCommand::Close);
+                        });
                     }
-                    context.send_viewport_cmd(egui::ViewportCommand::Close);
-                });
+                    Err(e) => log(format!("Monitor do daemon indisponível: {e}")),
+                }
             }
             Ok(Box::new(IzanagiUiApp::new(config)))
         }),
     )
-    .map_err(|err| format!("falha ao executar interface eframe/wgpu DX12: {err}"))
 }

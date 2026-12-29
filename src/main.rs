@@ -4,7 +4,8 @@
 )]
 
 use izanagi::daemon::{run_daemon, DaemonRunConfig, DEFAULT_TRAY_SAVE_LAST_SECONDS};
-use izanagi::ipc::pipe::{default_pipe_name, NamedPipeClient};
+use izanagi::ipc::pipe::default_pipe_name;
+use izanagi::logging::{init, log};
 use izanagi::ui::{run_ui, UiLaunchConfig};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -26,8 +27,20 @@ fn parse_flag_value(args: &[String], flag: &str) -> Option<String> {
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
 
+    let daemon = args.first().is_some_and(|arg| arg == "--daemon");
+    init(daemon);
+    log(format!(
+        "Início modo={}",
+        if daemon {
+            "daemon"
+        } else if args.is_empty() {
+            "iniciador"
+        } else {
+            "cliente"
+        }
+    ));
     if args.is_empty() {
-        return run_daemon_cli(&[]);
+        return launch(&[], true);
     }
 
     match args[0].as_str() {
@@ -42,7 +55,7 @@ fn main() -> ExitCode {
         }
         "--daemon" => run_daemon_cli(&args[1..]),
         "--ui" => run_ui_cli(&args[1..]),
-        "--open-ui" => run_open_ui_cli(&args[1..]),
+        "--open-ui" => launch(&args[1..], false),
         _ => {
             print_usage();
             ExitCode::FAILURE
@@ -56,7 +69,9 @@ fn run_daemon_cli(args: &[String]) -> ExitCode {
         _ => match new_capability() {
             Ok(t) => t,
             Err(err) => {
-                eprintln!("Falha ao gerar token IPC via BCryptGenRandom: {err}");
+                log(format!(
+                    "Falha ao gerar token IPC via BCryptGenRandom: {err}"
+                ));
                 return ExitCode::FAILURE;
             }
         },
@@ -74,6 +89,7 @@ fn run_daemon_cli(args: &[String]) -> ExitCode {
     match run_daemon(cfg) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
+            log(format!("Erro no modo --daemon: {err}"));
             eprintln!("Erro no modo --daemon: {err}");
             ExitCode::FAILURE
         }
@@ -89,7 +105,14 @@ fn new_capability() -> Result<String, izanagi::CaptureError> {
 fn run_ui_cli(args: &[String]) -> ExitCode {
     let pipe_name = parse_flag_value(args, "--pipe").unwrap_or_else(default_pipe_name);
     let Some(auth_token) = read_capability(args) else {
-        return run_open_ui_cli(args);
+        if args
+            .iter()
+            .any(|s| s == "--auth-handle" || s == "--auth-stdin")
+        {
+            log("Falha na leitura da capacidade IPC herdada");
+            return ExitCode::FAILURE;
+        }
+        return launch(args, !args.iter().any(|s| s == "--pipe"));
     };
     let daemon_pid = parse_flag_value(args, "--daemon-pid")
         .and_then(|v| v.parse::<u32>().ok())
@@ -102,9 +125,14 @@ fn run_ui_cli(args: &[String]) -> ExitCode {
         default_save_last_seconds: DEFAULT_TRAY_SAVE_LAST_SECONDS,
     };
 
+    show(cfg)
+}
+
+fn show(cfg: UiLaunchConfig) -> ExitCode {
     match run_ui(cfg) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
+            log(format!("Erro no modo --ui: {err}"));
             eprintln!("Erro no modo --ui: {err}");
             ExitCode::FAILURE
         }
@@ -133,36 +161,43 @@ fn read_capability(args: &[String]) -> Option<String> {
     (!token.is_empty() && token.len() <= 256).then_some(token)
 }
 
-fn run_open_ui_cli(args: &[String]) -> ExitCode {
+fn launch(args: &[String], start_daemon: bool) -> ExitCode {
     let pipe_name = parse_flag_value(args, "--pipe").unwrap_or_else(default_pipe_name);
-    let auth_token = String::new();
-
-    let mut client = match NamedPipeClient::connect_and_authenticate(
-        &pipe_name,
-        &auth_token,
-        Duration::from_secs(2),
-    ) {
-        Ok(c) => c,
-        Err(err) => {
-            eprintln!("Falha ao conectar no daemon via Named Pipe: {err}");
-            return ExitCode::FAILURE;
+    let mut client = izanagi::ui::launcher_client(&pipe_name);
+    if start_daemon && client.is_err() {
+        let child = std::env::current_exe().and_then(|exe| {
+            let mut cmd = std::process::Command::new(exe);
+            cmd.arg("--daemon").arg("--pipe").arg(&pipe_name);
+            if let Some(db) = parse_flag_value(args, "--db") {
+                cmd.arg("--db").arg(db);
+            }
+            cmd.spawn()
+        });
+        match child {
+            Ok(mut daemon) => {
+                log(format!("Daemon iniciado pid={}", daemon.id()));
+                let until = std::time::Instant::now() + Duration::from_secs(2);
+                while client.is_err() && std::time::Instant::now() < until {
+                    std::thread::sleep(Duration::from_millis(80));
+                    client = izanagi::ui::launcher_client(&pipe_name);
+                    if let Ok(Some(_)) = daemon.try_wait() {
+                        break;
+                    }
+                }
+            }
+            Err(err) => log(format!("Erro ao iniciar daemon: {err}")),
         }
-    };
-
-    let daemon_pid = parse_flag_value(args, "--daemon-pid")
-        .and_then(|v| v.parse::<u32>().ok())
-        .or_else(|| client.daemon_pid())
-        .unwrap_or(0);
-
-    match client.open_ui_with_foreground_handoff(daemon_pid) {
-        Ok(resp) if resp.error_code().is_none() => ExitCode::SUCCESS,
-        Ok(resp) => {
-            eprintln!("Daemon recusou OpenUi: {:?}", resp.payload);
-            ExitCode::FAILURE
-        }
-        Err(err) => {
-            eprintln!("Erro IPC em OpenUi: {err}");
-            ExitCode::FAILURE
+    }
+    match client.and_then(izanagi::ui::request_window) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            log(format!("UI desconectada: {e}"));
+            show(UiLaunchConfig {
+                pipe_name,
+                auth_token: String::new(),
+                daemon_pid: 0,
+                default_save_last_seconds: DEFAULT_TRAY_SAVE_LAST_SECONDS,
+            })
         }
     }
 }

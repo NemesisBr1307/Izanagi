@@ -97,8 +97,12 @@ pub enum IpcCommand {
     },
     Ping,
     GetStatus,
-    /// Solicita abertura/foco da janela `--ui`.
-    /// Exige `AllowSetForegroundWindow(daemon_pid)` prévio do cliente (`foreground_allowed == true`).
+    /// Confirma a exibição de uma janela para o pedido. Zero sonda o suporte.
+    UiWindowStatus {
+        request_count: u64,
+    },
+    /// Solicita abertura/foco depois da tentativa de AllowSetForegroundWindow.
+    /// O iniciador pode solicitar a exibição mesmo se o Windows negar foco.
     OpenUi {
         foreground_allowed: bool,
     },
@@ -300,6 +304,9 @@ pub enum IpcResponsePayload {
         protocol_version: u32,
     },
     Status(DaemonStatusSnapshot),
+    UiWindowStatus {
+        visible: bool,
+    },
     UiOpenAccepted {
         daemon_pid: u32,
         request_count: u64,
@@ -513,6 +520,7 @@ struct RouterInner {
     config: AppConfig,
     shortcuts: Vec<ShortcutBinding>,
     recording_active: bool,
+    ui_visible_through: u64,
     ui_open_requests: u64,
     last_save_last_seconds: Option<u32>,
     wgc_yellow_border_mandatory: bool,
@@ -556,6 +564,7 @@ impl IpcRouter {
                 config: AppConfig::default(),
                 shortcuts: ShortcutBinding::default_mvp_bindings(),
                 recording_active: false,
+                ui_visible_through: 0,
                 ui_open_requests: 0,
                 last_save_last_seconds: None,
                 wgc_yellow_border_mandatory: false,
@@ -754,6 +763,20 @@ impl IpcRouter {
         }
     }
 
+    pub(crate) fn confirm_ui_visible(&self, count: u64) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.ui_visible_through = count;
+        }
+    }
+    pub(crate) fn request_ui(&self) -> Result<u64, IpcError> {
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| IpcError::new(IpcErrorCode::Internal, "lock do roteador corrompido"))?;
+        guard.ui_open_requests = guard.ui_open_requests.saturating_add(1);
+        Ok(guard.ui_open_requests)
+    }
+
     pub fn ui_open_requests(&self) -> u64 {
         self.inner.lock().map(|g| g.ui_open_requests).unwrap_or(0)
     }
@@ -828,7 +851,11 @@ impl IpcRouter {
         }
 
         if !session.authenticated
-            && !(session.launcher && matches!(envelope.command, IpcCommand::OpenUi { .. }))
+            && !(session.launcher
+                && matches!(
+                    envelope.command,
+                    IpcCommand::OpenUi { .. } | IpcCommand::UiWindowStatus { .. }
+                ))
         {
             return IpcResponse::err(
                 id,
@@ -851,8 +878,17 @@ impl IpcRouter {
                 Ok(snapshot) => IpcResponse::ok(id, IpcResponsePayload::Status(snapshot)),
                 Err(err) => IpcResponse::err(id, err),
             },
+            IpcCommand::UiWindowStatus { request_count } => {
+                let visible = self
+                    .inner
+                    .lock()
+                    .is_ok_and(|g| request_count > 0 && g.ui_visible_through >= request_count);
+                IpcResponse::ok(id, IpcResponsePayload::UiWindowStatus { visible })
+            }
             IpcCommand::OpenUi { foreground_allowed } => {
-                if !foreground_allowed {
+                // Um iniciador externo pode abrir a janela mesmo sem a concessão de foco.
+                // O Windows decide se ela recebe o foco ou só pisca na barra.
+                if !foreground_allowed && !session.launcher {
                     return IpcResponse::err(
                         id,
                         IpcError::new(
@@ -861,21 +897,15 @@ impl IpcRouter {
                         ),
                     );
                 }
-                match self.inner.lock() {
-                    Ok(mut guard) => {
-                        guard.ui_open_requests = guard.ui_open_requests.saturating_add(1);
-                        IpcResponse::ok(
-                            id,
-                            IpcResponsePayload::UiOpenAccepted {
-                                daemon_pid: self.daemon_pid,
-                                request_count: guard.ui_open_requests,
-                            },
-                        )
-                    }
-                    Err(_) => IpcResponse::err(
+                match self.request_ui() {
+                    Ok(request_count) => IpcResponse::ok(
                         id,
-                        IpcError::new(IpcErrorCode::Internal, "lock do roteador corrompido"),
+                        IpcResponsePayload::UiOpenAccepted {
+                            daemon_pid: self.daemon_pid,
+                            request_count,
+                        },
                     ),
+                    Err(err) => IpcResponse::err(id, err),
                 }
             }
             IpcCommand::ToggleRecording => match self.inner.lock() {
@@ -2338,6 +2368,49 @@ fn map_store_error(err: StoreError) -> IpcError {
         StoreError::Expired(m) => IpcError::new(IpcErrorCode::Expired, m),
         StoreError::InvalidState(m) => IpcError::new(IpcErrorCode::InvalidState, m),
         other => IpcError::new(IpcErrorCode::Internal, other.to_string()),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn launcher_can_request_but_cannot_confirm_window_or_read_status() {
+    let router = IpcRouter::with_system_clock("secret", None, Arc::new(AtomicBool::new(false)));
+    router.enable_runtime("config.json".into(), true);
+    let mut session = IpcSessionState::new(42);
+    let mut send = |command| {
+        router
+            .handle_envelope(IpcEnvelope { id: 1, command }, &mut session)
+            .payload
+    };
+    assert!(matches!(
+        send(IpcCommand::Hello {
+            protocol_version: PROTOCOL_VERSION,
+            auth_token: String::new(),
+        }),
+        IpcResponsePayload::HelloAck { .. }
+    ));
+    assert!(matches!(
+        send(IpcCommand::GetStatus),
+        IpcResponsePayload::Error(IpcError {
+            code: IpcErrorCode::Unauthorized,
+            ..
+        })
+    ));
+    for request_count in 1..=2 {
+        assert!(
+            matches!(send(IpcCommand::OpenUi { foreground_allowed: false }),
+            IpcResponsePayload::UiOpenAccepted { request_count: n, .. } if n == request_count)
+        );
+        let check = IpcCommand::UiWindowStatus { request_count };
+        assert!(matches!(
+            send(check.clone()),
+            IpcResponsePayload::UiWindowStatus { visible: false }
+        ));
+        router.confirm_ui_visible(request_count);
+        assert!(matches!(
+            send(check),
+            IpcResponsePayload::UiWindowStatus { visible: true }
+        ));
     }
 }
 
