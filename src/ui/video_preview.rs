@@ -458,7 +458,7 @@ impl AsyncVideoPreviewPlayer {
                 play_cfg.started_at = Instant::now();
             }
             cvar.notify_all();
-        }
+        };
     }
 
     /// Inicia reprodução contínua a partir de `start_ms` até `stop_ms` (respeitando corte ou sessão inteira).
@@ -593,7 +593,7 @@ impl AsyncVideoPreviewPlayer {
         game_name: Option<&str>,
         playhead_ms: u64,
         thumbnails: &[ThumbnailDescriptor],
-        preview_mgr: &PreviewTextureManager,
+        preview_mgr: &mut PreviewTextureManager,
         max_height_px: f32,
     ) -> Option<VideoViewportAction> {
         let mut action = None;

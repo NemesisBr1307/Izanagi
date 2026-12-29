@@ -1421,7 +1421,7 @@ impl eframe::App for IzanagiUiApp {
                             selected_game_name.as_deref(),
                             self.timeline.playhead_ms,
                             &self.timeline.thumbnails,
-                            &self.preview_mgr,
+                            &mut self.preview_mgr,
                             player_max_h,
                         )
                     {
