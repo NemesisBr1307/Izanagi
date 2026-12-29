@@ -158,6 +158,8 @@ pub struct SelectionExportController {
     /// Confirmação explícita do usuário para compactar pausas deliberadas (`Paused(A)` / múltiplos `run_no`).
     pub multi_run_confirmed: bool,
     pub active_plan: Option<ActiveExportPlan>,
+    /// Estimativa rápida em RAM baseada nos segmentos carregados (dispensa `PlanExport` automático).
+    pub local_estimated_bytes: Option<u64>,
     pub last_feedback: String,
     pub last_error: Option<String>,
 }
@@ -181,7 +183,8 @@ impl SelectionExportController {
             multi_run_strategy: MultiRunStrategy::CompactWithElst,
             multi_run_confirmed: false,
             active_plan: None,
-            last_feedback: "Selecione um intervalo In/Out na linha do tempo.".to_string(),
+            local_estimated_bytes: None,
+            last_feedback: "Navegue pela timeline e clique em 'Selecionar clipe' (C) para marcar um trecho.".to_string(),
             last_error: None,
         }
     }
@@ -238,9 +241,62 @@ impl SelectionExportController {
         if changed {
             self.snapped_in_ms = None;
             self.snapped_out_ms = None;
+            self.local_estimated_bytes = None;
             self.multi_run_confirmed = false;
             self.last_error = None;
         }
+        released
+    }
+
+    /// Associa a sessão ativa sem pré-travar um intervalo de corte (a sessão abre livre no final).
+    pub fn set_session_without_trim<D: ExportIpcDispatcher>(
+        &mut self,
+        dispatcher: &mut D,
+        lifecycle: &mut UiLifecycleState,
+        session_id: i64,
+        game_name: impl Into<String>,
+    ) -> usize {
+        let released = if self.active_plan.is_some() {
+            self.cancel_active_plan(dispatcher, lifecycle)
+        } else {
+            0
+        };
+        self.session_id = Some(session_id);
+        self.game_name = game_name.into();
+        self.requested_in_ms = 0;
+        self.requested_out_ms = 0;
+        self.snapped_in_ms = None;
+        self.snapped_out_ms = None;
+        self.local_estimated_bytes = None;
+        self.multi_run_confirmed = false;
+        self.last_error = None;
+        self.last_feedback =
+            "Navegue pela timeline e clique em 'Selecionar clipe' (C) para marcar um trecho."
+                .to_string();
+        released
+    }
+
+    /// Remove a seleção de corte atual mantendo a sessão selecionada (e libera eventual plano ativo).
+    pub fn clear_selection<D: ExportIpcDispatcher>(
+        &mut self,
+        dispatcher: &mut D,
+        lifecycle: &mut UiLifecycleState,
+    ) -> usize {
+        let released = if self.active_plan.is_some() {
+            self.cancel_active_plan(dispatcher, lifecycle)
+        } else {
+            0
+        };
+        self.requested_in_ms = 0;
+        self.requested_out_ms = 0;
+        self.snapped_in_ms = None;
+        self.snapped_out_ms = None;
+        self.local_estimated_bytes = None;
+        self.multi_run_confirmed = false;
+        self.last_error = None;
+        self.last_feedback =
+            "Corte removido. Clique em 'Selecionar clipe' (C) para marcar um novo trecho."
+                .to_string();
         released
     }
 
@@ -622,6 +678,8 @@ pub enum ExportUiAction {
     SelectMode(ExportMode),
     ExportPrimary,
     ClearTrim,
+    SelectClipAroundPlayhead,
+    FocusOnTrim,
     TogglePlayPause,
     SeekRelativeMs(i64),
     SetInAtPlayhead,
@@ -749,9 +807,27 @@ pub fn render_steam_transport_and_export_bar(
                 ui.separator();
 
                 if ui
+                    .add_enabled(
+                        has_session,
+                        egui::Button::new(
+                            egui::RichText::new("Selecionar clipe")
+                                .strong()
+                                .color(egui::Color32::WHITE),
+                        )
+                        .fill(egui::Color32::from_rgb(45, 118, 178)),
+                    )
+                    .on_hover_text(
+                        "Cria um clipe de 30 s ao redor do playhead e aproxima o zoom (tecla C)",
+                    )
+                    .clicked()
+                {
+                    action = Some(ExportUiAction::SelectClipAroundPlayhead);
+                }
+
+                if ui
                     .add_enabled_ui(has_session, |ui| ui.small_button("Início aqui"))
                     .inner
-                    .on_hover_text("Mover a alça de início do corte para a posição atual do playhead")
+                    .on_hover_text("Marcar o início do corte na posição atual do playhead (tecla [)")
                     .clicked()
                 {
                     action = Some(ExportUiAction::SetInAtPlayhead);
@@ -759,13 +835,13 @@ pub fn render_steam_transport_and_export_bar(
                 if ui
                     .add_enabled_ui(has_session, |ui| ui.small_button("Fim aqui"))
                     .inner
-                    .on_hover_text("Mover a alça de fim do corte para a posição atual do playhead")
+                    .on_hover_text("Marcar o fim do corte na posição atual do playhead (tecla ])")
                     .clicked()
                 {
                     action = Some(ExportUiAction::SetOutAtPlayhead);
                 }
 
-                // --- DIREITA: seletor compacto Mixado / Para Edição + Exportar Clipe + Limpar corte ---
+                // --- DIREITA: seletor compacto Mixado / Para Edição + Exportar Clipe + Focar / Limpar corte ---
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let can_export = controller.has_valid_selection();
 
@@ -785,6 +861,9 @@ pub fn render_steam_transport_and_export_bar(
                                 ExportSplitAction::ExportForEditingMultitrack.tracks_summary()
                             }
                         })
+                        .on_disabled_hover_text(
+                            "Clique em 'Selecionar clipe' (tecla C) para marcar o trecho antes de exportar",
+                        )
                         .clicked()
                     {
                         action = Some(ExportUiAction::ExportPrimary);
@@ -802,13 +881,21 @@ pub fn render_steam_transport_and_export_bar(
                         ));
                     }
 
-                    if ui
-                        .add_enabled_ui(has_session, |ui| ui.small_button("Limpar corte"))
-                        .inner
-                        .on_hover_text("Redefinir o corte para toda a sessão")
-                        .clicked()
-                    {
-                        action = Some(ExportUiAction::ClearTrim);
+                    if can_export {
+                        if ui
+                            .small_button("Limpar corte")
+                            .on_hover_text("Remover a seleção de corte atual")
+                            .clicked()
+                        {
+                            action = Some(ExportUiAction::ClearTrim);
+                        }
+                        if ui
+                            .small_button("Focar no corte")
+                            .on_hover_text("Aproximar o zoom na área selecionada para ajuste fino")
+                            .clicked()
+                        {
+                            action = Some(ExportUiAction::FocusOnTrim);
+                        }
                     }
 
                     // Seletor compacto de modo (`Mixado` / `Para Edição`).
@@ -835,13 +922,14 @@ pub fn render_steam_transport_and_export_bar(
                 });
             });
 
-            // Linha secundária limpa: resumo único do corte + nota discreta de pré-roll IDR + opção de pausa se aplicável.
+            // Linha secundária limpa: resumo único do corte (com estimativa em RAM ou plano ativo) + pausa se aplicável.
             if controller.has_valid_selection() {
                 ui.add_space(4.0_f32);
                 let est_bytes = controller
                     .active_plan
                     .as_ref()
-                    .map(|p| p.estimated_output_bytes);
+                    .map(|p| p.estimated_output_bytes)
+                    .or(controller.local_estimated_bytes);
                 let summary = crate::ui::timeline::format_trim_summary(
                     controller.requested_in_ms,
                     controller.requested_out_ms,
@@ -913,11 +1001,14 @@ pub fn render_steam_transport_and_export_bar(
                 });
             }
 
+            let is_default_hint = controller.last_feedback
+                == "Navegue pela timeline e clique em 'Selecionar clipe' (C) para marcar um trecho."
+                || controller.last_feedback == "Selecione um intervalo In/Out na linha do tempo.";
             if let Some(err) = &controller.last_error {
                 ui.add_space(2.0_f32);
                 ui.colored_label(egui::Color32::from_rgb(235, 95, 95), err);
             } else if !controller.last_feedback.is_empty()
-                && controller.last_feedback != "Selecione um intervalo In/Out na linha do tempo."
+                && (!is_default_hint || !controller.has_valid_selection())
             {
                 ui.add_space(2.0_f32);
                 ui.small(

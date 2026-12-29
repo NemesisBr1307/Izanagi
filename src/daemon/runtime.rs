@@ -326,6 +326,7 @@ pub(super) fn record(
     let mut previous = 0u64;
     let mut last_logged_detection: Option<(String, String)> = None;
     let mut last_armed_logged: Option<bool> = None;
+    let mut diag_auto_clear = super::CaptureDiagnosticAutoClear::default();
 
     while !router.allow_exit_flag().load(Ordering::Acquire) {
         let (armed, config, saves) = router.controls(actor.config().revision);
@@ -622,11 +623,26 @@ pub(super) fn record(
                             generation: active.generation,
                         });
                     }
+                    if can_tick
+                        && diag_auto_clear.observe_healthy_tick(
+                            router.capture_diagnostic().is_some(),
+                            true,
+                            Instant::now(),
+                        )
+                    {
+                        crate::logging::log(
+                            "Diagnóstico transitório de captura limpo automaticamente após captura estável",
+                        );
+                        router.set_capture_diagnostic(None);
+                    }
                 }
+            } else {
+                diag_auto_clear.reset();
             }
             Ok(())
         })();
         if let Err(e) = result {
+            diag_auto_clear.reset();
             crate::logging::log(format!("Erro no loop de captura/detecção: {e}"));
             router.set_capture_diagnostic(Some(e.to_string()));
             if let Some(r) = rec.take() {

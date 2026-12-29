@@ -510,6 +510,15 @@ impl PreviewTextureManager {
         uploaded
     }
 
+    /// Cancela requisições em voo/enfileiradas durante arraste rápido de pan na timeline,
+    /// preservando as texturas já carregadas em cache na GPU.
+    pub fn cancel_stale_in_flight(&mut self) {
+        if let Some(dec) = &self.decoder {
+            dec.cancel_stale_requests();
+        }
+        self.in_flight.clear();
+    }
+
     /// Cancela leituras/decodificações e libera todas as texturas na GPU (ex.: `WM_CLOSE`).
     pub fn clear_all(&mut self) {
         if let Some(dec) = &self.decoder {
@@ -553,4 +562,45 @@ pub fn find_nearest_thumbnail(
         }
     }
     best
+}
+
+/// Encontra a miniatura mais próxima de `cursor_ms` somente se estiver dentro de `max_distance_ms`.
+/// Evita repetir uma miniatura distante (ex.: de `00:30`) em tiles de `18:00` quando o trecho
+/// ainda está sendo carregado ou não possui miniatura próxima.
+pub fn find_nearest_thumbnail_within(
+    descriptors: &[ThumbnailDescriptor],
+    cursor_ms: u64,
+    max_distance_ms: u64,
+) -> Option<NearestThumbnailMatch> {
+    find_nearest_thumbnail(descriptors, cursor_ms).filter(|m| m.abs_delta_ms <= max_distance_ms)
+}
+
+/// Seleciona uniformemente 1 descritor de miniatura por tile visível dentro de `[vis_from_ms, vis_to_ms]`,
+/// deduplicando por `thumbnail_id` em ordem visual. Garante distribuição homogênea ao longo de toda
+/// a sessão (mesmo em gravações de 20+ minutos), evitando concentrar o batch apenas nos primeiros 30 s.
+pub fn sample_tile_thumbnail_descriptors(
+    descriptors: &[ThumbnailDescriptor],
+    vis_from_ms: u64,
+    vis_to_ms: u64,
+    tile_count: usize,
+    max_distance_ms: u64,
+) -> Vec<ThumbnailDescriptor> {
+    if descriptors.is_empty() || vis_to_ms <= vis_from_ms {
+        return Vec::new();
+    }
+    let count = tile_count.clamp(1, 64);
+    let span = vis_to_ms.saturating_sub(vis_from_ms).max(1);
+    let mut seen = HashSet::with_capacity(count);
+    let mut sampled = Vec::with_capacity(count);
+    for idx in 0..count {
+        let offset = ((idx as u128 * 2 + 1) * span as u128) / (count as u128 * 2);
+        let center_ms = vis_from_ms.saturating_add(offset as u64);
+        if let Some(nearest) = find_nearest_thumbnail_within(descriptors, center_ms, max_distance_ms)
+        {
+            if seen.insert(nearest.descriptor.thumbnail_id) {
+                sampled.push(nearest.descriptor);
+            }
+        }
+    }
+    sampled
 }

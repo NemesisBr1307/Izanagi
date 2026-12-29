@@ -426,13 +426,18 @@ mod win_wgc {
                                             generation: 0,
                                             timestamp_ms: (rel_time_100ns.max(0) / 10000) as u64,
                                         };
-                                        let _ = scaler.submit_downscale_to_staging(
+                                        if let Err(err) = scaler.submit_downscale_to_staging(
                                             &bgra_texture,
                                             content_w,
                                             content_h,
                                             ultrawide,
                                             meta,
-                                        );
+                                        ) {
+                                            crate::logging::log(format!(
+                                                "Aviso: falha ao submeter miniatura GPU (t={} ms): {err}",
+                                                meta.timestamp_ms
+                                            ));
+                                        }
                                         guard.next_thumb =
                                             rel_time_100ns.saturating_add(20_000_000);
                                     }

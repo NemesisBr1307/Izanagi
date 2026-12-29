@@ -588,7 +588,7 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
-struct RouterInner {
+struct ControlState {
     pending_saves: VecDeque<(u32, i64)>,
     pending_game_confirmations: VecDeque<(String, String)>,
     running: Option<(i64, Arc<AtomicBool>)>,
@@ -598,9 +598,7 @@ struct RouterInner {
     db_path: Option<PathBuf>,
     storage_generation: u64,
     ui_pid: Option<u32>,
-    store: Option<StoreIndex>,
     managed_root: Option<ManagedBufferRoot>,
-    plans: MonotonicPlanRegistry,
     clock: Arc<dyn Clock>,
     config: AppConfig,
     shortcuts: Vec<ShortcutBinding>,
@@ -623,13 +621,60 @@ struct RouterInner {
     mic_test_last_heartbeat: Option<Instant>,
 }
 
+struct StoreState {
+    store: Option<StoreIndex>,
+    plans: MonotonicPlanRegistry,
+}
+
+fn ipc_command_label(cmd: &IpcCommand) -> &'static str {
+    match cmd {
+        IpcCommand::Hello { .. } => "Hello",
+        IpcCommand::Ping => "Ping",
+        IpcCommand::GetStatus => "GetStatus",
+        IpcCommand::UiWindowStatus { .. } => "UiWindowStatus",
+        IpcCommand::OpenUi { .. } => "OpenUi",
+        IpcCommand::ToggleRecording => "ToggleRecording",
+        IpcCommand::SaveLast { .. } => "SaveLast",
+        IpcCommand::QueryTimeline { .. } => "QueryTimeline",
+        IpcCommand::ListThumbnails { .. } => "ListThumbnails",
+        IpcCommand::PreviewBatch { .. } => "PreviewBatch",
+        IpcCommand::GetSessionMediaLayout { .. } => "GetSessionMediaLayout",
+        IpcCommand::ListExports { .. } => "ListExports",
+        IpcCommand::GetConfig => "GetConfig",
+        IpcCommand::SetConfig { .. } => "SetConfig",
+        IpcCommand::ResolveSuggestedGame { .. } => "ResolveSuggestedGame",
+        IpcCommand::CreateExportPlan { .. } => "CreateExportPlan",
+        IpcCommand::ConfirmExportPlan { .. } => "ConfirmExportPlan",
+        IpcCommand::PlanExport { .. } => "PlanExport",
+        IpcCommand::CancelExport { .. } => "CancelExport",
+        IpcCommand::StartSaveLast { .. } => "StartSaveLast",
+        IpcCommand::ExecuteExport { .. } => "ExecuteExport",
+        IpcCommand::ReleasePlan { .. } => "ReleasePlan",
+        IpcCommand::ReleaseAllUnconfirmedPlans => "ReleaseAllUnconfirmedPlans",
+        IpcCommand::ShutdownDaemon { .. } => "ShutdownDaemon",
+        IpcCommand::Voice { .. } => "Voice",
+        IpcCommand::Connect { .. } => "Connect",
+        IpcCommand::Disconnect { .. } => "Disconnect",
+        IpcCommand::RetryUpload { .. } => "RetryUpload",
+        IpcCommand::MicTestHeartbeat { .. } => "MicTestHeartbeat",
+    }
+}
+
 /// Roteador IPC do daemon: autentica conexões, aplica fronteira de features opcionais
 /// e sincroniza operações de planos `planning` (`DELETE` no SQLite), remux B8, timeline/preview B9 e `allow_exit`.
+///
+/// Separação estrita de locks (anti-travamento do loop de captura):
+/// - `control`: apenas estado em RAM (config, flags de captura, fila `SaveLast`, diagnóstico, microfone).
+///   NUNCA fica retido durante consultas SQLite ou E/S de disco.
+/// - `store`: apenas conexão `StoreIndex` + registro `MonotonicPlanRegistry`.
+///   NUNCA fica retido durante leitura de `.m4s`/JPEG ou `plan_remux_selection`.
+/// - Nunca adquirir `control` e `store` simultaneamente (zero risco de deadlock).
 pub struct IpcRouter {
     auth_token: String,
     daemon_pid: u32,
     allow_exit: Arc<AtomicBool>,
-    inner: Mutex<RouterInner>,
+    control: Mutex<ControlState>,
+    store: Mutex<StoreState>,
 }
 
 impl IpcRouter {
@@ -639,11 +684,12 @@ impl IpcRouter {
         clock: Arc<dyn Clock>,
         allow_exit: Arc<AtomicBool>,
     ) -> Self {
+        let plans = MonotonicPlanRegistry::new(Arc::clone(&clock));
         Self {
             auth_token: auth_token.into(),
             daemon_pid: std::process::id(),
             allow_exit,
-            inner: Mutex::new(RouterInner {
+            control: Mutex::new(ControlState {
                 pending_saves: Default::default(),
                 pending_game_confirmations: Default::default(),
                 running: None,
@@ -653,9 +699,7 @@ impl IpcRouter {
                 db_path: None,
                 storage_generation: 0,
                 ui_pid: None,
-                store,
                 managed_root: None,
-                plans: MonotonicPlanRegistry::new(Arc::clone(&clock)),
                 clock,
                 config: AppConfig::default(),
                 shortcuts: ShortcutBinding::default_mvp_bindings(),
@@ -677,6 +721,7 @@ impl IpcRouter {
                 mic_meter: OnDemandMicMeter::new(),
                 mic_test_last_heartbeat: None,
             }),
+            store: Mutex::new(StoreState { store, plans }),
         }
     }
 
@@ -686,7 +731,7 @@ impl IpcRouter {
     }
 
     pub fn set_managed_root(&self, managed_root: Option<ManagedBufferRoot>) {
-        if let Ok(mut guard) = self.inner.lock() {
+        if let Ok(mut guard) = self.control.lock() {
             guard.managed_root = managed_root;
         }
     }
@@ -712,10 +757,10 @@ impl IpcRouter {
         F: FnOnce(&mut StoreIndex, &mut MonotonicPlanRegistry) -> R,
     {
         let mut guard = self
-            .inner
+            .store
             .lock()
-            .map_err(|_| IpcError::new(IpcErrorCode::Internal, "lock do roteador corrompido"))?;
-        let RouterInner { store, plans, .. } = &mut *guard;
+            .map_err(|_| IpcError::new(IpcErrorCode::Internal, "lock do índice corrompido"))?;
+        let StoreState { store, plans } = &mut *guard;
         let index = store
             .as_mut()
             .ok_or_else(|| IpcError::new(IpcErrorCode::InvalidState, "StoreIndex indisponível"))?;
@@ -723,7 +768,7 @@ impl IpcRouter {
     }
 
     pub fn active_mic_telemetry(&self) -> Arc<ActiveMicTelemetry> {
-        self.inner
+        self.control
             .lock()
             .map(|g| Arc::clone(&g.active_mic_telemetry))
             .unwrap_or_else(|_| Arc::new(ActiveMicTelemetry::new()))
@@ -731,7 +776,7 @@ impl IpcRouter {
 
     /// Fecha o medidor de microfone sob demanda se a UI parar de enviar heartbeats por > 2,5 s.
     pub fn expire_idle_mic_test(&self) {
-        if let Ok(mut guard) = self.inner.lock() {
+        if let Ok(mut guard) = self.control.lock() {
             if let Some(last) = guard.mic_test_last_heartbeat {
                 if last.elapsed() >= Duration::from_millis(2500) {
                     guard.mic_meter.stop();
@@ -744,26 +789,40 @@ impl IpcRouter {
     }
 
     pub fn status_snapshot(&self) -> Result<DaemonStatusSnapshot, IpcError> {
+        let (managed_bytes, ready_segments_count, latest_segment_id, active_plan_count) = {
+            let store_guard = self
+                .store
+                .lock()
+                .map_err(|_| IpcError::new(IpcErrorCode::Internal, "lock do índice corrompido"))?;
+            let managed_bytes = store_guard
+                .store
+                .as_ref()
+                .and_then(|s| s.total_managed_bytes().ok())
+                .unwrap_or(0);
+            let (ready_segments_count, latest_segment_id, _) = store_guard
+                .store
+                .as_ref()
+                .and_then(|s| s.ready_segments_summary().ok())
+                .unwrap_or((0, 0, None));
+            let active_plan_count = store_guard.plans.active_plan_count();
+            (
+                managed_bytes,
+                ready_segments_count,
+                latest_segment_id,
+                active_plan_count,
+            )
+        };
+
         let guard = self
-            .inner
+            .control
             .lock()
             .map_err(|_| IpcError::new(IpcErrorCode::Internal, "lock do roteador corrompido"))?;
-        let managed_bytes = guard
-            .store
-            .as_ref()
-            .and_then(|s| s.total_managed_bytes().ok())
-            .unwrap_or(0);
-        let (ready_segments_count, latest_segment_id, _) = guard
-            .store
-            .as_ref()
-            .and_then(|s| s.ready_segments_summary().ok())
-            .unwrap_or((0, 0, None));
         Ok(DaemonStatusSnapshot {
             protocol_version: PROTOCOL_VERSION,
             daemon_pid: self.daemon_pid,
             recording_active: guard.recording_active,
             ui_open_requests: guard.ui_open_requests,
-            active_plan_count: guard.plans.active_plan_count(),
+            active_plan_count,
             allow_exit: self.allow_exit.load(Ordering::SeqCst),
             discord_rpc_compiled: cfg!(feature = "discord-rpc"),
             drive_compiled: cfg!(feature = "drive"),
@@ -786,42 +845,49 @@ impl IpcRouter {
     }
 
     pub(crate) fn recording_requested(&self) -> bool {
-        self.inner.lock().unwrap().recording_active
+        self.control.lock().unwrap().recording_active
     }
 
     pub fn set_recording_active(&self, active: bool) {
-        if let Ok(mut guard) = self.inner.lock() {
+        if let Ok(mut guard) = self.control.lock() {
             guard.recording_active = active;
         }
     }
 
     pub fn set_wgc_yellow_border_mandatory(&self, mandatory: bool) {
-        if let Ok(mut guard) = self.inner.lock() {
+        if let Ok(mut guard) = self.control.lock() {
             guard.wgc_yellow_border_mandatory = mandatory;
         }
     }
 
     pub fn set_capture_diagnostic(&self, diagnostic: Option<String>) {
-        if let Ok(mut guard) = self.inner.lock() {
+        if let Ok(mut guard) = self.control.lock() {
             guard.capture_diagnostic = diagnostic;
         }
     }
 
+    pub fn capture_diagnostic(&self) -> Option<String> {
+        self.control
+            .lock()
+            .ok()
+            .and_then(|g| g.capture_diagnostic.clone())
+    }
+
     pub fn set_process_loopback_status(&self, reduced: bool, reason: Option<String>) {
-        if let Ok(mut guard) = self.inner.lock() {
+        if let Ok(mut guard) = self.control.lock() {
             guard.process_loopback_reduced = reduced;
             guard.process_loopback_reason = reason;
         }
     }
 
     pub fn set_free_volume_bytes(&self, bytes: u64) {
-        if let Ok(mut guard) = self.inner.lock() {
+        if let Ok(mut guard) = self.control.lock() {
             guard.free_volume_bytes = bytes;
         }
     }
 
     pub fn set_active_session_info(&self, game_name: Option<String>, state: Option<String>) {
-        if let Ok(mut guard) = self.inner.lock() {
+        if let Ok(mut guard) = self.control.lock() {
             guard.active_game_name = game_name;
             guard.active_session_state = state;
         }
@@ -832,39 +898,39 @@ impl IpcRouter {
         foreground_exe: Option<String>,
         detection_status: Option<String>,
     ) {
-        if let Ok(mut guard) = self.inner.lock() {
+        if let Ok(mut guard) = self.control.lock() {
             guard.foreground_exe = foreground_exe;
             guard.detection_status = detection_status;
         }
     }
 
     pub fn set_pending_suggested_game(&self, suggestion: Option<SuggestedGameInfo>) {
-        if let Ok(mut guard) = self.inner.lock() {
+        if let Ok(mut guard) = self.control.lock() {
             guard.pending_suggested_game = suggestion;
         }
     }
 
     pub fn set_app_config(&self, config: AppConfig) {
-        if let Ok(mut guard) = self.inner.lock() {
+        if let Ok(mut guard) = self.control.lock() {
             guard.config = config;
         }
     }
 
     pub fn current_config(&self) -> AppConfig {
-        self.inner
+        self.control
             .lock()
             .map(|g| g.config.clone())
             .unwrap_or_default()
     }
 
     pub fn set_shortcuts(&self, shortcuts: Vec<ShortcutBinding>) {
-        if let Ok(mut guard) = self.inner.lock() {
+        if let Ok(mut guard) = self.control.lock() {
             guard.shortcuts = shortcuts;
         }
     }
 
     pub fn toggle_recording_local(&self) -> bool {
-        if let Ok(mut guard) = self.inner.lock() {
+        if let Ok(mut guard) = self.control.lock() {
             guard.recording_active = !guard.recording_active;
             guard.recording_active
         } else {
@@ -880,7 +946,7 @@ impl IpcRouter {
         fixed_db_path: Option<PathBuf>,
         bind_pid: bool,
     ) {
-        let mut g = self.inner.lock().unwrap();
+        let mut g = self.control.lock().unwrap();
         g.config_file = Some(config_file);
         g.home_dir = Some(home_dir);
         g.db_path = Some(db_path);
@@ -889,7 +955,7 @@ impl IpcRouter {
     }
 
     pub fn storage_binding(&self) -> Option<(u64, PathBuf, ManagedBufferRoot)> {
-        let g = self.inner.lock().ok()?;
+        let g = self.control.lock().ok()?;
         let db = g.db_path.clone()?;
         let root = g.managed_root.clone()?;
         Some((g.storage_generation, db, root))
@@ -897,17 +963,17 @@ impl IpcRouter {
 
     #[allow(dead_code)]
     pub(crate) fn enable_runtime(&self, path: PathBuf, bind_pid: bool) {
-        let mut g = self.inner.lock().unwrap();
+        let mut g = self.control.lock().unwrap();
         g.config_file = Some(path);
         g.ui_pid = bind_pid.then_some(0);
     }
 
     pub(crate) fn bind_ui(&self, pid: u32) {
-        self.inner.lock().unwrap().ui_pid = Some(pid);
+        self.control.lock().unwrap().ui_pid = Some(pid);
     }
 
     pub(crate) fn controls(&self, revision: u64) -> (bool, Option<AppConfig>, Vec<(u32, i64)>) {
-        let mut g = self.inner.lock().unwrap();
+        let mut g = self.control.lock().unwrap();
         (
             g.recording_active,
             (g.config.revision != revision).then(|| g.config.clone()),
@@ -917,35 +983,45 @@ impl IpcRouter {
 
     #[allow(dead_code)]
     pub(crate) fn take_pending_game_confirmations(&self) -> Vec<(String, String)> {
-        self.inner
+        self.control
             .lock()
             .map(|mut g| g.pending_game_confirmations.drain(..).collect())
             .unwrap_or_default()
     }
 
-    // Reserva sob o mesmo mutex de CancelExport. A cópia usa outra conexão WAL.
+    // Reserva sob o mutex `control` (mesmo de CancelExport), consultando SQLite sob `store` sem aninhar locks.
     pub(crate) fn claim_export(&self) -> Result<Option<(i64, Arc<AtomicBool>)>, StoreError> {
-        let mut g = self.inner.lock().unwrap();
-        if g.running.is_none() {
-            if let Some(id) = g.store.as_ref().unwrap().next_queued()? {
+        if self.control.lock().unwrap().running.is_some() {
+            return Ok(None);
+        }
+        let next_id = {
+            let sg = self.store.lock().unwrap();
+            match sg.store.as_ref() {
+                Some(idx) => idx.next_queued()?,
+                None => None,
+            }
+        };
+        if let Some(id) = next_id {
+            let mut cg = self.control.lock().unwrap();
+            if cg.running.is_none() {
                 let flag = Arc::new(AtomicBool::new(false));
-                g.running = Some((id, flag.clone()));
+                cg.running = Some((id, flag.clone()));
                 return Ok(Some((id, flag)));
             }
         }
         Ok(None)
     }
     pub(crate) fn finish_export(&self) {
-        self.inner.lock().unwrap().running = None;
+        self.control.lock().unwrap().running = None;
     }
     pub(crate) fn stop_export(&self) {
-        if let Some((_, flag)) = &self.inner.lock().unwrap().running {
+        if let Some((_, flag)) = &self.control.lock().unwrap().running {
             flag.store(true, Ordering::Release);
         }
     }
 
     pub fn record_save_last_local(&self, seconds: u32) {
-        if let Ok(mut guard) = self.inner.lock() {
+        if let Ok(mut guard) = self.control.lock() {
             guard.last_save_last_seconds = Some(seconds);
             let qpc = guard.clock.now_qpc();
             if guard.pending_saves.len() < 32 {
@@ -955,13 +1031,13 @@ impl IpcRouter {
     }
 
     pub(crate) fn confirm_ui_visible(&self, count: u64) {
-        if let Ok(mut g) = self.inner.lock() {
+        if let Ok(mut g) = self.control.lock() {
             g.ui_visible_through = count;
         }
     }
     pub(crate) fn request_ui(&self) -> Result<u64, IpcError> {
         let mut guard = self
-            .inner
+            .control
             .lock()
             .map_err(|_| IpcError::new(IpcErrorCode::Internal, "lock do roteador corrompido"))?;
         guard.ui_open_requests = guard.ui_open_requests.saturating_add(1);
@@ -969,7 +1045,7 @@ impl IpcRouter {
     }
 
     pub fn ui_open_requests(&self) -> u64 {
-        self.inner.lock().map(|g| g.ui_open_requests).unwrap_or(0)
+        self.control.lock().map(|g| g.ui_open_requests).unwrap_or(0)
     }
 
     /// Chamado quando um cliente autenticado desconecta abruptamente do Named Pipe:
@@ -978,12 +1054,14 @@ impl IpcRouter {
         if !was_authenticated {
             return 0;
         }
-        let Ok(mut guard) = self.inner.lock() else {
+        if let Ok(mut cg) = self.control.lock() {
+            cg.mic_meter.stop();
+            cg.mic_test_last_heartbeat = None;
+        }
+        let Ok(mut sg) = self.store.lock() else {
             return 0;
         };
-        guard.mic_meter.stop();
-        guard.mic_test_last_heartbeat = None;
-        let RouterInner { store, plans, .. } = &mut *guard;
+        let StoreState { store, plans } = &mut *sg;
         let Some(index) = store.as_mut() else {
             return 0;
         };
@@ -991,6 +1069,24 @@ impl IpcRouter {
     }
 
     pub fn handle_envelope(
+        &self,
+        envelope: IpcEnvelope,
+        session: &mut IpcSessionState,
+    ) -> IpcResponse {
+        let started_at = Instant::now();
+        let cmd_label = ipc_command_label(&envelope.command);
+        let response = self.handle_envelope_inner(envelope, session);
+        let elapsed_ms = started_at.elapsed().as_millis();
+        if elapsed_ms >= 250 {
+            crate::logging::log(format!(
+                "IPC lento: {cmd_label} levou {elapsed_ms} ms (client_pid={})",
+                session.client_pid
+            ));
+        }
+        response
+    }
+
+    fn handle_envelope_inner(
         &self,
         envelope: IpcEnvelope,
         session: &mut IpcSessionState,
@@ -1013,12 +1109,14 @@ impl IpcRouter {
                     ),
                 );
             }
-            let launcher =
-                auth_token.is_empty() && self.inner.lock().is_ok_and(|g| g.config_file.is_some());
-            let wrong_pid = self.inner.lock().map_or(true, |g| {
-                g.ui_pid
-                    .is_some_and(|pid| pid == 0 || pid != session.client_pid)
-            });
+            let (launcher, wrong_pid) = match self.control.lock() {
+                Ok(g) => (
+                    auth_token.is_empty() && g.config_file.is_some(),
+                    g.ui_pid
+                        .is_some_and(|pid| pid == 0 || pid != session.client_pid),
+                ),
+                Err(_) => (false, true),
+            };
             if !launcher
                 && (wrong_pid
                     || !constant_time_eq(auth_token.as_bytes(), self.auth_token.as_bytes()))
@@ -1073,7 +1171,7 @@ impl IpcRouter {
             },
             IpcCommand::UiWindowStatus { request_count } => {
                 let visible = self
-                    .inner
+                    .control
                     .lock()
                     .is_ok_and(|g| request_count > 0 && g.ui_visible_through >= request_count);
                 IpcResponse::ok(id, IpcResponsePayload::UiWindowStatus { visible })
@@ -1101,7 +1199,7 @@ impl IpcRouter {
                     Err(err) => IpcResponse::err(id, err),
                 }
             }
-            IpcCommand::ToggleRecording => match self.inner.lock() {
+            IpcCommand::ToggleRecording => match self.control.lock() {
                 Ok(mut guard) => {
                     guard.recording_active = !guard.recording_active;
                     IpcResponse::ok(
@@ -1135,7 +1233,7 @@ impl IpcRouter {
                         ),
                     );
                 }
-                match self.inner.lock() {
+                match self.control.lock() {
                     Ok(mut guard) => {
                         guard.last_save_last_seconds = Some(seconds);
                         let qpc = guard.clock.now_qpc();
@@ -1217,16 +1315,16 @@ impl IpcRouter {
                         ),
                     );
                 }
-                let mut guard = match self.inner.lock() {
+                let mut guard = match self.store.lock() {
                     Ok(g) => g,
                     Err(_) => {
                         return IpcResponse::err(
                             id,
-                            IpcError::new(IpcErrorCode::Internal, "lock do roteador corrompido"),
+                            IpcError::new(IpcErrorCode::Internal, "lock do índice corrompido"),
                         )
                     }
                 };
-                let RouterInner { store, plans, .. } = &mut *guard;
+                let StoreState { store, plans } = &mut *guard;
                 let Some(index) = store.as_mut() else {
                     return IpcResponse::err(
                         id,
@@ -1289,16 +1387,16 @@ impl IpcRouter {
                 strategy,
             } => self.handle_execute_export(id, export_id, strategy),
             IpcCommand::ReleasePlan { export_id } => {
-                let mut guard = match self.inner.lock() {
+                let mut guard = match self.store.lock() {
                     Ok(g) => g,
                     Err(_) => {
                         return IpcResponse::err(
                             id,
-                            IpcError::new(IpcErrorCode::Internal, "lock do roteador corrompido"),
+                            IpcError::new(IpcErrorCode::Internal, "lock do índice corrompido"),
                         )
                     }
                 };
-                let RouterInner { store, plans, .. } = &mut *guard;
+                let StoreState { store, plans } = &mut *guard;
                 let Some(index) = store.as_mut() else {
                     return IpcResponse::err(
                         id,
@@ -1313,16 +1411,16 @@ impl IpcRouter {
                 }
             }
             IpcCommand::ReleaseAllUnconfirmedPlans => {
-                let mut guard = match self.inner.lock() {
+                let mut guard = match self.store.lock() {
                     Ok(g) => g,
                     Err(_) => {
                         return IpcResponse::err(
                             id,
-                            IpcError::new(IpcErrorCode::Internal, "lock do roteador corrompido"),
+                            IpcError::new(IpcErrorCode::Internal, "lock do índice corrompido"),
                         )
                     }
                 };
-                let RouterInner { store, plans, .. } = &mut *guard;
+                let StoreState { store, plans } = &mut *guard;
                 let Some(index) = store.as_mut() else {
                     return IpcResponse::ok(
                         id,
@@ -1359,7 +1457,7 @@ impl IpcRouter {
     }
 
     fn handle_mic_test_heartbeat(&self, id: u64, active: bool) -> IpcResponse {
-        let mut guard = match self.inner.lock() {
+        let mut guard = match self.control.lock() {
             Ok(g) => g,
             Err(_) => {
                 return IpcResponse::err(
@@ -1433,12 +1531,12 @@ impl IpcRouter {
                 ),
             );
         }
-        let guard = match self.inner.lock() {
+        let guard = match self.store.lock() {
             Ok(g) => g,
             Err(_) => {
                 return IpcResponse::err(
                     id,
-                    IpcError::new(IpcErrorCode::Internal, "lock do roteador corrompido"),
+                    IpcError::new(IpcErrorCode::Internal, "lock do índice corrompido"),
                 )
             }
         };
@@ -1495,12 +1593,12 @@ impl IpcRouter {
                 ),
             );
         }
-        let guard = match self.inner.lock() {
+        let guard = match self.store.lock() {
             Ok(g) => g,
             Err(_) => {
                 return IpcResponse::err(
                     id,
-                    IpcError::new(IpcErrorCode::Internal, "lock do roteador corrompido"),
+                    IpcError::new(IpcErrorCode::Internal, "lock do índice corrompido"),
                 )
             }
         };
@@ -1543,8 +1641,19 @@ impl IpcRouter {
     }
 
     fn handle_get_session_media_layout(&self, id: u64, session_id: i64) -> IpcResponse {
-        let guard = match self.inner.lock() {
-            Ok(g) => g,
+        let root = match self.control.lock() {
+            Ok(g) => match g.managed_root.clone() {
+                Some(r) => r,
+                None => {
+                    return IpcResponse::err(
+                        id,
+                        IpcError::new(
+                            IpcErrorCode::InvalidState,
+                            "ManagedBufferRoot indisponível no roteador IPC",
+                        ),
+                    )
+                }
+            },
             Err(_) => {
                 return IpcResponse::err(
                     id,
@@ -1552,43 +1661,47 @@ impl IpcRouter {
                 )
             }
         };
-        let Some(index) = guard.store.as_ref() else {
-            return IpcResponse::err(
-                id,
-                IpcError::new(IpcErrorCode::InvalidState, "StoreIndex indisponível"),
-            );
-        };
-        let Some(root) = guard.managed_root.as_ref() else {
-            return IpcResponse::err(
-                id,
-                IpcError::new(
-                    IpcErrorCode::InvalidState,
-                    "ManagedBufferRoot indisponível no roteador IPC",
-                ),
-            );
-        };
 
-        let session = match index.get_session(session_id) {
-            Ok(Some(s)) => s,
-            Ok(None) => {
+        // Fase 1 (lock curto apenas no SQLite): lê metadados da sessão e segmentos `ready`.
+        let (session, mut ready_segments) = {
+            let guard = match self.store.lock() {
+                Ok(g) => g,
+                Err(_) => {
+                    return IpcResponse::err(
+                        id,
+                        IpcError::new(IpcErrorCode::Internal, "lock do índice corrompido"),
+                    )
+                }
+            };
+            let Some(index) = guard.store.as_ref() else {
                 return IpcResponse::err(
                     id,
-                    IpcError::new(
-                        IpcErrorCode::NotFound,
-                        format!("sessão {session_id} não encontrada"),
-                    ),
-                )
-            }
-            Err(err) => return IpcResponse::err(id, map_store_error(err)),
+                    IpcError::new(IpcErrorCode::InvalidState, "StoreIndex indisponível"),
+                );
+            };
+            let session = match index.get_session(session_id) {
+                Ok(Some(s)) => s,
+                Ok(None) => {
+                    return IpcResponse::err(
+                        id,
+                        IpcError::new(
+                            IpcErrorCode::NotFound,
+                            format!("sessão {session_id} não encontrada"),
+                        ),
+                    )
+                }
+                Err(err) => return IpcResponse::err(id, map_store_error(err)),
+            };
+            let ready_segments = match index.list_ready_segments_for_session(session_id) {
+                Ok(s) => s,
+                Err(err) => return IpcResponse::err(id, map_store_error(err)),
+            };
+            (session, ready_segments)
         };
 
+        // Fase 2 (100% fora de qualquer mutex): canonicalização de caminhos no sistema de arquivos.
         let init_abs = match root.resolve_safe_rel_path(&session.init_path) {
             Ok(p) => p.to_string_lossy().into_owned(),
-            Err(err) => return IpcResponse::err(id, map_store_error(err)),
-        };
-
-        let mut ready_segments = match index.list_ready_segments_for_session(session_id) {
-            Ok(s) => s,
             Err(err) => return IpcResponse::err(id, map_store_error(err)),
         };
         ready_segments.sort_by_key(|s| (s.run_no, s.seq, s.start_ms));
@@ -1620,8 +1733,8 @@ impl IpcRouter {
     }
 
     fn handle_preview_batch(&self, id: u64, thumbnail_ids: Vec<i64>) -> IpcResponse {
-        let guard = match self.inner.lock() {
-            Ok(g) => g,
+        let managed_root = match self.control.lock() {
+            Ok(g) => g.managed_root.clone(),
             Err(_) => {
                 return IpcResponse::err(
                     id,
@@ -1629,29 +1742,45 @@ impl IpcRouter {
                 )
             }
         };
-        let Some(index) = guard.store.as_ref() else {
-            let items = thumbnail_ids
-                .into_iter()
-                .map(|thumbnail_id| PreviewBatchItem::Gone { thumbnail_id })
-                .collect();
-            return IpcResponse::ok(
-                id,
-                IpcResponsePayload::PreviewBatch {
-                    items,
-                    truncated: false,
-                },
-            );
+
+        // Fase 1 (lock curto apenas no SQLite): resolve metadados em lote e solta o mutex antes da E/S.
+        let records = {
+            let guard = match self.store.lock() {
+                Ok(g) => g,
+                Err(_) => {
+                    return IpcResponse::err(
+                        id,
+                        IpcError::new(IpcErrorCode::Internal, "lock do índice corrompido"),
+                    )
+                }
+            };
+            let Some(index) = guard.store.as_ref() else {
+                let items = thumbnail_ids
+                    .into_iter()
+                    .map(|thumbnail_id| PreviewBatchItem::Gone { thumbnail_id })
+                    .collect();
+                return IpcResponse::ok(
+                    id,
+                    IpcResponsePayload::PreviewBatch {
+                        items,
+                        truncated: false,
+                    },
+                );
+            };
+            let mut out = Vec::with_capacity(thumbnail_ids.len());
+            for thumb_id in thumbnail_ids {
+                let rec = index.get_thumbnail_for_preview(thumb_id).ok().flatten();
+                out.push((thumb_id, rec));
+            }
+            out
         };
 
-        let mut items = Vec::with_capacity(thumbnail_ids.len());
+        // Fase 2 (100% fora de qualquer mutex): leitura JPEG do disco e codificação Base64.
+        let mut items = Vec::with_capacity(records.len());
         let mut accumulated_b64_bytes = 0usize;
         let mut truncated = false;
 
-        for thumb_id in thumbnail_ids {
-            let record_opt = match index.get_thumbnail_for_preview(thumb_id) {
-                Ok(v) => v,
-                Err(_) => None,
-            };
+        for (thumb_id, record_opt) in records {
             let Some((thumb, session_root_path)) = record_opt else {
                 items.push(PreviewBatchItem::Gone {
                     thumbnail_id: thumb_id,
@@ -1659,7 +1788,7 @@ impl IpcRouter {
                 continue;
             };
 
-            let resolved_root = match guard.managed_root.as_ref() {
+            let resolved_root = match managed_root.as_ref() {
                 Some(r) if r.dir_string() == session_root_path => Some(r.clone()),
                 _ => ManagedBufferRoot::open_existing(Path::new(&session_root_path)).ok(),
             };
@@ -1705,12 +1834,12 @@ impl IpcRouter {
     }
 
     fn handle_list_exports(&self, id: u64, limit: u32) -> IpcResponse {
-        let guard = match self.inner.lock() {
+        let guard = match self.store.lock() {
             Ok(g) => g,
             Err(_) => {
                 return IpcResponse::err(
                     id,
-                    IpcError::new(IpcErrorCode::Internal, "lock do roteador corrompido"),
+                    IpcError::new(IpcErrorCode::Internal, "lock do índice corrompido"),
                 )
             }
         };
@@ -1725,7 +1854,29 @@ impl IpcRouter {
     }
 
     fn handle_get_config(&self, id: u64) -> IpcResponse {
-        let guard = match self.inner.lock() {
+        let (managed_bytes, games) = {
+            let store_guard = match self.store.lock() {
+                Ok(g) => g,
+                Err(_) => {
+                    return IpcResponse::err(
+                        id,
+                        IpcError::new(IpcErrorCode::Internal, "lock do índice corrompido"),
+                    )
+                }
+            };
+            let managed_bytes = store_guard
+                .store
+                .as_ref()
+                .and_then(|s| s.total_managed_bytes().ok())
+                .unwrap_or(0);
+            let games = store_guard
+                .store
+                .as_ref()
+                .and_then(|s| s.list_games().ok())
+                .unwrap_or_default();
+            (managed_bytes, games)
+        };
+        let guard = match self.control.lock() {
             Ok(g) => g,
             Err(_) => {
                 return IpcResponse::err(
@@ -1734,16 +1885,6 @@ impl IpcRouter {
                 )
             }
         };
-        let managed_bytes = guard
-            .store
-            .as_ref()
-            .and_then(|s| s.total_managed_bytes().ok())
-            .unwrap_or(0);
-        let games = guard
-            .store
-            .as_ref()
-            .and_then(|s| s.list_games().ok())
-            .unwrap_or_default();
         IpcResponse::ok(
             id,
             IpcResponsePayload::Config {
@@ -1762,36 +1903,62 @@ impl IpcRouter {
         expected_revision: u64,
         patch: ConfigPatch,
     ) -> IpcResponse {
-        let mut guard = match self.inner.lock() {
-            Ok(g) => g,
-            Err(_) => {
+        // Fase 1 (lock curto em `control`): valida patch e coleta metadados de armazenamento.
+        let (
+            prev_buffer_root,
+            prev_export_root,
+            next,
+            config_file,
+            home_dir,
+            fixed_db_path,
+            existing_uuid,
+        ) = {
+            let guard = match self.control.lock() {
+                Ok(g) => g,
+                Err(_) => {
+                    return IpcResponse::err(
+                        id,
+                        IpcError::new(IpcErrorCode::Internal, "lock do roteador corrompido"),
+                    )
+                }
+            };
+            let prev_buffer_root = guard.config.buffer_root.clone();
+            let prev_export_root = guard.config.export_root.clone();
+            crate::logging::log(format!(
+                "SetConfig recebido: expected_rev={} atual_rev={}",
+                expected_revision, guard.config.revision
+            ));
+
+            let mut next = guard.config.clone();
+            if let Err(err) = next.apply_patch(expected_revision, patch) {
+                crate::logging::log(format!("SetConfig recusado na validação: {err}"));
                 return IpcResponse::err(
                     id,
-                    IpcError::new(IpcErrorCode::Internal, "lock do roteador corrompido"),
-                )
+                    IpcError::new(IpcErrorCode::InvalidRequest, err.to_string()),
+                );
             }
+            let existing_uuid = guard
+                .managed_root
+                .as_ref()
+                .map(|r| r.marker().buffer_uuid.clone());
+            (
+                prev_buffer_root,
+                prev_export_root,
+                next,
+                guard.config_file.clone(),
+                guard.home_dir.clone(),
+                guard.fixed_db_path.clone(),
+                existing_uuid,
+            )
         };
-        let prev_buffer_root = guard.config.buffer_root.clone();
-        let prev_export_root = guard.config.export_root.clone();
-        crate::logging::log(format!(
-            "SetConfig recebido: expected_rev={} atual_rev={}",
-            expected_revision, guard.config.revision
-        ));
-
-        let mut next = guard.config.clone();
-        if let Err(err) = next.apply_patch(expected_revision, patch) {
-            crate::logging::log(format!("SetConfig recusado na validação: {err}"));
-            return IpcResponse::err(
-                id,
-                IpcError::new(IpcErrorCode::InvalidRequest, err.to_string()),
-            );
-        }
 
         let buffer_root_changed = next.buffer_root != prev_buffer_root;
         let export_root_changed = next.export_root != prev_export_root;
 
-        if let Some(config_path) = guard.config_file.clone() {
-            // Garante que o diretório de exportação exista e seja acessível antes de persistir.
+        // Fase 2 (100% fora de qualquer mutex): criação de pastas, abertura de novo SQLite e gravação atômica.
+        let mut pending_storage_swap: Option<(ManagedBufferRoot, PathBuf, StoreIndex, Option<u64>)> =
+            None;
+        if let Some(config_path) = config_file {
             if let Err(err) = std::fs::create_dir_all(&next.export_root) {
                 let msg = format!(
                     "Não foi possível preparar a pasta de exports ({}): {err}",
@@ -1801,9 +1968,7 @@ impl IpcRouter {
                 return IpcResponse::err(id, IpcError::new(IpcErrorCode::InvalidRequest, msg));
             }
 
-            // Troca segura de volume/diretório do buffer: nunca usa rename entre volumes.
-            // Inicializa a nova raiz gerenciada + SQLite no destino e só então salva config.json.
-            let pending_storage_swap = if buffer_root_changed {
+            if buffer_root_changed {
                 if let Err(err) = std::fs::create_dir_all(&next.buffer_root) {
                     let msg = format!(
                         "Não foi possível criar/acessar a pasta do buffer ({}): {err}",
@@ -1816,22 +1981,18 @@ impl IpcRouter {
                     );
                 }
 
-                let existing_uuid = guard
-                    .managed_root
-                    .as_ref()
-                    .map(|r| r.marker().buffer_uuid.clone())
-                    .or_else(|| {
-                        guard.home_dir.as_ref().and_then(|home| {
-                            std::fs::read_to_string(home.join("buffer-id"))
-                                .ok()
-                                .map(|s| s.trim().to_string())
-                                .filter(|s| !s.is_empty())
-                        })
-                    });
+                let resolved_uuid = existing_uuid.or_else(|| {
+                    home_dir.as_ref().and_then(|home| {
+                        std::fs::read_to_string(home.join("buffer-id"))
+                            .ok()
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty())
+                    })
+                });
 
                 let new_root = match ManagedBufferRoot::initialize(
                     &next.buffer_root,
-                    existing_uuid.as_deref(),
+                    resolved_uuid.as_deref(),
                 ) {
                     Ok(root) => root,
                     Err(err) => {
@@ -1847,16 +2008,14 @@ impl IpcRouter {
                     }
                 };
 
-                if let Some(home) = &guard.home_dir {
+                if let Some(home) = &home_dir {
                     let pointer = home.join("buffer-id");
                     if !pointer.exists() {
                         let _ = std::fs::write(&pointer, &new_root.marker().buffer_uuid);
                     }
                 }
 
-                let new_db = guard
-                    .fixed_db_path
-                    .clone()
+                let new_db = fixed_db_path
                     .unwrap_or_else(|| new_root.dir().join("index.sqlite"));
                 let new_store = match StoreIndex::open(&new_db) {
                     Ok(store) => store,
@@ -1872,11 +2031,9 @@ impl IpcRouter {
                         );
                     }
                 };
-
-                Some((new_root, new_db, new_store))
-            } else {
-                None
-            };
+                let free_bytes = OsVolumeSpaceProvider.query_free_bytes(new_root.dir()).ok();
+                pending_storage_swap = Some((new_root, new_db, new_store, free_bytes));
+            }
 
             if let Err(err) = next.save_atomic(&config_path) {
                 let msg = format!(
@@ -1886,30 +2043,36 @@ impl IpcRouter {
                 crate::logging::log(format!("SetConfig falhou: {msg}"));
                 return IpcResponse::err(id, IpcError::new(IpcErrorCode::Internal, msg));
             }
+        }
 
-            if let Some((new_root, new_db, new_store)) = pending_storage_swap {
-                {
-                    let RouterInner { store, plans, .. } = &mut *guard;
-                    if let Some(old_store) = store.as_mut() {
-                        let _ = plans.on_ui_disconnected(old_store);
-                        let _ = old_store.checkpoint_passive();
-                    }
+        // Fase 3: alterna `store` (se houve troca de buffer) e depois atualiza `control`.
+        if let Some((new_root, new_db, new_store, free_bytes)) = pending_storage_swap {
+            if let Ok(mut sg) = self.store.lock() {
+                let StoreState { store, plans } = &mut *sg;
+                if let Some(old_store) = store.as_mut() {
+                    let _ = plans.on_ui_disconnected(old_store);
+                    let _ = old_store.checkpoint_passive();
                 }
-                if let Ok(free) = OsVolumeSpaceProvider.query_free_bytes(new_root.dir()) {
-                    guard.free_volume_bytes = free;
-                }
-                crate::logging::log(format!(
-                    "Buffer alternado com sucesso: {} -> {} (db={})",
-                    prev_buffer_root.display(),
-                    next.buffer_root.display(),
-                    new_db.display()
-                ));
-                guard.managed_root = Some(new_root);
-                guard.store = Some(new_store);
-                guard.db_path = Some(new_db);
-                guard.storage_generation = guard.storage_generation.saturating_add(1);
-                guard.capture_diagnostic = None;
+                *store = Some(new_store);
             }
+            crate::logging::log(format!(
+                "Buffer alternado com sucesso: {} -> {} (db={})",
+                prev_buffer_root.display(),
+                next.buffer_root.display(),
+                new_db.display()
+            ));
+            if let Ok(mut cg) = self.control.lock() {
+                if let Some(free) = free_bytes {
+                    cg.free_volume_bytes = free;
+                }
+                cg.managed_root = Some(new_root);
+                cg.db_path = Some(new_db);
+                cg.storage_generation = cg.storage_generation.saturating_add(1);
+                cg.capture_diagnostic = None;
+                cg.config = next.clone();
+            }
+        } else if let Ok(mut cg) = self.control.lock() {
+            cg.config = next.clone();
         }
 
         crate::logging::log(format!(
@@ -1924,13 +2087,7 @@ impl IpcRouter {
             next.strict_mode,
             next.auto_record_on_start
         ));
-        guard.config = next;
-        IpcResponse::ok(
-            id,
-            IpcResponsePayload::ConfigUpdated {
-                config: guard.config.clone(),
-            },
-        )
+        IpcResponse::ok(id, IpcResponsePayload::ConfigUpdated { config: next })
     }
 
     fn handle_resolve_suggested_game(
@@ -1940,7 +2097,7 @@ impl IpcRouter {
         display_name: String,
         action: SuggestedGameAction,
     ) -> IpcResponse {
-        let mut guard = match self.inner.lock() {
+        let mut guard = match self.control.lock() {
             Ok(g) => g,
             Err(_) => {
                 return IpcResponse::err(
@@ -2100,16 +2257,16 @@ impl IpcRouter {
             }
         };
 
-        let mut guard = match self.inner.lock() {
+        let mut guard = match self.store.lock() {
             Ok(g) => g,
             Err(_) => {
                 return IpcResponse::err(
                     id,
-                    IpcError::new(IpcErrorCode::Internal, "lock do roteador corrompido"),
+                    IpcError::new(IpcErrorCode::Internal, "lock do índice corrompido"),
                 )
             }
         };
-        let RouterInner { store, plans, .. } = &mut *guard;
+        let StoreState { store, plans } = &mut *guard;
         let Some(index) = store.as_mut() else {
             return IpcResponse::err(
                 id,
@@ -2188,8 +2345,19 @@ impl IpcRouter {
             },
         };
 
-        let mut guard = match self.inner.lock() {
-            Ok(g) => g,
+        let root = match self.control.lock() {
+            Ok(g) => match g.managed_root.clone() {
+                Some(r) => r,
+                None => {
+                    return IpcResponse::err(
+                        id,
+                        IpcError::new(
+                            IpcErrorCode::InvalidState,
+                            "ManagedBufferRoot indisponível no roteador IPC",
+                        ),
+                    )
+                }
+            },
             Err(_) => {
                 return IpcResponse::err(
                     id,
@@ -2197,55 +2365,58 @@ impl IpcRouter {
                 )
             }
         };
-        let RouterInner {
-            store,
-            managed_root,
-            plans,
-            ..
-        } = &mut *guard;
-        let Some(index) = store.as_mut() else {
-            return IpcResponse::err(
-                id,
-                IpcError::new(IpcErrorCode::InvalidState, "StoreIndex indisponível"),
-            );
-        };
-        let Some(root) = managed_root.as_ref() else {
-            return IpcResponse::err(
-                id,
-                IpcError::new(
-                    IpcErrorCode::InvalidState,
-                    "ManagedBufferRoot indisponível no roteador IPC",
-                ),
-            );
-        };
 
-        // Purga planos expirados no relógio monotônico antes de planejar (evita colisão em UNIQUE(local_path)).
-        let _ = plans.purge_expired_plans(index);
-
-        let session = match index.get_session(session_id) {
-            Ok(Some(s)) => s,
-            Ok(None) => {
+        // Fase 1 (lock curto apenas no SQLite): purga expirados e lê metadados de sessão/segmentos.
+        let (session, ready_segments) = {
+            let mut guard = match self.store.lock() {
+                Ok(g) => g,
+                Err(_) => {
+                    return IpcResponse::err(
+                        id,
+                        IpcError::new(IpcErrorCode::Internal, "lock do índice corrompido"),
+                    )
+                }
+            };
+            let StoreState { store, plans } = &mut *guard;
+            let Some(index) = store.as_mut() else {
                 return IpcResponse::err(
                     id,
-                    IpcError::new(
-                        IpcErrorCode::NotFound,
-                        format!("sessão {session_id} não encontrada"),
-                    ),
-                )
-            }
-            Err(err) => return IpcResponse::err(id, map_store_error(err)),
+                    IpcError::new(IpcErrorCode::InvalidState, "StoreIndex indisponível"),
+                );
+            };
+            // Purga planos expirados no relógio monotônico antes de planejar (evita colisão em UNIQUE(local_path)).
+            let _ = plans.purge_expired_plans(index);
+
+            let session = match index.get_session(session_id) {
+                Ok(Some(s)) => s,
+                Ok(None) => {
+                    return IpcResponse::err(
+                        id,
+                        IpcError::new(
+                            IpcErrorCode::NotFound,
+                            format!("sessão {session_id} não encontrada"),
+                        ),
+                    )
+                }
+                Err(err) => return IpcResponse::err(id, map_store_error(err)),
+            };
+            let ready_segments = match index.list_ready_segments_for_session(session_id) {
+                Ok(s) => s,
+                Err(err) => return IpcResponse::err(id, map_store_error(err)),
+            };
+            (session, ready_segments)
         };
 
+        // Fase 2 (100% fora de qualquer mutex): pré-filtra segmentos candidatos (com margem >= 20 s
+        // de pré-roll para busca do IDR anterior), resolve caminhos e executa `plan_remux_selection`.
+        // Assim o loop de captura (3 ms) e o Named Pipe NUNCA bloqueiam em leitura de `.m4s`.
         let init_abs = match root.resolve_safe_rel_path(&session.init_path) {
             Ok(p) => p,
             Err(err) => return IpcResponse::err(id, map_store_error(err)),
         };
-
-        let ready_segments = match index.list_ready_segments_for_session(session_id) {
-            Ok(s) => s,
-            Err(err) => return IpcResponse::err(id, map_store_error(err)),
-        };
-        let sources = match segments_to_remux_sources(root, &ready_segments) {
+        let candidate_segments =
+            filter_candidate_segments_for_plan(&ready_segments, in_ms, out_ms);
+        let sources = match segments_to_remux_sources(&root, &candidate_segments) {
             Ok(s) => s,
             Err(err) => return IpcResponse::err(id, map_store_error(err)),
         };
@@ -2255,6 +2426,24 @@ impl IpcRouter {
                 Ok(p) => p,
                 Err(err) => return IpcResponse::err(id, map_remux_error(err)),
             };
+
+        // Fase 3 (lock curto apenas no SQLite): persiste a linha `planning` e seus pins.
+        let mut guard = match self.store.lock() {
+            Ok(g) => g,
+            Err(_) => {
+                return IpcResponse::err(
+                    id,
+                    IpcError::new(IpcErrorCode::Internal, "lock do índice corrompido"),
+                )
+            }
+        };
+        let StoreState { store, plans } = &mut *guard;
+        let Some(index) = store.as_mut() else {
+            return IpcResponse::err(
+                id,
+                IpcError::new(IpcErrorCode::InvalidState, "StoreIndex indisponível"),
+            );
+        };
 
         // Idempotência por `request_key` quando um plano idêntico já existe.
         if let Ok(Some(existing)) = index.find_export_by_request_key(&request_key) {
@@ -2326,42 +2515,48 @@ impl IpcRouter {
     }
 
     fn handle_cancel_export(&self, id: u64, export_id: i64) -> IpcResponse {
-        let mut guard = match self.inner.lock() {
+        let (managed_root, now_utc_ms) = {
+            let guard = match self.control.lock() {
+                Ok(g) => g,
+                Err(_) => {
+                    return IpcResponse::err(
+                        id,
+                        IpcError::new(IpcErrorCode::Internal, "lock do roteador corrompido"),
+                    )
+                }
+            };
+            if let Some((id_running, flag)) = &guard.running {
+                if *id_running == export_id {
+                    flag.store(true, Ordering::Release);
+                    return IpcResponse::ok(
+                        id,
+                        IpcResponsePayload::ExportCancelled {
+                            export_id,
+                            deleted_planning_row: false,
+                            tail_snapshot_removed: false,
+                        },
+                    );
+                }
+            }
+            (guard.managed_root.clone(), guard.clock.now_utc_ms())
+        };
+
+        let mut guard = match self.store.lock() {
             Ok(g) => g,
             Err(_) => {
                 return IpcResponse::err(
                     id,
-                    IpcError::new(IpcErrorCode::Internal, "lock do roteador corrompido"),
+                    IpcError::new(IpcErrorCode::Internal, "lock do índice corrompido"),
                 )
             }
         };
-        if let Some((id_running, flag)) = &guard.running {
-            if *id_running == export_id {
-                flag.store(true, Ordering::Release);
-                return IpcResponse::ok(
-                    id,
-                    IpcResponsePayload::ExportCancelled {
-                        export_id,
-                        deleted_planning_row: false,
-                        tail_snapshot_removed: false,
-                    },
-                );
-            }
-        }
-        let RouterInner {
-            store,
-            managed_root,
-            plans,
-            clock,
-            ..
-        } = &mut *guard;
+        let StoreState { store, plans } = &mut *guard;
         let Some(index) = store.as_mut() else {
             return IpcResponse::err(
                 id,
                 IpcError::new(IpcErrorCode::InvalidState, "StoreIndex indisponível"),
             );
         };
-        let now_utc_ms = clock.now_utc_ms();
 
         match cancel_export_job(index, plans, managed_root.as_ref(), export_id, now_utc_ms) {
             Ok((deleted_planning_row, tail_snapshot_removed)) => IpcResponse::ok(
@@ -2423,68 +2618,86 @@ impl IpcRouter {
             },
         };
 
-        let mut guard = match self.inner.lock() {
-            Ok(g) => g,
-            Err(_) => {
+        let now_utc_ms = {
+            let guard = match self.control.lock() {
+                Ok(g) => g,
+                Err(_) => {
+                    return IpcResponse::err(
+                        id,
+                        IpcError::new(IpcErrorCode::Internal, "lock do roteador corrompido"),
+                    )
+                }
+            };
+            if guard.config_file.is_some() {
                 return IpcResponse::err(
                     id,
-                    IpcError::new(IpcErrorCode::Internal, "lock do roteador corrompido"),
-                )
+                    IpcError::new(
+                        IpcErrorCode::InvalidState,
+                        "O worker executa os planos confirmados",
+                    ),
+                );
+            }
+            guard.clock.now_utc_ms()
+        };
+
+        let result = {
+            let mut guard = match self.store.lock() {
+                Ok(g) => g,
+                Err(_) => {
+                    return IpcResponse::err(
+                        id,
+                        IpcError::new(IpcErrorCode::Internal, "lock do índice corrompido"),
+                    )
+                }
+            };
+            let StoreState { store, plans } = &mut *guard;
+            let Some(index) = store.as_mut() else {
+                return IpcResponse::err(
+                    id,
+                    IpcError::new(IpcErrorCode::InvalidState, "StoreIndex indisponível"),
+                );
+            };
+            let _ = plans.purge_expired_plans(index);
+
+            let ready_segments = match index.list_ready_segments_for_session(session_id) {
+                Ok(s) => s,
+                Err(err) => return IpcResponse::err(id, map_store_error(err)),
+            };
+            // Seleciona todos os segmentos `ready` que intersectam `[in_ms, out_ms)` mais o último
+            // segmento imediatamente anterior ao início caso `in_ms` caia na fronteira de áudio/IDR.
+            let ready_segment_ids =
+                select_ready_segment_ids_for_save_last(&ready_segments, in_ms, out_ms);
+
+            let params = CreateSaveLastParams {
+                request_key: request_key.clone(),
+                session_id,
+                game_name,
+                in_ms,
+                out_ms,
+                mode,
+                local_path,
+                created_utc_ms: now_utc_ms,
+                ready_segment_ids,
+                tail_snapshot_path: None,
+            };
+
+            match index.create_save_last_export(&params) {
+                Ok(rec) => {
+                    let pinned = index
+                        .get_export_pinned_segment_ids(rec.export_id)
+                        .unwrap_or_default();
+                    Ok((rec, pinned))
+                }
+                Err(err) => Err(err),
             }
         };
-        if guard.config_file.is_some() {
-            return IpcResponse::err(
-                id,
-                IpcError::new(
-                    IpcErrorCode::InvalidState,
-                    "O worker executa os planos confirmados",
-                ),
-            );
-        }
-        let RouterInner {
-            store,
-            plans,
-            clock,
-            ..
-        } = &mut *guard;
-        let Some(index) = store.as_mut() else {
-            return IpcResponse::err(
-                id,
-                IpcError::new(IpcErrorCode::InvalidState, "StoreIndex indisponível"),
-            );
-        };
-        let _ = plans.purge_expired_plans(index);
 
-        let ready_segments = match index.list_ready_segments_for_session(session_id) {
-            Ok(s) => s,
-            Err(err) => return IpcResponse::err(id, map_store_error(err)),
-        };
-        // Seleciona todos os segmentos `ready` que intersectam `[in_ms, out_ms)` mais o último
-        // segmento imediatamente anterior ao início caso `in_ms` caia na fronteira de áudio/IDR.
-        let ready_segment_ids =
-            select_ready_segment_ids_for_save_last(&ready_segments, in_ms, out_ms);
-        let now_utc_ms = clock.now_utc_ms();
-
-        let params = CreateSaveLastParams {
-            request_key: request_key.clone(),
-            session_id,
-            game_name,
-            in_ms,
-            out_ms,
-            mode,
-            local_path,
-            created_utc_ms: now_utc_ms,
-            ready_segment_ids,
-            tail_snapshot_path: None,
-        };
-
-        match index.create_save_last_export(&params) {
-            Ok(rec) => {
-                let pinned = index
-                    .get_export_pinned_segment_ids(rec.export_id)
-                    .unwrap_or_default();
-                guard.last_save_last_seconds =
-                    Some(((out_ms.saturating_sub(in_ms)).div_ceil(1_000)).max(1) as u32);
+        match result {
+            Ok((rec, pinned)) => {
+                if let Ok(mut cg) = self.control.lock() {
+                    cg.last_save_last_seconds =
+                        Some(((out_ms.saturating_sub(in_ms)).div_ceil(1_000)).max(1) as u32);
+                }
                 IpcResponse::ok(
                     id,
                     IpcResponsePayload::SaveLastJobCreated {
@@ -2504,39 +2717,45 @@ impl IpcRouter {
         export_id: i64,
         strategy: MultiRunStrategy,
     ) -> IpcResponse {
-        let mut guard = match self.inner.lock() {
+        let (root, now_utc_ms) = {
+            let guard = match self.control.lock() {
+                Ok(g) => g,
+                Err(_) => {
+                    return IpcResponse::err(
+                        id,
+                        IpcError::new(IpcErrorCode::Internal, "lock do roteador corrompido"),
+                    )
+                }
+            };
+            let Some(root) = guard.managed_root.clone() else {
+                return IpcResponse::err(
+                    id,
+                    IpcError::new(
+                        IpcErrorCode::InvalidState,
+                        "ManagedBufferRoot indisponível no roteador IPC",
+                    ),
+                );
+            };
+            (root, guard.clock.now_utc_ms())
+        };
+
+        let mut guard = match self.store.lock() {
             Ok(g) => g,
             Err(_) => {
                 return IpcResponse::err(
                     id,
-                    IpcError::new(IpcErrorCode::Internal, "lock do roteador corrompido"),
+                    IpcError::new(IpcErrorCode::Internal, "lock do índice corrompido"),
                 )
             }
         };
-        let RouterInner {
-            store,
-            managed_root,
-            clock,
-            ..
-        } = &mut *guard;
-        let Some(index) = store.as_mut() else {
+        let Some(index) = guard.store.as_mut() else {
             return IpcResponse::err(
                 id,
                 IpcError::new(IpcErrorCode::InvalidState, "StoreIndex indisponível"),
             );
         };
-        let Some(root) = managed_root.as_ref() else {
-            return IpcResponse::err(
-                id,
-                IpcError::new(
-                    IpcErrorCode::InvalidState,
-                    "ManagedBufferRoot indisponível no roteador IPC",
-                ),
-            );
-        };
-        let now_utc_ms = clock.now_utc_ms();
 
-        match execute_queued_export_job(index, root, export_id, strategy, None, now_utc_ms) {
+        match execute_queued_export_job(index, &root, export_id, strategy, None, now_utc_ms) {
             Ok(report) => {
                 let total_output_bytes: u64 = report.files.iter().map(|a| a.size_bytes).sum();
                 IpcResponse::ok(
@@ -2968,6 +3187,62 @@ pub(crate) fn select_ready_segment_ids_for_save_last(
         }
     }
     selected
+}
+
+/// Margem de pré-roll (20 s, cobrindo 3–4+ segmentos de ~5 s) aplicada antes de `in_ms`
+/// ao pré-filtrar arquivos `.m4s` para `PlanExport`, garantindo que a busca do IDR anterior
+/// nunca falhe mesmo em GOPs longos, sem abrir centenas de segmentos distantes.
+pub const PLAN_EXPORT_PREROLL_MS: u64 = 20_000;
+/// Margem pós-roll (5 s) após `out_ms` para cobrir amostras de borda direita/áudio.
+pub const PLAN_EXPORT_POSTROLL_MS: u64 = 5_000;
+
+/// Pré-filtra os segmentos `ready` de uma sessão para a janela `[in_ms - 20s, out_ms + 5s]`,
+/// sempre incluindo também o último segmento estritamente anterior a `in_ms` em cada `run_no`
+/// presente na janela. Se o filtro resultar vazio (ex.: intervalos sintéticos), retorna todos.
+pub fn filter_candidate_segments_for_plan(
+    ready_segments: &[SegmentRecord],
+    in_ms: u64,
+    out_ms: u64,
+) -> Vec<SegmentRecord> {
+    if ready_segments.is_empty() {
+        return Vec::new();
+    }
+    let window_start = in_ms.saturating_sub(PLAN_EXPORT_PREROLL_MS);
+    let window_end = out_ms.saturating_add(PLAN_EXPORT_POSTROLL_MS);
+
+    let mut ordered: Vec<SegmentRecord> = ready_segments.to_vec();
+    ordered.sort_by_key(|s| (s.run_no, s.seq, s.start_ms));
+
+    let mut include_ids = std::collections::BTreeSet::new();
+    let mut prev_before_in_by_run: std::collections::BTreeMap<u32, i64> =
+        std::collections::BTreeMap::new();
+    let mut runs_in_window = std::collections::BTreeSet::new();
+
+    for seg in &ordered {
+        if seg.end_ms <= in_ms {
+            prev_before_in_by_run.insert(seg.run_no, seg.segment_id);
+        }
+        if seg.end_ms >= window_start && seg.start_ms <= window_end {
+            include_ids.insert(seg.segment_id);
+            runs_in_window.insert(seg.run_no);
+        }
+    }
+
+    for run_no in runs_in_window {
+        if let Some(&prev_id) = prev_before_in_by_run.get(&run_no) {
+            include_ids.insert(prev_id);
+        }
+    }
+
+    let filtered: Vec<SegmentRecord> = ordered
+        .into_iter()
+        .filter(|s| include_ids.contains(&s.segment_id))
+        .collect();
+    if filtered.is_empty() {
+        ready_segments.to_vec()
+    } else {
+        filtered
+    }
 }
 
 fn segments_to_remux_sources(

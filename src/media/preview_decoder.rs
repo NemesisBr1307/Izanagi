@@ -10,9 +10,16 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 /// Resolução máxima padrão do frame RGBA enviado à textura `egui` do preview.
-/// Limitar a 960×540 mantém nitidez no player 16:9 com upload GPU leve (~2 MB/frame).
-pub const DEFAULT_PREVIEW_MAX_WIDTH: u32 = 960;
-pub const DEFAULT_PREVIEW_MAX_HEIGHT: u32 = 540;
+/// 768×432 a 30 fps reduz drasticamente o uso de GPU/RAM (~1,3 MB/frame, ~40 MB/s) mantendo nitidez no player 16:9.
+pub const DEFAULT_PREVIEW_MAX_WIDTH: u32 = 768;
+pub const DEFAULT_PREVIEW_MAX_HEIGHT: u32 = 432;
+/// Taxa máxima de quadros do preview (30 fps = intervalo mínimo de ~33 ms).
+pub const DEFAULT_PREVIEW_MAX_FPS: u32 = 30;
+pub const DEFAULT_PREVIEW_FRAME_INTERVAL_MS: u64 = 33;
+/// Teto em bytes do cache LRU de cabeçalhos/índices `.m4s` no leitor de preview (24 MiB).
+pub const DEFAULT_FRAGMENT_CACHE_MAX_BYTES: usize = 24 * 1024 * 1024;
+/// Tempo pausado ocioso até liberar automaticamente o MFT H.264 e o cache de índices (15 s).
+pub const DEFAULT_PREVIEW_IDLE_RELEASE_SECS: u64 = 15;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PreviewDecodeError {
@@ -403,9 +410,10 @@ pub fn avcc_sample_to_annex_b(
 }
 
 /// Converte buffer NV12 (BT.709 limited-range) para RGBA8 com downscale proporcional
-/// limitado a `(max_w, max_h)` para upload rápido em textura GPU `egui`.
+/// limitado a `(max_w, max_h)`, escrevendo diretamente no buffer reciclável `dst` (ping-pong)
+/// sem realocações por quadro após o primeiro dimensionamento.
 #[allow(clippy::too_many_arguments)]
-pub fn nv12_to_rgba_scaled(
+pub fn nv12_to_rgba_scaled_into(
     nv12: &[u8],
     coded_w: u32,
     coded_h: u32,
@@ -414,7 +422,8 @@ pub fn nv12_to_rgba_scaled(
     stride: usize,
     max_w: u32,
     max_h: u32,
-) -> Result<(u32, u32, Vec<u8>), PreviewDecodeError> {
+    dst: &mut Vec<u8>,
+) -> Result<(u32, u32), PreviewDecodeError> {
     if coded_w == 0 || coded_h == 0 || visible_w == 0 || visible_h == 0 {
         return Err(PreviewDecodeError::DecodeFailed(
             "dimensões NV12 inválidas (zero)".into(),
@@ -450,7 +459,10 @@ pub fn nv12_to_rgba_scaled(
     };
 
     let (dst_w, dst_h) = compute_preview_target_size(vis_w, vis_h, max_w, max_h);
-    let mut rgba = vec![0u8; (dst_w as usize) * (dst_h as usize) * 4];
+    let needed = (dst_w as usize) * (dst_h as usize) * 4;
+    if dst.len() != needed {
+        dst.resize(needed, 0);
+    }
 
     let vis_w_u64 = u64::from(vis_w);
     let vis_h_u64 = u64::from(vis_h);
@@ -480,14 +492,42 @@ pub fn nv12_to_rgba_scaled(
             let b = ((298 * c + 541 * d + 128) >> 8).clamp(0, 255) as u8;
 
             let out_idx = dst_row_base + (dx as usize) * 4;
-            rgba[out_idx] = r;
-            rgba[out_idx + 1] = g;
-            rgba[out_idx + 2] = b;
-            rgba[out_idx + 3] = 255;
+            dst[out_idx] = r;
+            dst[out_idx + 1] = g;
+            dst[out_idx + 2] = b;
+            dst[out_idx + 3] = 255;
         }
     }
 
-    Ok((dst_w, dst_h, rgba))
+    Ok((dst_w, dst_h))
+}
+
+/// Converte buffer NV12 (BT.709 limited-range) para RGBA8 com downscale proporcional
+/// limitado a `(max_w, max_h)` alocando um novo `Vec<u8>`.
+#[allow(clippy::too_many_arguments)]
+pub fn nv12_to_rgba_scaled(
+    nv12: &[u8],
+    coded_w: u32,
+    coded_h: u32,
+    visible_w: u32,
+    visible_h: u32,
+    stride: usize,
+    max_w: u32,
+    max_h: u32,
+) -> Result<(u32, u32, Vec<u8>), PreviewDecodeError> {
+    let mut rgba = Vec::new();
+    let (dw, dh) = nv12_to_rgba_scaled_into(
+        nv12,
+        coded_w,
+        coded_h,
+        visible_w,
+        visible_h,
+        stride,
+        max_w,
+        max_h,
+        &mut rgba,
+    )?;
+    Ok((dw, dh, rgba))
 }
 
 pub fn compute_preview_target_size(src_w: u32, src_h: u32, max_w: u32, max_h: u32) -> (u32, u32) {
@@ -506,6 +546,170 @@ pub fn compute_preview_target_size(src_w: u32, src_h: u32, max_w: u32, max_h: u3
     (dw, dh)
 }
 
+/// Controla o ritmo de conversão/upload de quadros do preview (máximo 30 fps) e descarta
+/// conversão NV12->RGBA de quadros atrasados em relação ao relógio mestre durante o Play.
+#[derive(Debug, Clone)]
+pub struct PreviewFramePacer {
+    min_frame_interval_ms: u64,
+    lag_skip_threshold_ms: u64,
+    last_emitted_pts_ms: Option<u64>,
+}
+
+impl Default for PreviewFramePacer {
+    fn default() -> Self {
+        Self::new(DEFAULT_PREVIEW_FRAME_INTERVAL_MS, 45)
+    }
+}
+
+impl PreviewFramePacer {
+    pub fn new(min_frame_interval_ms: u64, lag_skip_threshold_ms: u64) -> Self {
+        Self {
+            min_frame_interval_ms: min_frame_interval_ms.max(1),
+            lag_skip_threshold_ms,
+            last_emitted_pts_ms: None,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.last_emitted_pts_ms = None;
+    }
+
+    /// Retorna `true` se o quadro deve passar por leitura NV12 + conversão RGBA e upload na GPU.
+    /// Retorna `false` se o quadro exceder o teto de 30 fps ou estiver atrasado além do limiar
+    /// (o MFT ainda decodifica a referência H.264 internamente, mas poupamos CPU/GPU no upload).
+    pub fn should_convert_frame(&self, frame_pts_ms: u64, target_clock_ms: u64) -> bool {
+        if frame_pts_ms.saturating_add(self.lag_skip_threshold_ms) < target_clock_ms {
+            return false;
+        }
+        if let Some(last_pts) = self.last_emitted_pts_ms {
+            if frame_pts_ms >= last_pts
+                && frame_pts_ms.saturating_sub(last_pts) < self.min_frame_interval_ms
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    pub fn mark_emitted(&mut self, frame_pts_ms: u64) {
+        self.last_emitted_pts_ms = Some(frame_pts_ms);
+    }
+
+    pub fn last_emitted_pts_ms(&self) -> Option<u64> {
+        self.last_emitted_pts_ms
+    }
+}
+
+/// Estima a pegada em RAM de um `IndexedFragment` para aplicar teto estrito em bytes no LRU.
+pub fn estimate_indexed_fragment_bytes(frag: &IndexedFragment) -> usize {
+    let mut total = std::mem::size_of::<IndexedFragment>();
+    for track in frag.tracks.values() {
+        total = total
+            .saturating_add(std::mem::size_of::<crate::media::IndexedTrackFragment>())
+            .saturating_add(
+                track
+                    .samples
+                    .len()
+                    .saturating_mul(std::mem::size_of::<IndexedTrackSample>()),
+            );
+    }
+    total.max(256)
+}
+
+/// Cache LRU com teto estrito em bytes e em quantidade de segmentos para índices `.m4s`.
+#[derive(Debug)]
+pub struct FragmentIndexCache {
+    max_bytes: usize,
+    max_entries: usize,
+    current_bytes: usize,
+    entries: BTreeMap<usize, (IndexedFragment, usize)>,
+    lru: VecDeque<usize>,
+}
+
+impl FragmentIndexCache {
+    pub fn new(max_bytes: usize, max_entries: usize) -> Self {
+        Self {
+            max_bytes: max_bytes.max(1024),
+            max_entries: max_entries.max(1),
+            current_bytes: 0,
+            entries: BTreeMap::new(),
+            lru: VecDeque::new(),
+        }
+    }
+
+    pub fn current_bytes(&self) -> usize {
+        self.current_bytes
+    }
+
+    pub fn max_bytes(&self) -> usize {
+        self.max_bytes
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn contains(&self, seg_idx: usize) -> bool {
+        self.entries.contains_key(&seg_idx)
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.lru.clear();
+        self.current_bytes = 0;
+    }
+
+    pub fn get(&mut self, seg_idx: usize) -> Option<&IndexedFragment> {
+        if self.entries.contains_key(&seg_idx) {
+            if let Some(pos) = self.lru.iter().position(|&k| k == seg_idx) {
+                self.lru.remove(pos);
+            }
+            self.lru.push_back(seg_idx);
+            self.entries.get(&seg_idx).map(|(frag, _)| frag)
+        } else {
+            None
+        }
+    }
+
+    pub fn insert(&mut self, seg_idx: usize, frag: IndexedFragment) {
+        let est = estimate_indexed_fragment_bytes(&frag);
+        self.insert_with_estimated_bytes(seg_idx, frag, est);
+    }
+
+    pub fn insert_with_estimated_bytes(
+        &mut self,
+        seg_idx: usize,
+        frag: IndexedFragment,
+        size_bytes: usize,
+    ) {
+        if let Some((_, old_sz)) = self.entries.remove(&seg_idx) {
+            self.current_bytes = self.current_bytes.saturating_sub(old_sz);
+            if let Some(pos) = self.lru.iter().position(|&k| k == seg_idx) {
+                self.lru.remove(pos);
+            }
+        }
+        self.entries.insert(seg_idx, (frag, size_bytes));
+        self.lru.push_back(seg_idx);
+        self.current_bytes = self.current_bytes.saturating_add(size_bytes);
+
+        while (self.current_bytes > self.max_bytes || self.entries.len() > self.max_entries)
+            && self.entries.len() > 1
+        {
+            if let Some(evict_idx) = self.lru.pop_front() {
+                if let Some((_, sz)) = self.entries.remove(&evict_idx) {
+                    self.current_bytes = self.current_bytes.saturating_sub(sz);
+                }
+            } else {
+                break;
+            }
+        }
+    }
+}
+
 /// Cursor de leitura sequencial de amostras de vídeo dentro da sessão.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct VideoSampleCursor {
@@ -514,13 +718,12 @@ struct VideoSampleCursor {
     run_no: u32,
 }
 
-/// Leitor de vídeo da sessão: indexa headers `.m4s` sob demanda (LRU pequeno),
+/// Leitor de vídeo da sessão: indexa headers `.m4s` sob demanda (LRU limitado em bytes),
 /// localiza o IDR anterior para scrub instantâneo e decodifica via Media Foundation no Windows.
 pub struct SessionVideoReader {
     layout: SessionMediaLayout,
     avcc: AvcDecoderConfig,
-    fragment_cache: BTreeMap<usize, IndexedFragment>,
-    fragment_lru: VecDeque<usize>,
+    fragment_cache: FragmentIndexCache,
     cursor: Option<VideoSampleCursor>,
     max_width: u32,
     max_height: u32,
@@ -549,8 +752,7 @@ impl SessionVideoReader {
         Ok(Self {
             layout,
             avcc,
-            fragment_cache: BTreeMap::new(),
-            fragment_lru: VecDeque::new(),
+            fragment_cache: FragmentIndexCache::new(DEFAULT_FRAGMENT_CACHE_MAX_BYTES, 12),
             cursor: None,
             max_width: max_width.max(160),
             max_height: max_height.max(90),
@@ -580,7 +782,6 @@ impl SessionVideoReader {
             .all(|(a, b)| a.segment_id == b.segment_id);
         if !same_prefix {
             self.fragment_cache.clear();
-            self.fragment_lru.clear();
             self.cursor = None;
         }
         self.layout = new_layout;
@@ -591,7 +792,7 @@ impl SessionVideoReader {
         &mut self,
         seg_idx: usize,
     ) -> Result<&IndexedFragment, PreviewDecodeError> {
-        if !self.fragment_cache.contains_key(&seg_idx) {
+        if !self.fragment_cache.contains(seg_idx) {
             let path = self
                 .layout
                 .segments
@@ -601,16 +802,10 @@ impl SessionVideoReader {
                 .clone();
             let indexed = read_fragment_sample_index(&path, seg_idx)
                 .map_err(|e| PreviewDecodeError::InvalidMedia(format!("falha ao indexar .m4s: {e}")))?;
-            if self.fragment_lru.len() >= 16 {
-                if let Some(evict_idx) = self.fragment_lru.pop_front() {
-                    self.fragment_cache.remove(&evict_idx);
-                }
-            }
             self.fragment_cache.insert(seg_idx, indexed);
-            self.fragment_lru.push_back(seg_idx);
         }
         self.fragment_cache
-            .get(&seg_idx)
+            .get(seg_idx)
             .ok_or_else(|| PreviewDecodeError::InvalidMedia("cache de fragmento ausente".into()))
     }
 
@@ -664,19 +859,21 @@ impl SessionVideoReader {
         Ok(buf)
     }
 
-    /// Decodifica o frame de vídeo mais próximo (<= ou primeiro >=) de `target_ms`.
+    /// Decodifica o frame de vídeo mais próximo (<= ou primeiro >=) de `target_ms`,
+    /// reutilizando diretamente o buffer RGBA fornecido (ping-pong sem realocação).
     #[cfg(windows)]
-    pub fn decode_frame_at(
+    pub fn decode_frame_at_into(
         &mut self,
         target_ms: u64,
-    ) -> Result<Option<DecodedPreviewFrame>, PreviewDecodeError> {
+        mut rgba_buf: Vec<u8>,
+    ) -> Result<(Option<DecodedPreviewFrame>, Option<Vec<u8>>), PreviewDecodeError> {
         let Some(seg_idx) = self.find_segment_for_ms(target_ms) else {
-            return Ok(None);
+            return Ok((None, Some(rgba_buf)));
         };
         let seg_run = self.layout.segments[seg_idx].run_no;
         let samples = self.video_samples_of(seg_idx)?;
         if samples.is_empty() {
-            return Ok(None);
+            return Ok((None, Some(rgba_buf)));
         }
 
         // Localiza o índice alvo na lista de amostras deste segmento.
@@ -784,9 +981,9 @@ impl SessionVideoReader {
         }
 
         let Some(nv12) = last_nv12 else {
-            return Ok(None);
+            return Ok((None, Some(rgba_buf)));
         };
-        let (dw, dh, rgba) = nv12_to_rgba_scaled(
+        let (dw, dh) = nv12_to_rgba_scaled_into(
             &nv12.data,
             nv12.coded_w,
             nv12.coded_h,
@@ -795,42 +992,64 @@ impl SessionVideoReader {
             nv12.stride,
             self.max_width,
             self.max_height,
+            &mut rgba_buf,
         )?;
 
-        Ok(Some(DecodedPreviewFrame {
-            session_id: self.layout.session_id,
-            pts_ms: nv12.pts_ms,
-            width: dw,
-            height: dh,
-            rgba,
-        }))
+        Ok((
+            Some(DecodedPreviewFrame {
+                session_id: self.layout.session_id,
+                pts_ms: nv12.pts_ms,
+                width: dw,
+                height: dh,
+                rgba: rgba_buf,
+            }),
+            None,
+        ))
     }
 
     #[cfg(not(windows))]
-    pub fn decode_frame_at(
+    pub fn decode_frame_at_into(
         &mut self,
         _target_ms: u64,
-    ) -> Result<Option<DecodedPreviewFrame>, PreviewDecodeError> {
+        _rgba_buf: Vec<u8>,
+    ) -> Result<(Option<DecodedPreviewFrame>, Option<Vec<u8>>), PreviewDecodeError> {
         Err(PreviewDecodeError::UnsupportedPlatform)
     }
 
-    /// Decodifica o próximo frame sequencial (usado durante reprodução contínua Play/Pause).
+    /// Decodifica o frame de vídeo mais próximo (<= ou primeiro >=) de `target_ms`.
+    pub fn decode_frame_at(
+        &mut self,
+        target_ms: u64,
+    ) -> Result<Option<DecodedPreviewFrame>, PreviewDecodeError> {
+        let (frame, _) = self.decode_frame_at_into(target_ms, Vec::new())?;
+        Ok(frame)
+    }
+
+    /// Decodifica o próximo frame sequencial durante o Play, respeitando teto de 30 fps,
+    /// pulando conversão NV12->RGBA de quadros atrasados em relação a `target_clock_ms`,
+    /// atravessando fronteiras `.m4s` contínuas sem dar `Flush` no mesmo `run_no` e
+    /// reutilizando `rgba_buf` (double-buffer ping-pong).
     #[cfg(windows)]
-    pub fn decode_next_frame(
+    pub fn decode_next_frame_paced(
         &mut self,
         stop_at_ms: u64,
-    ) -> Result<Option<DecodedPreviewFrame>, PreviewDecodeError> {
+        target_clock_ms: u64,
+        pacer: &mut PreviewFramePacer,
+        mut rgba_buf: Vec<u8>,
+    ) -> Result<(Option<DecodedPreviewFrame>, Option<Vec<u8>>), PreviewDecodeError> {
         let Some(cur) = self.cursor else {
-            return Ok(None);
+            return Ok((None, Some(rgba_buf)));
         };
 
         let mut seg_idx = cur.segment_idx;
+        let mut cur_run = cur.run_no;
         let mut next_sample_idx = cur.sample_idx + 1;
 
-        // Tenta avançar até 8 amostras para compensar latência inicial do MFT sem bloquear.
-        for _ in 0..8 {
+        // Permite até 36 iterações para atravessar fronteiras `.m4s` e pular quadros excedentes
+        // (ex.: 60 fps -> 30 fps ou catch-up de atraso) sem encerrar o Play prematuramente.
+        for _ in 0..36 {
             if seg_idx >= self.layout.segments.len() {
-                return Ok(None);
+                return Ok((None, Some(rgba_buf)));
             }
             let samples = self.video_samples_of(seg_idx)?;
             if next_sample_idx >= samples.len() {
@@ -839,7 +1058,7 @@ impl SessionVideoReader {
                 if seg_idx >= self.layout.segments.len() {
                     if let Some(drained) = self.decoder.drain_latest_nv12()? {
                         self.cursor = None;
-                        let (dw, dh, rgba) = nv12_to_rgba_scaled(
+                        let (dw, dh) = nv12_to_rgba_scaled_into(
                             &drained.data,
                             drained.coded_w,
                             drained.coded_h,
@@ -848,20 +1067,26 @@ impl SessionVideoReader {
                             drained.stride,
                             self.max_width,
                             self.max_height,
+                            &mut rgba_buf,
                         )?;
-                        return Ok(Some(DecodedPreviewFrame {
-                            session_id: self.layout.session_id,
-                            pts_ms: drained.pts_ms,
-                            width: dw,
-                            height: dh,
-                            rgba,
-                        }));
+                        pacer.mark_emitted(drained.pts_ms);
+                        return Ok((
+                            Some(DecodedPreviewFrame {
+                                session_id: self.layout.session_id,
+                                pts_ms: drained.pts_ms,
+                                width: dw,
+                                height: dh,
+                                rgba: rgba_buf,
+                            }),
+                            None,
+                        ));
                     }
-                    return Ok(None);
+                    return Ok((None, Some(rgba_buf)));
                 }
                 let next_run = self.layout.segments[seg_idx].run_no;
-                if next_run != cur.run_no {
+                if next_run != cur_run {
                     self.decoder.flush();
+                    cur_run = next_run;
                 }
                 continue;
             }
@@ -869,7 +1094,7 @@ impl SessionVideoReader {
             let sample = &samples[next_sample_idx];
             let pts_ms = pts_90k_to_ms(sample.pts_track);
             if pts_ms > stop_at_ms {
-                return Ok(None);
+                return Ok((None, Some(rgba_buf)));
             }
 
             let seg_path = self.layout.segments[seg_idx].path.clone();
@@ -891,36 +1116,62 @@ impl SessionVideoReader {
             });
             next_sample_idx += 1;
 
-            if let Some(nv12) = self.decoder.feed_and_pull_nv12(&annex_b, pts_ms, dur_ms, true)? {
-                let (dw, dh, rgba) = nv12_to_rgba_scaled(
-                    &nv12.data,
-                    nv12.coded_w,
-                    nv12.coded_h,
-                    nv12.visible_w,
-                    nv12.visible_h,
-                    nv12.stride,
-                    self.max_width,
-                    self.max_height,
-                )?;
-                return Ok(Some(DecodedPreviewFrame {
-                    session_id: self.layout.session_id,
-                    pts_ms: nv12.pts_ms,
-                    width: dw,
-                    height: dh,
-                    rgba,
-                }));
+            let near_end = pts_ms.saturating_add(40) >= stop_at_ms;
+            let want_output = near_end || pacer.should_convert_frame(pts_ms, target_clock_ms);
+
+            if let Some(nv12) =
+                self.decoder
+                    .feed_and_pull_nv12(&annex_b, pts_ms, dur_ms, want_output)?
+            {
+                if near_end || pacer.should_convert_frame(nv12.pts_ms, target_clock_ms) {
+                    let (dw, dh) = nv12_to_rgba_scaled_into(
+                        &nv12.data,
+                        nv12.coded_w,
+                        nv12.coded_h,
+                        nv12.visible_w,
+                        nv12.visible_h,
+                        nv12.stride,
+                        self.max_width,
+                        self.max_height,
+                        &mut rgba_buf,
+                    )?;
+                    pacer.mark_emitted(nv12.pts_ms);
+                    return Ok((
+                        Some(DecodedPreviewFrame {
+                            session_id: self.layout.session_id,
+                            pts_ms: nv12.pts_ms,
+                            width: dw,
+                            height: dh,
+                            rgba: rgba_buf,
+                        }),
+                        None,
+                    ));
+                }
             }
         }
 
-        Ok(None)
+        Ok((None, Some(rgba_buf)))
     }
 
     #[cfg(not(windows))]
-    pub fn decode_next_frame(
+    pub fn decode_next_frame_paced(
         &mut self,
         _stop_at_ms: u64,
-    ) -> Result<Option<DecodedPreviewFrame>, PreviewDecodeError> {
+        _target_clock_ms: u64,
+        _pacer: &mut PreviewFramePacer,
+        _rgba_buf: Vec<u8>,
+    ) -> Result<(Option<DecodedPreviewFrame>, Option<Vec<u8>>), PreviewDecodeError> {
         Err(PreviewDecodeError::UnsupportedPlatform)
+    }
+
+    /// Decodifica o próximo frame sequencial (wrapper simples sem pacing externo).
+    pub fn decode_next_frame(
+        &mut self,
+        stop_at_ms: u64,
+    ) -> Result<Option<DecodedPreviewFrame>, PreviewDecodeError> {
+        let mut pacer = PreviewFramePacer::new(1, u64::MAX / 2);
+        let (frame, _) = self.decode_next_frame_paced(stop_at_ms, 0, &mut pacer, Vec::new())?;
+        Ok(frame)
     }
 }
 

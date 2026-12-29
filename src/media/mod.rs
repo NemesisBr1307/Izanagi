@@ -172,16 +172,20 @@ pub use remux::{
     execute_remux_plan, format_export_timestamp_parts, format_local_timestamp_for_filename,
     inspect_exported_mp4, inspect_exported_mp4_bytes, parse_init_track_descriptors,
     plan_remux_selection, read_fragment_sample_index, sanitize_export_game_name,
-    ExportedMp4Artifact, IndexedFragment, IndexedTrackFragment, IndexedTrackSample,
-    InitTrackDescriptor, InspectedExportedMp4, InspectedExportedTrack, MdatLayout64,
-    MultiRunStrategy, PlannedRunSlice, PreparedRemuxPlan, RemuxError, RemuxOutputReport,
-    RemuxPlanSummary, RemuxSourceFragment, REMUX_STREAM_BUFFER_BYTES,
+    select_remux_candidate_sources, ExportedMp4Artifact, IndexedFragment, IndexedTrackFragment,
+    IndexedTrackSample, InitTrackDescriptor, InspectedExportedMp4, InspectedExportedTrack,
+    MdatLayout64, MultiRunStrategy, PlannedRunSlice, PreparedRemuxPlan, RemuxError,
+    RemuxOutputReport, RemuxPlanSummary, RemuxSourceFragment, REMUX_PLAN_POSTROLL_MS,
+    REMUX_PLAN_PREROLL_MS, REMUX_STREAM_BUFFER_BYTES,
 };
 pub use preview_decoder::{
-    avcc_sample_to_annex_b, compute_preview_target_size, extract_avcc_from_init_mp4,
-    nv12_to_rgba_scaled, AvcDecoderConfig, DecodedPreviewFrame, PreviewDecodeError,
+    avcc_sample_to_annex_b, compute_preview_target_size, estimate_indexed_fragment_bytes,
+    extract_avcc_from_init_mp4, nv12_to_rgba_scaled, nv12_to_rgba_scaled_into, AvcDecoderConfig,
+    DecodedPreviewFrame, FragmentIndexCache, PreviewDecodeError, PreviewFramePacer,
     PreviewPlaybackClock, PreviewSegmentSource, SessionMediaLayout, SessionVideoReader,
-    DEFAULT_PREVIEW_MAX_HEIGHT, DEFAULT_PREVIEW_MAX_WIDTH,
+    DEFAULT_FRAGMENT_CACHE_MAX_BYTES, DEFAULT_PREVIEW_FRAME_INTERVAL_MS,
+    DEFAULT_PREVIEW_IDLE_RELEASE_SECS, DEFAULT_PREVIEW_MAX_FPS, DEFAULT_PREVIEW_MAX_HEIGHT,
+    DEFAULT_PREVIEW_MAX_WIDTH,
 };
 pub use samples::{
     annex_b_to_avcc, avcc_contains_idr, extract_sps_pps_from_annex_b, parse_annex_b_nalus,

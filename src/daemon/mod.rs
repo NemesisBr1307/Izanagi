@@ -98,6 +98,55 @@ impl Default for UiSpawnGuard {
     }
 }
 
+/// Duração mínima de captura saudável contínua para limpar automaticamente um `capture_diagnostic`
+/// transitório anterior (por exemplo, `atraso de áudio > 2 s` após recuperação automática).
+pub const DEFAULT_DIAGNOSTIC_CLEAR_AFTER: Duration = Duration::from_secs(5);
+
+/// Controla a limpeza automática de diagnósticos transitórios de captura assim que o pipeline
+/// volta a gravar sem falhas por um período contínuo (`>= 5 s`).
+#[derive(Debug, Clone)]
+pub struct CaptureDiagnosticAutoClear {
+    clear_after: Duration,
+    healthy_since: Option<Instant>,
+}
+
+impl CaptureDiagnosticAutoClear {
+    pub fn new(clear_after: Duration) -> Self {
+        Self {
+            clear_after,
+            healthy_since: None,
+        }
+    }
+
+    pub fn observe_healthy_tick(
+        &mut self,
+        has_diagnostic: bool,
+        capture_active: bool,
+        now: Instant,
+    ) -> bool {
+        if !has_diagnostic || !capture_active {
+            self.healthy_since = None;
+            return false;
+        }
+        let since = *self.healthy_since.get_or_insert(now);
+        if now.saturating_duration_since(since) >= self.clear_after {
+            self.healthy_since = None;
+            return true;
+        }
+        false
+    }
+
+    pub fn reset(&mut self) {
+        self.healthy_since = None;
+    }
+}
+
+impl Default for CaptureDiagnosticAutoClear {
+    fn default() -> Self {
+        Self::new(DEFAULT_DIAGNOSTIC_CLEAR_AFTER)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct DaemonRunConfig {
     pub pipe_name: String,

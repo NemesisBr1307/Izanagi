@@ -406,6 +406,61 @@ pub fn parse_init_track_descriptors(
     Ok(descriptors)
 }
 
+/// Margem segura de pré-roll (20 s, cobrindo 3–4+ segmentos de ~5 s) para a busca do
+/// keyframe IDR anterior sem precisar abrir todos os `.m4s` de uma sessão longa.
+pub const REMUX_PLAN_PREROLL_MS: u64 = 20_000;
+/// Margem pós-roll (5 s) após `requested_out_ms` para cobrir amostras de borda direita/áudio.
+pub const REMUX_PLAN_POSTROLL_MS: u64 = 5_000;
+
+/// Pré-filtra os fragmentos `.m4s` candidatos antes de abrir cabeçalhos no disco:
+/// mantém todos os fragmentos que intersectam `[requested_in_ms - 20s, requested_out_ms + 5s]`
+/// e garante também o último fragmento imediatamente anterior a `requested_in_ms` em cada `run_no`
+/// presente na janela. Caso o filtro fique vazio (ex.: metadados com timestamps sintéticos),
+/// retorna todos os fragmentos ordenados como fallback seguro.
+pub fn select_remux_candidate_sources(
+    sources: &[RemuxSourceFragment],
+    requested_in_ms: u64,
+    requested_out_ms: u64,
+) -> Vec<RemuxSourceFragment> {
+    let mut ordered = sources.to_vec();
+    ordered.sort_by_key(|s| (s.run_no, s.seq, s.start_ms));
+    if ordered.is_empty() {
+        return ordered;
+    }
+
+    let window_start = requested_in_ms.saturating_sub(REMUX_PLAN_PREROLL_MS);
+    let window_end = requested_out_ms.saturating_add(REMUX_PLAN_POSTROLL_MS);
+
+    let mut include_indices = std::collections::BTreeSet::new();
+    let mut prev_before_in_by_run: BTreeMap<u32, usize> = BTreeMap::new();
+    let mut runs_in_window = std::collections::BTreeSet::new();
+
+    for (idx, src) in ordered.iter().enumerate() {
+        if src.end_ms <= requested_in_ms {
+            prev_before_in_by_run.insert(src.run_no, idx);
+        }
+        if src.end_ms >= window_start && src.start_ms <= window_end {
+            include_indices.insert(idx);
+            runs_in_window.insert(src.run_no);
+        }
+    }
+
+    for run_no in runs_in_window {
+        if let Some(&prev_idx) = prev_before_in_by_run.get(&run_no) {
+            include_indices.insert(prev_idx);
+        }
+    }
+
+    if include_indices.is_empty() {
+        return ordered;
+    }
+
+    include_indices
+        .into_iter()
+        .map(|idx| ordered[idx].clone())
+        .collect()
+}
+
 /// Calcula o plano de remux ajustando o início ao **keyframe IDR anterior ou igual**, selecionando
 /// unidades AAC inteiras que intersectam o intervalo efetivo e determinando os pins necessários
 /// (inclusive vizinhos de áudio e IDR).
@@ -428,10 +483,9 @@ pub fn plan_remux_selection(
         ));
     }
 
-    let mut sorted_sources = sources.to_vec();
-    sorted_sources.sort_by_key(|s| (s.run_no, s.seq, s.start_ms));
+    let sorted_sources = select_remux_candidate_sources(sources, requested_in_ms, requested_out_ms);
 
-    // Indexa todos os fragmentos candidatos (lê apenas headers moof/trun/uuid).
+    // Indexa apenas os fragmentos candidatos (lê apenas headers moof/trun/uuid).
     let mut indexed_list = Vec::with_capacity(sorted_sources.len());
     for (idx, src) in sorted_sources.iter().enumerate() {
         indexed_list.push(read_fragment_sample_index(&src.path, idx)?);
