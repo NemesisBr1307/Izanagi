@@ -1,6 +1,12 @@
 pub mod actor;
 pub mod clock;
 pub mod config;
+#[cfg(windows)]
+mod foreground;
+#[cfg(windows)]
+mod recording;
+#[cfg(windows)]
+mod runtime;
 pub mod shortcuts;
 pub mod tray;
 
@@ -49,6 +55,7 @@ pub struct DaemonRunConfig {
     pub save_last_seconds: u32,
     pub enable_tray: bool,
     pub enable_shortcuts: bool,
+    pub bind_ui_pid: bool,
 }
 
 impl DaemonRunConfig {
@@ -61,6 +68,7 @@ impl DaemonRunConfig {
             save_last_seconds: DEFAULT_TRAY_SAVE_LAST_SECONDS,
             enable_tray: true,
             enable_shortcuts: true,
+            bind_ui_pid: true,
         }
     }
 }
@@ -68,18 +76,21 @@ impl DaemonRunConfig {
 /// Ciclo residente do processo `--daemon`: sobe servidor Named Pipe overlapped (`>= 2` instâncias),
 /// ícone na bandeja Win32 com guarda `allow_exit`, thread dedicada de atalhos globais (`MOD_NOREPEAT`)
 /// e spawn isolado do processo `--ui` via `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`.
+#[cfg(not(windows))]
+pub fn run_daemon(_: DaemonRunConfig) -> Result<(), String> {
+    Err("Windows necessário".into())
+}
+#[cfg(windows)]
 pub fn run_daemon(config: DaemonRunConfig) -> Result<(), String> {
-    let store = match &config.db_path {
-        Some(path) => Some(
-            StoreIndex::open(path)
-                .map_err(|e| format!("falha ao abrir índice SQLite {}: {e}", path.display()))?,
-        ),
-        None => Some(
-            StoreIndex::open_in_memory()
-                .map_err(|e| format!("falha ao abrir índice SQLite em memória: {e}"))?,
-        ),
-    };
-
+    let runtime::Boot {
+        config: app,
+        db,
+        root,
+        file,
+        index,
+        lock: _lock,
+    } = runtime::boot(&config).map_err(|e| e.to_string())?;
+    let store = Some(index);
     let tray_state = TrayState::new(config.save_last_seconds);
     let allow_exit = tray_state.allow_exit_flag();
     let router = Arc::new(IpcRouter::with_system_clock(
@@ -88,7 +99,13 @@ pub fn run_daemon(config: DaemonRunConfig) -> Result<(), String> {
         allow_exit,
     ));
 
+    router.set_managed_root(Some(root.clone()));
+    router.set_app_config(app.clone());
+    router.enable_runtime(file, config.bind_ui_pid);
+    router.set_recording_active(app.auto_record_on_start);
+    tray_state.set_recording(app.auto_record_on_start);
     let caps = crate::capture::probe_capabilities();
+    let mode = crate::audio::resolve_audio_capture_mode(&caps);
     router.set_wgc_yellow_border_mandatory(caps.wgc_yellow_border_mandatory);
     match caps.process_audio_loopback {
         crate::capture::CapabilityProbeStatus::Reduced { reason }
@@ -129,13 +146,27 @@ pub fn run_daemon(config: DaemonRunConfig) -> Result<(), String> {
         None
     };
 
-    let mut observed_ui_requests = router.ui_open_requests();
+    let _hook = foreground::Hook::install();
+    let capture_index = StoreIndex::open(&db).map_err(|e| e.to_string())?;
+    let export_index = StoreIndex::open(&db).map_err(|e| e.to_string())?;
+    let capture = {
+        let router = router.clone();
+        let root = root.clone();
+        std::thread::spawn(move || {
+            runtime::record(capture_index, root, router, app, mode).map_err(|e| e.to_string())
+        })
+    };
+    let exports = {
+        let router = router.clone();
+        std::thread::spawn(move || runtime::exports(export_index, root, router))
+    };
+    let mut observed_ui_requests = 0;
     let mut active_ui_child = None;
 
     let spawn_ui = |active_child: &mut Option<crate::ipc::pipe::SpawnedUiProcess>| {
         if let Some(child) = active_child.as_ref() {
             if let Ok(false) = child.wait(Duration::from_millis(0)) {
-                let _ = allow_set_foreground_for_pid(child.pid());
+                foreground::signal_ui(child.pid(), false);
                 return;
             }
         }
@@ -149,6 +180,7 @@ pub fn run_daemon(config: DaemonRunConfig) -> Result<(), String> {
             };
             match spawn_ui_process_isolated(&spawn_args) {
                 Ok(child) => {
+                    router.bind_ui(child.pid());
                     let _ = allow_set_foreground_for_pid(child.pid());
                     *active_child = Some(child);
                 }
@@ -161,6 +193,16 @@ pub fn run_daemon(config: DaemonRunConfig) -> Result<(), String> {
 
     while !tray_state.can_terminate_daemon() {
         pump_win32_messages();
+        if capture.is_finished() || exports.is_finished() {
+            break;
+        }
+        if let Some(host) = &tray_host {
+            let armed = router.recording_requested();
+            if armed != tray_state.is_recording() {
+                tray_state.set_recording(armed);
+                host.sync_menu_labels();
+            }
+        }
 
         if let Some(host) = &tray_host {
             for action in host.poll_actions() {
@@ -207,8 +249,22 @@ pub fn run_daemon(config: DaemonRunConfig) -> Result<(), String> {
     if let Some(mgr) = shortcuts {
         mgr.shutdown();
     }
+    router
+        .allow_exit_flag()
+        .store(true, std::sync::atomic::Ordering::Release);
+    router.stop_export();
+    if let Some(child) = active_ui_child {
+        if matches!(child.wait(Duration::ZERO), Ok(false)) {
+            foreground::signal_ui(child.pid(), true);
+            let _ = child.wait(Duration::from_secs(3));
+        }
+    }
     server.shutdown();
-    Ok(())
+    let result = capture.join();
+    exports
+        .join()
+        .map_err(|_| "worker de exportação interrompido")?;
+    result.map_err(|_| "worker de gravação interrompido")?
 }
 
 #[cfg(windows)]

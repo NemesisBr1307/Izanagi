@@ -74,10 +74,11 @@ mod win_wgc {
     use crate::capture::health::{
         InitialZeroFrameDetector, Win32WindowHealthProbe, WindowHealthProbe,
     };
-    use crate::capture::processor::D3D11VideoProcessorPipeline;
-    use crate::capture::types::{
-        CaptureError, CapturedFrameMeta, WINDOW_UNAVAILABLE_DIAGNOSTIC,
+    use crate::capture::processor::{
+        D3D11ThumbnailScaler, D3D11VideoProcessorPipeline, ThumbnailGpuPollOutcome,
+        ThumbnailSlotMeta,
     };
+    use crate::capture::types::{CaptureError, CapturedFrameMeta, WINDOW_UNAVAILABLE_DIAGNOSTIC};
     use crossbeam_channel::{bounded, Receiver, TrySendError};
     use std::ffi::c_void;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -87,8 +88,8 @@ mod win_wgc {
     use windows::Graphics::Capture::{
         Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession,
     };
-    use windows::Graphics::DirectX::DirectXPixelFormat;
     use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
+    use windows::Graphics::DirectX::DirectXPixelFormat;
     use windows::Graphics::SizeInt32;
     use windows::Win32::Foundation::{HMODULE, HWND};
     use windows::Win32::Graphics::Direct3D::{
@@ -114,6 +115,8 @@ mod win_wgc {
 
     struct FrameCallbackState {
         pipeline: D3D11VideoProcessorPipeline,
+        scaler: Option<D3D11ThumbnailScaler>,
+        next_thumb: i64,
         winrt_device: SendDirect3DDevice,
         last_size: SizeInt32,
         frame_index: u64,
@@ -141,6 +144,7 @@ mod win_wgc {
         frames_arrived: Arc<AtomicU64>,
         frames_dropped_backpressure: Arc<AtomicU64>,
         events_rx: Receiver<WgcCaptureEvent>,
+        thumbs: Receiver<ThumbnailGpuPollOutcome>,
     }
 
     impl WgcWindowCapturer {
@@ -198,8 +202,8 @@ mod win_wgc {
                             "falha ao obter IGraphicsCaptureItemInterop: {e}"
                         ))
                     })?;
-            let item: GraphicsCaptureItem =
-                unsafe { interop.CreateForWindow(native_hwnd) }.map_err(|e| {
+            let item: GraphicsCaptureItem = unsafe { interop.CreateForWindow(native_hwnd) }
+                .map_err(|e| {
                     CaptureError::WgcUnavailable(format!(
                         "CreateForWindow(0x{:X}) falhou (sem fallback para monitor): {e}",
                         config.hwnd
@@ -237,12 +241,14 @@ mod win_wgc {
             // sinalizamos a borda amarela obrigatória no estado sem abortar a captura.
             let yellow_border_active = session.SetIsBorderRequired(false).is_err();
 
-            let pipeline = D3D11VideoProcessorPipeline::new(d3d_device.clone(), d3d_context.clone())
-                .map_err(|e| {
-                    CaptureError::VideoProcessorError(format!(
-                        "falha ao criar D3D11VideoProcessorPipeline: {e}"
-                    ))
-                })?;
+            let pipeline =
+                D3D11VideoProcessorPipeline::new(d3d_device.clone(), d3d_context.clone()).map_err(
+                    |e| {
+                        CaptureError::VideoProcessorError(format!(
+                            "falha ao criar D3D11VideoProcessorPipeline: {e}"
+                        ))
+                    },
+                )?;
 
             let queue_cap = config.frame_queue_capacity.max(2);
             let (events_tx, events_rx) = bounded::<WgcCaptureEvent>(queue_cap);
@@ -251,8 +257,12 @@ mod win_wgc {
             let frames_arrived = Arc::new(AtomicU64::new(0));
             let frames_dropped_backpressure = Arc::new(AtomicU64::new(0));
 
+            let (thumb_tx, thumbs) = bounded(2);
+            let scaler = D3D11ThumbnailScaler::new(d3d_device.clone(), d3d_context.clone()).ok();
             let callback_state = Arc::new(Mutex::new(FrameCallbackState {
                 pipeline,
+                scaler,
+                next_thumb: 0,
                 winrt_device: SendDirect3DDevice(winrt_device),
                 last_size: initial_size,
                 frame_index: 0,
@@ -265,14 +275,16 @@ mod win_wgc {
             let closed_stopped = Arc::clone(&stopped);
             let closed_tx = events_tx.clone();
             let closed_token = item
-                .Closed(&TypedEventHandler::<GraphicsCaptureItem, IInspectable>::new(
-                    move |_sender, _args| {
-                        if !closed_stopped.swap(true, Ordering::SeqCst) {
-                            let _ = closed_tx.try_send(WgcCaptureEvent::WindowClosed);
-                        }
-                        Ok(())
-                    },
-                ))
+                .Closed(
+                    &TypedEventHandler::<GraphicsCaptureItem, IInspectable>::new(
+                        move |_sender, _args| {
+                            if !closed_stopped.swap(true, Ordering::SeqCst) {
+                                let _ = closed_tx.try_send(WgcCaptureEvent::WindowClosed);
+                            }
+                            Ok(())
+                        },
+                    ),
+                )
                 .map_err(|e| {
                     CaptureError::WgcUnavailable(format!(
                         "falha ao registrar GraphicsCaptureItem::Closed: {e}"
@@ -372,9 +384,8 @@ mod win_wgc {
                                 // Amostragem esparsa somente nos quadros iniciais para detectar
                                 // bloqueio silencioso (anti-cheat retornando 100% zeros sem erro).
                                 if guard.zero_detector.should_sample() {
-                                    if let Ok(all_zero) = guard
-                                        .pipeline
-                                        .sample_bgra_texture_is_all_zero(
+                                    if let Ok(all_zero) =
+                                        guard.pipeline.sample_bgra_texture_is_all_zero(
                                             &bgra_texture,
                                             content_w,
                                             content_h,
@@ -399,6 +410,33 @@ mod win_wgc {
                                 let max_w = guard.max_output_width;
                                 let max_h = guard.max_output_height;
 
+                                // O callback possui o contexto imediato. Nunca espera pelo Map nem pelo JPEG.
+                                let due = rel_time_100ns >= guard.next_thumb;
+                                if let Some(scaler) = guard.scaler.as_mut() {
+                                    if let Ok(ready @ ThumbnailGpuPollOutcome::Ready { .. }) =
+                                        scaler.poll_ready_bgra_nonblocking()
+                                    {
+                                        let _ = thumb_tx.try_send(ready);
+                                    }
+                                    if due {
+                                        let meta = ThumbnailSlotMeta {
+                                            session_id: 0,
+                                            segment_id: None,
+                                            seq: 0,
+                                            generation: 0,
+                                            timestamp_ms: (rel_time_100ns.max(0) / 10000) as u64,
+                                        };
+                                        let _ = scaler.submit_downscale_to_staging(
+                                            &bgra_texture,
+                                            content_w,
+                                            content_h,
+                                            ultrawide,
+                                            meta,
+                                        );
+                                        guard.next_thumb =
+                                            rel_time_100ns.saturating_add(20_000_000);
+                                    }
+                                }
                                 match guard.pipeline.convert_bgra_to_nv12(
                                     &bgra_texture,
                                     content_w,
@@ -487,6 +525,7 @@ mod win_wgc {
                 frames_arrived,
                 frames_dropped_backpressure,
                 events_rx,
+                thumbs,
             })
         }
 
@@ -500,6 +539,10 @@ mod win_wgc {
 
         pub fn d3d_context(&self) -> &ID3D11DeviceContext {
             &self.d3d_context
+        }
+
+        pub fn thumbnails(&self) -> &Receiver<ThumbnailGpuPollOutcome> {
+            &self.thumbs
         }
 
         pub fn events(&self) -> &Receiver<WgcCaptureEvent> {

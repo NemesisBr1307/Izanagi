@@ -182,10 +182,11 @@ impl PipeDispatcher<'_> {
         if self.client.is_some() {
             return Ok(());
         }
-        let connected = NamedPipeClient::connect_and_authenticate(
+        let connected = NamedPipeClient::connect_expected(
             &self.config.pipe_name,
             &self.config.auth_token,
             Duration::from_secs(2),
+            self.config.daemon_pid,
         )?;
         *self.client = Some(connected);
         Ok(())
@@ -211,6 +212,7 @@ impl ExportIpcDispatcher for PipeDispatcher<'_> {
 struct IzanagiUiApp {
     config: UiLaunchConfig,
     client: Option<NamedPipeClient>,
+    last_poll: std::time::Instant,
     status: Option<DaemonStatusSnapshot>,
     lifecycle: UiLifecycleState,
     active_tab: UiTab,
@@ -239,6 +241,7 @@ impl IzanagiUiApp {
         let mut app = Self {
             config,
             client: None,
+            last_poll: std::time::Instant::now(),
             status: None,
             lifecycle: UiLifecycleState::new(),
             active_tab: UiTab::Timeline,
@@ -275,7 +278,9 @@ impl IzanagiUiApp {
         match self.send_command(IpcCommand::GetStatus) {
             Ok(IpcResponsePayload::Status(snapshot)) => {
                 self.status = Some(snapshot);
-                self.feedback = "Conectado ao daemon local via Named Pipe.".to_string();
+                if self.feedback.is_empty() {
+                    self.feedback = "Conectado ao daemon local via Named Pipe.".to_string();
+                }
             }
             Ok(IpcResponsePayload::Error(err)) => {
                 self.feedback = format!("Erro do daemon: {err}");
@@ -354,7 +359,9 @@ impl IzanagiUiApp {
             .first()
             .map(|e| e.game_display_name.clone())
             .unwrap_or_else(|| format!("Sessão #{sid}"));
-        let default_out = max_ms.min(min_ms.saturating_add(30_000)).max(min_ms.saturating_add(1));
+        let default_out = max_ms
+            .min(min_ms.saturating_add(30_000))
+            .max(min_ms.saturating_add(1));
         let mut disp = PipeDispatcher {
             config: &self.config,
             client: &mut self.client,
@@ -467,6 +474,7 @@ impl IzanagiUiApp {
             UiCloseDisposition::CancelCloseAndDrainPlans { .. } => {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 self.pending_close_command = true;
+                ctx.request_repaint();
             }
             UiCloseDisposition::CloseUiProcessOnly => {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -495,6 +503,12 @@ impl eframe::App for IzanagiUiApp {
         // Enquanto minimizada (WM_SIZE / SIZE_MINIMIZED), mantém `--ui` vivo sem repaints, prefetch ou uploads GPU.
         if self.lifecycle.are_repaints_suspended() {
             return;
+        }
+
+        if self.last_poll.elapsed() >= Duration::from_millis(500) {
+            self.last_poll = std::time::Instant::now();
+            self.refresh_status();
+            self.refresh_exports_list();
         }
 
         // Sobe até 8 miniaturas já decodificadas fora da thread da UI para texturas GPU (LRU <= 128).
@@ -585,10 +599,13 @@ impl eframe::App for IzanagiUiApp {
                     if let Some(status) = &self.status {
                         ui.small(format!("Daemon PID {}", status.daemon_pid));
                         ui.separator();
-                        let state_lbl = if status.recording_active {
-                            "Captura ATIVA"
-                        } else {
-                            "Captura pausada"
+                        let state_lbl = match status.active_session_state.as_deref() {
+                            Some("recording") => "Gravando",
+                            Some("candidate") => "Confirmando janela",
+                            Some("paused") => "Gravação pausada",
+                            Some("fault") => "Falha de captura",
+                            _ if status.recording_active => "Aguardando jogo",
+                            _ => "Captura desligada",
                         };
                         ui.colored_label(
                             if status.recording_active {
@@ -765,7 +782,7 @@ impl eframe::App for IzanagiUiApp {
                                     split_action,
                                     out_path,
                                     None,
-                                    true,
+                                    false,
                                 );
                                 self.refresh_status();
                                 self.refresh_exports_list();
@@ -778,7 +795,7 @@ impl eframe::App for IzanagiUiApp {
                                 let _ = self.export_ctrl.confirm_active_plan(
                                     &mut disp,
                                     &mut self.lifecycle,
-                                    true,
+                                    false,
                                 );
                                 self.refresh_status();
                                 self.refresh_exports_list();
@@ -908,7 +925,24 @@ pub fn run_ui(config: UiLaunchConfig) -> Result<(), String> {
     eframe::run_native(
         "Izanagi",
         options,
-        Box::new(move |_cc| Ok(Box::new(IzanagiUiApp::new(config)))),
+        Box::new(move |cc| {
+            #[cfg(windows)]
+            if config.daemon_pid != 0 {
+                use windows::Win32::{Foundation::CloseHandle, System::Threading::*};
+                let parent = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, config.daemon_pid) }?;
+                let context = cc.egui_ctx.clone();
+                let raw = parent.0 as usize;
+                std::thread::spawn(move || {
+                    let parent = windows::Win32::Foundation::HANDLE(raw as _);
+                    unsafe {
+                        let _ = WaitForSingleObject(parent, INFINITE);
+                        let _ = CloseHandle(parent);
+                    }
+                    context.send_viewport_cmd(egui::ViewportCommand::Close);
+                });
+            }
+            Ok(Box::new(IzanagiUiApp::new(config)))
+        }),
     )
     .map_err(|err| format!("falha ao executar interface eframe/wgpu DX12: {err}"))
 }

@@ -495,7 +495,11 @@ impl StoreIndex {
     }
 
     /// Insere ou recupera jogo com cor determinística por `exe_key` e resolução de colisões na paleta.
-    pub fn upsert_game(&mut self, exe_key: &str, display_name: &str) -> Result<GameRecord, StoreError> {
+    pub fn upsert_game(
+        &mut self,
+        exe_key: &str,
+        display_name: &str,
+    ) -> Result<GameRecord, StoreError> {
         let normalized = normalize_exe_key(exe_key);
         if normalized.is_empty() {
             return Err(StoreError::InvalidState(
@@ -550,7 +554,10 @@ impl StoreIndex {
         })
     }
 
-    pub fn create_session(&mut self, params: &NewSessionParams) -> Result<SessionRecord, StoreError> {
+    pub fn create_session(
+        &mut self,
+        params: &NewSessionParams,
+    ) -> Result<SessionRecord, StoreError> {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -756,7 +763,8 @@ impl StoreIndex {
     pub fn prepare_segment(&mut self, params: &PrepareSegmentParams) -> Result<(), StoreError> {
         if params.size_bytes == 0 || params.checksum.len() != 64 {
             return Err(StoreError::InvalidState(
-                "prepare_segment exige size_bytes > 0 e checksum SHA-256 de 64 hex chars".to_string(),
+                "prepare_segment exige size_bytes > 0 e checksum SHA-256 de 64 hex chars"
+                    .to_string(),
             ));
         }
         let trim_json = params.audio_trims.to_json()?;
@@ -923,7 +931,8 @@ impl StoreIndex {
                  ORDER BY start_utc_ms ASC, segment_id ASC
                  LIMIT ?3",
             )?;
-            let rows = stmt.query_map(params![from_utc_ms, to_utc_ms, lim], row_to_segment_tuple)?;
+            let rows =
+                stmt.query_map(params![from_utc_ms, to_utc_ms, lim], row_to_segment_tuple)?;
             for r in rows {
                 out.push(tuple_to_segment_record(r?)?);
             }
@@ -1486,9 +1495,9 @@ impl StoreIndex {
     }
 
     pub fn list_active_pins(&self) -> Result<Vec<(i64, i64)>, StoreError> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT export_id, segment_id FROM export_segments ORDER BY export_id, segment_id")?;
+        let mut stmt = self.conn.prepare(
+            "SELECT export_id, segment_id FROM export_segments ORDER BY export_id, segment_id",
+        )?;
         let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))?;
         let mut out = Vec::new();
         for r in rows {
@@ -1595,7 +1604,9 @@ impl StoreIndex {
 
     /// Remove sessões fechadas/interrompidas que não possuem mais mídia nem reservas ativas (seção 7.3).
     /// Nunca remove sessões em `recording` ou `paused`.
-    pub fn cleanup_empty_closed_sessions(&mut self) -> Result<Vec<SessionCleanupTarget>, StoreError> {
+    pub fn cleanup_empty_closed_sessions(
+        &mut self,
+    ) -> Result<Vec<SessionCleanupTarget>, StoreError> {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -1636,11 +1647,11 @@ impl StoreIndex {
 
     /// Soma todos os bytes geridos no buffer (inits + segmentos inclusive `deleting` + miniaturas).
     pub fn total_managed_bytes(&self) -> Result<u64, StoreError> {
-        let init_sum: i64 = self
-            .conn
-            .query_row("SELECT COALESCE(SUM(init_bytes), 0) FROM sessions", [], |r| {
-                r.get(0)
-            })?;
+        let init_sum: i64 = self.conn.query_row(
+            "SELECT COALESCE(SUM(init_bytes), 0) FROM sessions",
+            [],
+            |r| r.get(0),
+        )?;
         let seg_sum: i64 = self.conn.query_row(
             "SELECT COALESCE(SUM(size_bytes), 0) FROM segments WHERE state IN ('writing','ready','deleting')",
             [],
@@ -1664,6 +1675,35 @@ impl StoreIndex {
             [],
             |r| r.get(0),
         )?)
+    }
+
+    pub(crate) fn awaiting_tails(&self) -> Result<Vec<i64>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT export_id FROM exports WHERE state='awaiting_tail' ORDER BY export_id",
+        )?;
+        let ids = stmt
+            .query_map([], |r| r.get(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(ids)
+    }
+
+    pub(crate) fn next_queued(&self) -> Result<Option<i64>, StoreError> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT export_id FROM exports WHERE state='queued' ORDER BY export_id LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    pub(crate) fn remux_progress(&self, id: i64, bytes: u64) -> Result<(), StoreError> {
+        self.conn.execute(
+            "UPDATE exports SET local_size_bytes=?1 WHERE export_id=?2 AND state='remuxing'",
+            params![bytes as i64, id],
+        )?;
+        Ok(())
     }
 
     pub fn count_exports(&self) -> Result<i64, StoreError> {
@@ -1738,7 +1778,16 @@ impl StoreIndex {
         let fetch_limit = (effective_limit + 1) as i64;
         let mut items = Vec::with_capacity(effective_limit + 1);
 
-        let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<(SegmentTuple, i64, String, String, i64, String, i64, i64)> {
+        let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<(
+            SegmentTuple,
+            i64,
+            String,
+            String,
+            i64,
+            String,
+            i64,
+            i64,
+        )> {
             Ok((
                 (
                     r.get(0)?,
@@ -1784,7 +1833,13 @@ impl StoreIndex {
                  LIMIT ?5",
             )?;
             let rows = stmt.query_map(
-                params![from_utc_ms, to_utc_ms, c.start_utc_ms, c.segment_id, fetch_limit],
+                params![
+                    from_utc_ms,
+                    to_utc_ms,
+                    c.start_utc_ms,
+                    c.segment_id,
+                    fetch_limit
+                ],
                 map_row,
             )?;
             for row in rows {
@@ -1981,7 +2036,10 @@ impl StoreIndex {
     }
 
     /// Lista jobs de exportação recentes (fila ativa + histórico) para exibição na UI.
-    pub fn list_recent_exports(&self, limit: usize) -> Result<Vec<ExportOutcomeRecord>, StoreError> {
+    pub fn list_recent_exports(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<ExportOutcomeRecord>, StoreError> {
         let lim = limit.clamp(1, 200) as i64;
         let mut stmt = self.conn.prepare(
             "SELECT export_id FROM exports ORDER BY created_utc_ms DESC, export_id DESC LIMIT ?1",

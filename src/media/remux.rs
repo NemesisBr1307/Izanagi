@@ -1,10 +1,10 @@
 use crate::daemon::actor::BreakReason;
 use crate::daemon::clock::{AUDIO_TIMESCALE_HZ, VIDEO_TIMESCALE_HZ};
 use crate::media::{
-    parse_and_verify_fragment_m4s, pts_90k_to_48k, pts_90k_to_ms, sha256_hex, validate_init_segment,
-    wrap_box_32, AudioTrimMap, FragmentPrivateMetadata, MediaError, TrackAudioTrim,
-    TRACK_ID_DISCORD_AUDIO, TRACK_ID_GAME_AUDIO, TRACK_ID_MIC_AUDIO, TRACK_ID_MIX_AUDIO,
-    TRACK_ID_VIDEO,
+    parse_and_verify_fragment_m4s, pts_90k_to_48k, pts_90k_to_ms, sha256_hex,
+    validate_init_segment, wrap_box_32, AudioTrimMap, FragmentPrivateMetadata, MediaError,
+    TrackAudioTrim, TRACK_ID_DISCORD_AUDIO, TRACK_ID_GAME_AUDIO, TRACK_ID_MIC_AUDIO,
+    TRACK_ID_MIX_AUDIO, TRACK_ID_VIDEO,
 };
 use crate::store::index::{ExportMode, SegmentRecord};
 use crate::store::writer::ManagedBufferRoot;
@@ -65,7 +65,10 @@ impl std::fmt::Display for RemuxError {
             }
             Self::Cancelled => write!(f, "exportação cancelada pelo usuário"),
             Self::OutputAlreadyExists(p) => {
-                write!(f, "arquivo de saída já existe e sobrescrita é proibida: {p}")
+                write!(
+                    f,
+                    "arquivo de saída já existe e sobrescrita é proibida: {p}"
+                )
             }
             Self::Overflow => write!(f, "overflow aritmético ao calcular layout MP4 64-bit"),
         }
@@ -269,20 +272,14 @@ pub fn compute_co64_and_mdat_layout(
     moov_len: u64,
     chunk_sizes: &[u64],
 ) -> Result<MdatLayout64, RemuxError> {
-    let mdat_offset = ftyp_len
-        .checked_add(moov_len)
-        .ok_or(RemuxError::Overflow)?;
+    let mdat_offset = ftyp_len.checked_add(moov_len).ok_or(RemuxError::Overflow)?;
     let mut payload_total: u64 = 0;
     for &sz in chunk_sizes {
-        payload_total = payload_total
-            .checked_add(sz)
-            .ok_or(RemuxError::Overflow)?;
+        payload_total = payload_total.checked_add(sz).ok_or(RemuxError::Overflow)?;
     }
 
-    let uses_largesize = payload_total
-        .checked_add(8)
-        .ok_or(RemuxError::Overflow)?
-        > u64::from(u32::MAX);
+    let uses_largesize =
+        payload_total.checked_add(8).ok_or(RemuxError::Overflow)? > u64::from(u32::MAX);
     let mdat_header_len: u64 = if uses_largesize { 16 } else { 8 };
     let mdat_total_size = mdat_header_len
         .checked_add(payload_total)
@@ -392,8 +389,8 @@ pub fn parse_init_track_descriptors(
             break;
         }
     }
-    let moov_body = moov_body
-        .ok_or_else(|| MediaError::InvalidBox("init.mp4 sem caixa moov".to_string()))?;
+    let moov_body =
+        moov_body.ok_or_else(|| MediaError::InvalidBox("init.mp4 sem caixa moov".to_string()))?;
 
     let mut descriptors = BTreeMap::new();
     let mut pos = 0usize;
@@ -716,6 +713,15 @@ pub fn execute_remux_plan(
     output_path: &Path,
     cancel_flag: Option<&AtomicBool>,
 ) -> Result<RemuxOutputReport, RemuxError> {
+    execute_with_progress(plan, output_path, cancel_flag, &mut |_| {})
+}
+
+pub(crate) fn execute_with_progress(
+    plan: &PreparedRemuxPlan,
+    output_path: &Path,
+    cancel_flag: Option<&AtomicBool>,
+    progress: &mut dyn FnMut(usize),
+) -> Result<RemuxOutputReport, RemuxError> {
     let init_bytes = fs::read(&plan.init_path)?;
     let init_tracks = parse_init_track_descriptors(&init_bytes)?;
 
@@ -729,6 +735,7 @@ pub fn execute_remux_plan(
                 plan.summary.mode,
                 output_path,
                 cancel_flag,
+                progress,
             )?;
             files.push(artifact);
         }
@@ -741,6 +748,7 @@ pub fn execute_remux_plan(
                     plan.summary.mode,
                     output_path,
                     cancel_flag,
+                    progress,
                 )?;
                 files.push(artifact);
             } else {
@@ -760,6 +768,7 @@ pub fn execute_remux_plan(
                         plan.summary.mode,
                         &part_path,
                         cancel_flag,
+                        progress,
                     )?;
                     files.push(artifact);
                 }
@@ -826,6 +835,7 @@ fn write_single_fast_start_mp4(
     mode: ExportMode,
     output_path: &Path,
     cancel_flag: Option<&AtomicBool>,
+    progress: &mut dyn FnMut(usize),
 ) -> Result<ExportedMp4Artifact, RemuxError> {
     if is_cancelled(cancel_flag) {
         return Err(RemuxError::Cancelled);
@@ -871,7 +881,8 @@ fn write_single_fast_start_mp4(
         if desc.is_video {
             for r in runs {
                 let run_dur_90k = r.video_end_90k.saturating_sub(r.video_start_90k);
-                let run_media_dur: u64 = r.video_samples.iter().map(|s| u64::from(s.duration)).sum();
+                let run_media_dur: u64 =
+                    r.video_samples.iter().map(|s| u64::from(s.duration)).sum();
                 if run_dur_90k > 0 && run_media_dur > 0 {
                     edits.push(ElstEntryV1 {
                         segment_duration: run_dur_90k,
@@ -1078,6 +1089,7 @@ fn write_single_fast_start_mp4(
                     src_file.read_exact(&mut copy_buf[..take])?;
                     writer.write_all(&copy_buf[..take])?;
                     hasher.update(&copy_buf[..take]);
+                    progress(take);
                     remaining -= take;
                 }
             }
@@ -1196,14 +1208,16 @@ pub fn inspect_exported_mp4_bytes(bytes: &[u8]) -> Result<InspectedExportedMp4, 
         let header = Header::read_from(&mut cursor)
             .map_err(|e| MediaError::Mp4Atom(format!("Header em MP4 exportado: {e}")))?;
         let header_len = cursor.position() as usize;
-        let body_len = header
-            .size
-            .ok_or_else(|| MediaError::InvalidBox("caixa sem tamanho em MP4 exportado".to_string()))?;
+        let body_len = header.size.ok_or_else(|| {
+            MediaError::InvalidBox("caixa sem tamanho em MP4 exportado".to_string())
+        })?;
         let box_len = header_len
             .checked_add(body_len)
             .ok_or(RemuxError::Overflow)?;
         if offset + box_len > bytes.len() {
-            return Err(MediaError::InvalidBox("caixa truncada em MP4 exportado".to_string()).into());
+            return Err(
+                MediaError::InvalidBox("caixa truncada em MP4 exportado".to_string()).into(),
+            );
         }
 
         let tag = u32::from(header.kind).to_be_bytes();
@@ -1308,10 +1322,10 @@ fn validate_exported_mp4_file(path: &Path, mode: ExportMode) -> Result<(), Remux
         } else if size32 >= 8 {
             (8u64, u64::from(size32))
         } else {
-            return Err(
-                MediaError::InvalidBox("tamanho de caixa inválido em MP4 exportado".to_string())
-                    .into(),
-            );
+            return Err(MediaError::InvalidBox(
+                "tamanho de caixa inválido em MP4 exportado".to_string(),
+            )
+            .into());
         };
 
         let box_end = pos.checked_add(box_size).ok_or(RemuxError::Overflow)?;
@@ -1500,7 +1514,8 @@ fn inspect_exported_trak(
                                         for i in 0..count {
                                             let off = 12 + i * 4;
                                             if off + 4 <= sbody.len() {
-                                                sample_sizes.push(read_u32_be(&sbody[off..off + 4]));
+                                                sample_sizes
+                                                    .push(read_u32_be(&sbody[off..off + 4]));
                                             }
                                         }
                                     }
@@ -1688,11 +1703,7 @@ fn build_export_moov(
     wrap_box_32(b"moov", &moov_body)
 }
 
-fn build_mvhd_v1(
-    timescale: u32,
-    duration: u64,
-    next_track_id: u32,
-) -> Result<Vec<u8>, MediaError> {
+fn build_mvhd_v1(timescale: u32, duration: u64, next_track_id: u32) -> Result<Vec<u8>, MediaError> {
     let mut body = Vec::with_capacity(112);
     body.extend_from_slice(&[0x01, 0x00, 0x00, 0x00]); // FullBox v1 (64-bit)
     body.extend_from_slice(&0u64.to_be_bytes()); // creation_time
@@ -1875,7 +1886,13 @@ fn build_export_stbl(
             .samples
             .iter()
             .enumerate()
-            .filter_map(|(i, s)| if s.is_sync { Some((i + 1) as u32) } else { None })
+            .filter_map(|(i, s)| {
+                if s.is_sync {
+                    Some((i + 1) as u32)
+                } else {
+                    None
+                }
+            })
             .collect();
         let mut stss_body = Vec::with_capacity(8 + sync_indices.len() * 4);
         stss_body.extend_from_slice(&[0u8; 4]);
@@ -1982,7 +1999,8 @@ fn parse_traf_samples(
             let mut cur = 8usize;
 
             let data_offset = if (flags & 0x000001) != 0 {
-                let off = i32::from_be_bytes([body[cur], body[cur + 1], body[cur + 2], body[cur + 3]]);
+                let off =
+                    i32::from_be_bytes([body[cur], body[cur + 1], body[cur + 2], body[cur + 3]]);
                 cur += 4;
                 off
             } else {
@@ -2026,10 +2044,10 @@ fn parse_traf_samples(
                     cur += 4;
                     sz
                 } else {
-                    return Err(
-                        MediaError::InvalidFragment("trun sem sample_size explícito".to_string())
-                            .into(),
-                    );
+                    return Err(MediaError::InvalidFragment(
+                        "trun sem sample_size explícito".to_string(),
+                    )
+                    .into());
                 };
                 let sflags = if has_flags {
                     let f = read_u32_be(&body[cur..cur + 4]);
@@ -2048,9 +2066,10 @@ fn parse_traf_samples(
                     .checked_add(u64::from(size))
                     .ok_or(RemuxError::Overflow)?;
                 if end_off > (mdat_data_end as u64) {
-                    return Err(
-                        MediaError::InvalidFragment("amostra trun excede mdat".to_string()).into(),
-                    );
+                    return Err(MediaError::InvalidFragment(
+                        "amostra trun excede mdat".to_string(),
+                    )
+                    .into());
                 }
 
                 let is_sync = (sflags & 0x0001_0000) == 0 && (sflags & 0x0200_0000) != 0;
@@ -2160,13 +2179,17 @@ fn parse_init_trak_descriptor(trak_body: &[u8]) -> Result<InitTrackDescriptor, R
 
 fn read_child_box(data: &[u8], pos: usize) -> Result<([u8; 4], &[u8], usize), MediaError> {
     if pos + 8 > data.len() {
-        return Err(MediaError::InvalidBox("cabeçalho BMFF truncado".to_string()));
+        return Err(MediaError::InvalidBox(
+            "cabeçalho BMFF truncado".to_string(),
+        ));
     }
     let size32 = read_u32_be(&data[pos..pos + 4]);
     let tag = [data[pos + 4], data[pos + 5], data[pos + 6], data[pos + 7]];
     let (header_len, total_len) = if size32 == 1 {
         if pos + 16 > data.len() {
-            return Err(MediaError::InvalidBox("largesize BMFF truncado".to_string()));
+            return Err(MediaError::InvalidBox(
+                "largesize BMFF truncado".to_string(),
+            ));
         }
         let size64 = read_u64_be(&data[pos + 8..pos + 16]);
         let total = usize::try_from(size64).map_err(|_| MediaError::Overflow)?;
@@ -2175,9 +2198,15 @@ fn read_child_box(data: &[u8], pos: usize) -> Result<([u8; 4], &[u8], usize), Me
         (8usize, size32 as usize)
     };
     if total_len < header_len || pos + total_len > data.len() {
-        return Err(MediaError::InvalidBox("tamanho de caixa filha inválido".to_string()));
+        return Err(MediaError::InvalidBox(
+            "tamanho de caixa filha inválido".to_string(),
+        ));
     }
-    Ok((tag, &data[pos + header_len..pos + total_len], pos + total_len))
+    Ok((
+        tag,
+        &data[pos + header_len..pos + total_len],
+        pos + total_len,
+    ))
 }
 
 fn read_u32_be(b: &[u8]) -> u32 {
@@ -2237,17 +2266,7 @@ fn is_cancelled(flag: Option<&AtomicBool>) -> bool {
 }
 
 fn write_unity_matrix(buf: &mut Vec<u8>) {
-    for val in [
-        0x0001_0000u32,
-        0,
-        0,
-        0,
-        0x0001_0000,
-        0,
-        0,
-        0,
-        0x4000_0000,
-    ] {
+    for val in [0x0001_0000u32, 0, 0, 0, 0x0001_0000, 0, 0, 0, 0x4000_0000] {
         buf.extend_from_slice(&val.to_be_bytes());
     }
 }

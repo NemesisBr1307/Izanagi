@@ -12,7 +12,7 @@ use std::time::Duration;
 
 fn print_usage() {
     eprintln!(
-        "{} v{} (protocolo v{})\nUso:\n  izanagi [--probe]\n  izanagi --daemon [--pipe <nome>] [--token <hex>] [--db <caminho>]\n  izanagi --ui [--pipe <nome>] [--token <hex>] [--daemon-pid <pid>]\n  izanagi --open-ui --pipe <nome> --token <hex> [--daemon-pid <pid>]\n  izanagi --version\n  izanagi --help",
+        "{} v{} (protocolo v{})\nUso:\n  izanagi [--daemon] [--pipe <nome>] [--db <caminho>]\n  izanagi --ui [--pipe <nome>]\n  izanagi --probe | --version | --help",
         izanagi::APP_NAME,
         env!("CARGO_PKG_VERSION"),
         izanagi::PROTOCOL_VERSION
@@ -20,16 +20,14 @@ fn print_usage() {
 }
 
 fn parse_flag_value(args: &[String], flag: &str) -> Option<String> {
-    args.windows(2)
-        .find(|w| w[0] == flag)
-        .map(|w| w[1].clone())
+    args.windows(2).find(|w| w[0] == flag).map(|w| w[1].clone())
 }
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
 
     if args.is_empty() {
-        return run_probe();
+        return run_daemon_cli(&[]);
     }
 
     match args[0].as_str() {
@@ -53,9 +51,9 @@ fn main() -> ExitCode {
 }
 
 fn run_daemon_cli(args: &[String]) -> ExitCode {
-    let token = match parse_flag_value(args, "--token") {
+    let token = match read_capability(args) {
         Some(t) if !t.is_empty() => t,
-        _ => match izanagi::generate_request_key_hex() {
+        _ => match new_capability() {
             Ok(t) => t,
             Err(err) => {
                 eprintln!("Falha ao gerar token IPC via BCryptGenRandom: {err}");
@@ -65,6 +63,7 @@ fn run_daemon_cli(args: &[String]) -> ExitCode {
     };
 
     let mut cfg = DaemonRunConfig::default_with_token(token);
+    cfg.bind_ui_pid = !args.iter().any(|arg| arg == "--auth-stdin");
     if let Some(pipe) = parse_flag_value(args, "--pipe") {
         cfg.pipe_name = pipe;
     }
@@ -81,9 +80,17 @@ fn run_daemon_cli(args: &[String]) -> ExitCode {
     }
 }
 
+fn new_capability() -> Result<String, izanagi::CaptureError> {
+    let mut bytes = [0u8; 32];
+    izanagi::fill_secure_random(&mut bytes)?;
+    Ok(izanagi::media::bytes_to_hex(&bytes))
+}
+
 fn run_ui_cli(args: &[String]) -> ExitCode {
     let pipe_name = parse_flag_value(args, "--pipe").unwrap_or_else(default_pipe_name);
-    let auth_token = parse_flag_value(args, "--token").unwrap_or_default();
+    let Some(auth_token) = read_capability(args) else {
+        return run_open_ui_cli(args);
+    };
     let daemon_pid = parse_flag_value(args, "--daemon-pid")
         .and_then(|v| v.parse::<u32>().ok())
         .unwrap_or(0);
@@ -104,21 +111,43 @@ fn run_ui_cli(args: &[String]) -> ExitCode {
     }
 }
 
+fn read_capability(args: &[String]) -> Option<String> {
+    use std::io::Read;
+    let mut token = String::new();
+    if args.iter().any(|s| s == "--auth-stdin") {
+        std::io::stdin().take(257).read_to_string(&mut token).ok()?;
+    } else {
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::FromRawHandle;
+            let raw = parse_flag_value(args, "--auth-handle")?
+                .parse::<usize>()
+                .ok()?;
+            if raw == 0 || raw == usize::MAX {
+                return None;
+            }
+            let pipe = unsafe { std::io::PipeReader::from_raw_handle(raw as _) };
+            pipe.take(257).read_to_string(&mut token).ok()?;
+        }
+    }
+    (!token.is_empty() && token.len() <= 256).then_some(token)
+}
+
 fn run_open_ui_cli(args: &[String]) -> ExitCode {
     let pipe_name = parse_flag_value(args, "--pipe").unwrap_or_else(default_pipe_name);
-    let Some(auth_token) = parse_flag_value(args, "--token") else {
-        eprintln!("--open-ui exige --token <hex>");
-        return ExitCode::FAILURE;
-    };
+    let auth_token = String::new();
 
-    let mut client =
-        match NamedPipeClient::connect_and_authenticate(&pipe_name, &auth_token, Duration::from_secs(2)) {
-            Ok(c) => c,
-            Err(err) => {
-                eprintln!("Falha ao conectar no daemon via Named Pipe: {err}");
-                return ExitCode::FAILURE;
-            }
-        };
+    let mut client = match NamedPipeClient::connect_and_authenticate(
+        &pipe_name,
+        &auth_token,
+        Duration::from_secs(2),
+    ) {
+        Ok(c) => c,
+        Err(err) => {
+            eprintln!("Falha ao conectar no daemon via Named Pipe: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
 
     let daemon_pid = parse_flag_value(args, "--daemon-pid")
         .and_then(|v| v.parse::<u32>().ok())

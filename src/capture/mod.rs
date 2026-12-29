@@ -95,7 +95,7 @@ mod win_probe {
     use std::mem::{align_of, size_of};
     use std::ptr::null_mut;
     use std::time::Duration;
-    use windows::core::{implement, Interface, IUnknown, GUID, HRESULT, PWSTR};
+    use windows::core::{implement, IUnknown, Interface, GUID, HRESULT, PWSTR};
     use windows::Graphics::Capture::{Direct3D11CaptureFramePool, GraphicsCaptureSession};
     use windows::Win32::Foundation::{HMODULE, RPC_E_CHANGED_MODE};
     use windows::Win32::Graphics::Direct3D::{
@@ -118,17 +118,19 @@ mod win_probe {
         VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK,
     };
     use windows::Win32::Media::MediaFoundation::{
-        ICodecAPI, IMFActivate, IMFDXGIDeviceManager, IMFSample, IMFTransform,
-        MFCreateDXGIDeviceManager, MFCreateDXGISurfaceBuffer, MFShutdown, MFStartup, MFTEnumEx,
         CODECAPI_AVEncCommonMeanBitRate, CODECAPI_AVEncCommonRateControlMode,
         CODECAPI_AVEncMPVDefaultBPictureCount, CODECAPI_AVEncMPVGOPSize,
-        CODECAPI_AVEncVideoForceKeyFrame, MFAudioFormat_AAC, MFMediaType_Audio, MFMediaType_Video,
-        MFSTARTUP_NOSOCKET, MFT_CATEGORY_AUDIO_ENCODER, MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG,
+        CODECAPI_AVEncVideoForceKeyFrame, ICodecAPI, IMFActivate, IMFDXGIDeviceManager, IMFSample,
+        IMFTransform, MFAudioFormat_AAC, MFCreateDXGIDeviceManager, MFCreateDXGISurfaceBuffer,
+        MFMediaType_Audio, MFMediaType_Video, MFShutdown, MFStartup, MFTEnumEx,
+        MFT_FRIENDLY_NAME_Attribute, MFVideoFormat_H264, MFVideoFormat_NV12, MFSTARTUP_NOSOCKET,
+        MFT_CATEGORY_AUDIO_ENCODER, MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG,
         MFT_ENUM_FLAG_ASYNCMFT, MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER,
-        MFT_ENUM_FLAG_SYNCMFT, MFT_FRIENDLY_NAME_Attribute, MFT_REGISTER_TYPE_INFO,
-        MFVideoFormat_H264, MFVideoFormat_NV12, MF_TRANSFORM_ASYNC_UNLOCK, MF_VERSION,
+        MFT_ENUM_FLAG_SYNCMFT, MFT_REGISTER_TYPE_INFO, MF_TRANSFORM_ASYNC_UNLOCK, MF_VERSION,
     };
-    use windows::Win32::Security::Cryptography::{BCryptGenRandom, BCRYPT_USE_SYSTEM_PREFERRED_RNG};
+    use windows::Win32::Security::Cryptography::{
+        BCryptGenRandom, BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+    };
     use windows::Win32::System::Com::{
         CoInitializeEx, CoTaskMemFree, CoUninitialize, IAgileObject, IAgileObject_Impl, BLOB,
         COINIT_MULTITHREADED,
@@ -424,7 +426,15 @@ mod win_probe {
     }
 
     fn probe_wgc() -> CapabilityProbeStatus {
-        match GraphicsCaptureSession::IsSupported() {
+        // A fábrica não pode sobreviver à desmontagem do apartamento entre sondagens.
+        match windows::core::factory::<
+            GraphicsCaptureSession,
+            windows::Graphics::Capture::IGraphicsCaptureSessionStatics,
+        >()
+        .and_then(|factory| unsafe {
+            let mut supported = false;
+            (factory.vtable().IsSupported)(factory.as_raw(), &mut supported).map(|| supported)
+        }) {
             Ok(true) => CapabilityProbeStatus::Available,
             Ok(false) => CapabilityProbeStatus::Unavailable {
                 reason: "GraphicsCaptureSession::IsSupported retornou false.".to_string(),

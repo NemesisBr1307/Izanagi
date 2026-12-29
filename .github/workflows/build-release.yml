@@ -1,0 +1,52 @@
+name: Build portátil Windows
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_hw_tests:
+        description: Executar testes de hardware em sessão interativa preparada
+        type: boolean
+        default: false
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    runs-on: [self-hosted, windows]
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: powershell
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Auditar dependências padrão
+        run: |
+          $tree = cargo tree --target x86_64-pc-windows-msvc --prefix none
+          if ($LASTEXITCODE -ne 0) { throw 'cargo tree falhou' }
+          if ($tree -match '^(tokio|reqwest)\s+v') { throw 'Dependencia fora da fronteira offline' }
+      - name: Homologação em hardware
+        if: ${{ inputs.run_hw_tests }}
+        run: cargo test --workspace --target x86_64-pc-windows-msvc -- --ignored --test-threads=1
+      - name: Compilar release
+        run: cargo build --release --target x86_64-pc-windows-msvc
+      - name: Montar pacote
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Path portable
+          Copy-Item -LiteralPath target/x86_64-pc-windows-msvc/release/izanagi.exe, README.md -Destination portable
+          $lines = foreach ($name in 'izanagi.exe','README.md') {
+            $hash = (Get-FileHash -LiteralPath (Join-Path portable $name) -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $name"
+          }
+          Set-Content -Path portable/SHA256SUMS.txt -Value $lines -Encoding ascii
+      - uses: actions/upload-artifact@v4
+        with:
+          name: izanagi-windows-x64-${{ github.sha }}
+          path: portable/
+          if-no-files-found: error
+          retention-days: 7

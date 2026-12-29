@@ -422,11 +422,9 @@ impl DaemonActor {
             DaemonEvent::SystemResumed => {
                 self.system_suspended = false;
             }
-            DaemonEvent::SourceLost => self.pause_active_if_recording(
-                PauseReason::SourceLost,
-                false,
-                &mut effects,
-            ),
+            DaemonEvent::SourceLost => {
+                self.pause_active_if_recording(PauseReason::SourceLost, false, &mut effects)
+            }
             DaemonEvent::MediaFault {
                 kind,
                 media_config_changed,
@@ -466,7 +464,12 @@ impl DaemonActor {
             DaemonEvent::SaveLastRequested {
                 duration_ms,
                 request_key,
-            } => self.handle_save_last_requested(duration_ms, request_key, &mut effects),
+            } => self.handle_save_last_requested(
+                duration_ms,
+                request_key,
+                self.clock.now_qpc(),
+                &mut effects,
+            ),
         }
 
         let new_label = self.state.label();
@@ -487,10 +490,11 @@ impl DaemonActor {
         }
     }
 
-    fn handle_save_last_requested(
+    pub(crate) fn handle_save_last_requested(
         &self,
         duration_ms: u64,
         request_key: String,
+        click_qpc: i64,
         effects: &mut Vec<ActorEffect>,
     ) {
         if duration_ms == 0 || request_key.trim().is_empty() {
@@ -498,11 +502,7 @@ impl DaemonActor {
         }
         match &self.state {
             DaemonState::Recording(active) => {
-                let t_click_100ns = active
-                    .clock
-                    .relative_100ns(self.clock.now_qpc())
-                    .unwrap_or(0)
-                    .max(0);
+                let t_click_100ns = active.clock.relative_100ns(click_qpc).unwrap_or(0).max(0);
                 let out_ms = (hns_to_ms_floor(t_click_100ns).max(1)) as u64;
                 let in_ms = out_ms.saturating_sub(duration_ms);
                 effects.push(ActorEffect::ReserveSaveLast {
@@ -518,7 +518,11 @@ impl DaemonActor {
                 });
             }
             DaemonState::Paused(paused) => {
-                let t_click_100ns = paused.paused_at_100ns.max(0);
+                let t_click_100ns = paused
+                    .clock
+                    .relative_100ns_from_absolute_hns(paused.paused_at_100ns)
+                    .unwrap_or(0)
+                    .max(0);
                 let out_ms = (hns_to_ms_floor(t_click_100ns).max(1)) as u64;
                 let in_ms = out_ms.saturating_sub(duration_ms);
                 effects.push(ActorEffect::ReserveSaveLast {
@@ -715,9 +719,15 @@ impl DaemonActor {
         // 1. Se o processo monitorado morreu, encerrar a sessão imediatamente.
         if !tracked_process_alive {
             if let Some((pid, created)) = match &self.state {
-                DaemonState::Recording(s) => Some((s.runtime.pid, s.runtime.process_creation_time_100ns)),
-                DaemonState::Paused(s) => Some((s.runtime.pid, s.runtime.process_creation_time_100ns)),
-                DaemonState::Candidate(c) => Some((c.runtime.pid, c.runtime.process_creation_time_100ns)),
+                DaemonState::Recording(s) => {
+                    Some((s.runtime.pid, s.runtime.process_creation_time_100ns))
+                }
+                DaemonState::Paused(s) => {
+                    Some((s.runtime.pid, s.runtime.process_creation_time_100ns))
+                }
+                DaemonState::Candidate(c) => {
+                    Some((c.runtime.pid, c.runtime.process_creation_time_100ns))
+                }
                 _ => None,
             } {
                 self.handle_process_exited(pid, created, effects);
@@ -1163,11 +1173,15 @@ impl DaemonActor {
     ) {
         let recycled_target = match &self.state {
             DaemonState::Recording(active) if incoming.is_recycled_pid_of(&active.runtime) => {
-                Some((active.runtime.pid, active.runtime.process_creation_time_100ns))
+                Some((
+                    active.runtime.pid,
+                    active.runtime.process_creation_time_100ns,
+                ))
             }
-            DaemonState::Paused(paused) if incoming.is_recycled_pid_of(&paused.runtime) => {
-                Some((paused.runtime.pid, paused.runtime.process_creation_time_100ns))
-            }
+            DaemonState::Paused(paused) if incoming.is_recycled_pid_of(&paused.runtime) => Some((
+                paused.runtime.pid,
+                paused.runtime.process_creation_time_100ns,
+            )),
             DaemonState::Candidate(cand) if incoming.is_recycled_pid_of(&cand.runtime) => {
                 Some((cand.runtime.pid, cand.runtime.process_creation_time_100ns))
             }

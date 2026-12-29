@@ -3,9 +3,9 @@ use crate::daemon::clock::{Clock, SystemClock};
 use crate::daemon::config::{AppConfig, ConfigPatch};
 use crate::daemon::shortcuts::ShortcutBinding;
 use crate::media::{
-    execute_remux_plan, hex_to_32_bytes, parse_and_verify_fragment_m4s, plan_remux_selection,
-    AudioFragmentSegmenter, AudioTrimMap, MultiRunStrategy, RemuxError, RemuxOutputReport,
-    RemuxSourceFragment, VideoFragmentAssembler,
+    hex_to_32_bytes, parse_and_verify_fragment_m4s, plan_remux_selection, AudioFragmentSegmenter,
+    AudioTrimMap, MultiRunStrategy, RemuxError, RemuxOutputReport, RemuxSourceFragment,
+    VideoFragmentAssembler,
 };
 use crate::store::index::{
     CreateExportPlanParams, CreateSaveLastParams, ExportDbState, ExportMode, ExportOutcomeRecord,
@@ -424,6 +424,7 @@ impl IpcResponse {
 #[derive(Debug, Clone)]
 pub struct IpcSessionState {
     authenticated: bool,
+    launcher: bool,
     client_pid: u32,
 }
 
@@ -431,6 +432,7 @@ impl IpcSessionState {
     pub fn new(client_pid: u32) -> Self {
         Self {
             authenticated: false,
+            launcher: false,
             client_pid,
         }
     }
@@ -446,8 +448,12 @@ impl IpcSessionState {
 
 /// Codifica uma mensagem JSON com prefixo little-endian de 4 bytes validando o limite máximo.
 pub fn encode_frame<T: Serialize>(value: &T) -> Result<Vec<u8>, IpcError> {
-    let payload = serde_json::to_vec(value)
-        .map_err(|e| IpcError::new(IpcErrorCode::Internal, format!("erro ao serializar IPC: {e}")))?;
+    let payload = serde_json::to_vec(value).map_err(|e| {
+        IpcError::new(
+            IpcErrorCode::Internal,
+            format!("erro ao serializar IPC: {e}"),
+        )
+    })?;
     if payload.len() > MAX_IPC_FRAME_BYTES {
         return Err(IpcError::new(
             IpcErrorCode::InvalidRequest,
@@ -496,6 +502,10 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 }
 
 struct RouterInner {
+    pending_saves: std::collections::VecDeque<(u32, i64)>,
+    running: Option<(i64, Arc<AtomicBool>)>,
+    config_file: Option<std::path::PathBuf>,
+    ui_pid: Option<u32>,
     store: Option<StoreIndex>,
     managed_root: Option<ManagedBufferRoot>,
     plans: MonotonicPlanRegistry,
@@ -535,6 +545,10 @@ impl IpcRouter {
             daemon_pid: std::process::id(),
             allow_exit,
             inner: Mutex::new(RouterInner {
+                pending_saves: Default::default(),
+                running: None,
+                config_file: None,
+                ui_pid: None,
                 store,
                 managed_root: None,
                 plans: MonotonicPlanRegistry::new(Arc::clone(&clock)),
@@ -628,6 +642,10 @@ impl IpcRouter {
         })
     }
 
+    pub(crate) fn recording_requested(&self) -> bool {
+        self.inner.lock().unwrap().recording_active
+    }
+
     pub fn set_recording_active(&self, active: bool) {
         if let Ok(mut guard) = self.inner.lock() {
             guard.recording_active = active;
@@ -687,9 +705,52 @@ impl IpcRouter {
         }
     }
 
+    pub(crate) fn enable_runtime(&self, path: std::path::PathBuf, bind_pid: bool) {
+        let mut g = self.inner.lock().unwrap();
+        g.config_file = Some(path);
+        g.ui_pid = bind_pid.then_some(0);
+    }
+    pub(crate) fn bind_ui(&self, pid: u32) {
+        self.inner.lock().unwrap().ui_pid = Some(pid);
+    }
+
+    pub(crate) fn controls(&self, revision: u64) -> (bool, Option<AppConfig>, Vec<(u32, i64)>) {
+        let mut g = self.inner.lock().unwrap();
+        (
+            g.recording_active,
+            (g.config.revision != revision).then(|| g.config.clone()),
+            g.pending_saves.drain(..).collect(),
+        )
+    }
+
+    // Reserva sob o mesmo mutex de CancelExport. A cópia usa outra conexão WAL.
+    pub(crate) fn claim_export(&self) -> Result<Option<(i64, Arc<AtomicBool>)>, StoreError> {
+        let mut g = self.inner.lock().unwrap();
+        if g.running.is_none() {
+            if let Some(id) = g.store.as_ref().unwrap().next_queued()? {
+                let flag = Arc::new(AtomicBool::new(false));
+                g.running = Some((id, flag.clone()));
+                return Ok(Some((id, flag)));
+            }
+        }
+        Ok(None)
+    }
+    pub(crate) fn finish_export(&self) {
+        self.inner.lock().unwrap().running = None;
+    }
+    pub(crate) fn stop_export(&self) {
+        if let Some((_, flag)) = &self.inner.lock().unwrap().running {
+            flag.store(true, Ordering::Release);
+        }
+    }
+
     pub fn record_save_last_local(&self, seconds: u32) {
         if let Ok(mut guard) = self.inner.lock() {
             guard.last_save_last_seconds = Some(seconds);
+            let qpc = guard.clock.now_qpc();
+            if guard.pending_saves.len() < 32 {
+                guard.pending_saves.push_back((seconds, qpc));
+            }
         }
     }
 
@@ -736,7 +797,16 @@ impl IpcRouter {
                     ),
                 );
             }
-            if !constant_time_eq(auth_token.as_bytes(), self.auth_token.as_bytes()) {
+            let launcher =
+                auth_token.is_empty() && self.inner.lock().is_ok_and(|g| g.config_file.is_some());
+            let wrong_pid = self.inner.lock().map_or(true, |g| {
+                g.ui_pid
+                    .is_some_and(|pid| pid == 0 || pid != session.client_pid)
+            });
+            if !launcher
+                && (wrong_pid
+                    || !constant_time_eq(auth_token.as_bytes(), self.auth_token.as_bytes()))
+            {
                 return IpcResponse::err(
                     id,
                     IpcError::new(
@@ -745,7 +815,8 @@ impl IpcRouter {
                     ),
                 );
             }
-            session.authenticated = true;
+            session.launcher = launcher;
+            session.authenticated = !launcher;
             return IpcResponse::ok(
                 id,
                 IpcResponsePayload::HelloAck {
@@ -756,7 +827,9 @@ impl IpcRouter {
             );
         }
 
-        if !session.authenticated {
+        if !session.authenticated
+            && !(session.launcher && matches!(envelope.command, IpcCommand::OpenUi { .. }))
+        {
             return IpcResponse::err(
                 id,
                 IpcError::new(
@@ -821,7 +894,7 @@ impl IpcRouter {
                 ),
             },
             IpcCommand::SaveLast { seconds, upload } => {
-                if upload && !cfg!(feature = "drive") {
+                if upload {
                     return IpcResponse::err(
                         id,
                         IpcError::unsupported(
@@ -842,6 +915,10 @@ impl IpcRouter {
                 match self.inner.lock() {
                     Ok(mut guard) => {
                         guard.last_save_last_seconds = Some(seconds);
+                        let qpc = guard.clock.now_qpc();
+                        if guard.pending_saves.len() < 32 {
+                            guard.pending_saves.push_back((seconds, qpc));
+                        }
                         IpcResponse::ok(
                             id,
                             IpcResponsePayload::SaveLastAccepted { seconds, upload },
@@ -900,7 +977,7 @@ impl IpcRouter {
                 request_key,
                 upload,
             } => {
-                if upload && !cfg!(feature = "drive") {
+                if upload {
                     return IpcResponse::err(
                         id,
                         IpcError::unsupported(
@@ -998,10 +1075,9 @@ impl IpcRouter {
                     );
                 };
                 match plans.cancel_plan(index, export_id) {
-                    Ok(deleted) => IpcResponse::ok(
-                        id,
-                        IpcResponsePayload::PlanReleased { export_id, deleted },
-                    ),
+                    Ok(deleted) => {
+                        IpcResponse::ok(id, IpcResponsePayload::PlanReleased { export_id, deleted })
+                    }
                     Err(err) => IpcResponse::err(id, map_store_error(err)),
                 }
             }
@@ -1247,10 +1323,7 @@ impl IpcRouter {
             });
         }
 
-        IpcResponse::ok(
-            id,
-            IpcResponsePayload::PreviewBatch { items, truncated },
-        )
+        IpcResponse::ok(id, IpcResponsePayload::PreviewBatch { items, truncated })
     }
 
     fn handle_list_exports(&self, id: u64, limit: u32) -> IpcResponse {
@@ -1264,10 +1337,7 @@ impl IpcRouter {
             }
         };
         let Some(index) = guard.store.as_ref() else {
-            return IpcResponse::ok(
-                id,
-                IpcResponsePayload::ExportsList { items: Vec::new() },
-            );
+            return IpcResponse::ok(id, IpcResponsePayload::ExportsList { items: Vec::new() });
         };
         let eff_limit = if limit == 0 { 50 } else { limit as usize };
         match index.list_recent_exports(eff_limit) {
@@ -1323,13 +1393,25 @@ impl IpcRouter {
                 )
             }
         };
-        match guard.config.apply_patch(expected_revision, patch) {
-            Ok(_) => IpcResponse::ok(
-                id,
-                IpcResponsePayload::ConfigUpdated {
-                    config: guard.config.clone(),
-                },
-            ),
+        let mut next = guard.config.clone();
+        match next.apply_patch(expected_revision, patch) {
+            Ok(_) => {
+                if let Some(path) = &guard.config_file {
+                    if let Err(e) = next.save_atomic(path) {
+                        return IpcResponse::err(
+                            id,
+                            IpcError::new(IpcErrorCode::Internal, e.to_string()),
+                        );
+                    }
+                }
+                guard.config = next;
+                IpcResponse::ok(
+                    id,
+                    IpcResponsePayload::ConfigUpdated {
+                        config: guard.config.clone(),
+                    },
+                )
+            }
             Err(err) => IpcResponse::err(
                 id,
                 IpcError::new(IpcErrorCode::InvalidRequest, err.to_string()),
@@ -1525,11 +1607,11 @@ impl IpcRouter {
             Err(err) => return IpcResponse::err(id, map_store_error(err)),
         };
 
-        let prepared = match plan_remux_selection(&init_abs, &sources, in_ms, out_ms, mode, strategy)
-        {
-            Ok(p) => p,
-            Err(err) => return IpcResponse::err(id, map_remux_error(err)),
-        };
+        let prepared =
+            match plan_remux_selection(&init_abs, &sources, in_ms, out_ms, mode, strategy) {
+                Ok(p) => p,
+                Err(err) => return IpcResponse::err(id, map_remux_error(err)),
+            };
 
         // Idempotência por `request_key` quando um plano idêntico já existe.
         if let Ok(Some(existing)) = index.find_export_by_request_key(&request_key) {
@@ -1555,6 +1637,12 @@ impl IpcRouter {
             );
         }
 
+        // O identificador opaco conserva a escolha mesmo após recuperação da fila.
+        let plan_id = if strategy == MultiRunStrategy::SplitByRunNo {
+            format!("split-{plan_id}")
+        } else {
+            plan_id
+        };
         let pinned_ids = prepared.summary.pinned_segment_ids.clone();
         let params = CreateExportPlanParams {
             plan_id: plan_id.clone(),
@@ -1604,6 +1692,19 @@ impl IpcRouter {
                 )
             }
         };
+        if let Some((id_running, flag)) = &guard.running {
+            if *id_running == export_id {
+                flag.store(true, Ordering::Release);
+                return IpcResponse::ok(
+                    id,
+                    IpcResponsePayload::ExportCancelled {
+                        export_id,
+                        deleted_planning_row: false,
+                        tail_snapshot_removed: false,
+                    },
+                );
+            }
+        }
         let RouterInner {
             store,
             managed_root,
@@ -1645,7 +1746,7 @@ impl IpcRouter {
         explicit_request_key: Option<String>,
         upload: bool,
     ) -> IpcResponse {
-        if upload && !cfg!(feature = "drive") {
+        if upload {
             return IpcResponse::err(
                 id,
                 IpcError::unsupported(
@@ -1688,6 +1789,15 @@ impl IpcRouter {
                 )
             }
         };
+        if guard.config_file.is_some() {
+            return IpcResponse::err(
+                id,
+                IpcError::new(
+                    IpcErrorCode::InvalidState,
+                    "O worker executa os planos confirmados",
+                ),
+            );
+        }
         let RouterInner {
             store,
             plans,
@@ -1708,7 +1818,8 @@ impl IpcRouter {
         };
         // Seleciona todos os segmentos `ready` que intersectam `[in_ms, out_ms)` mais o último
         // segmento imediatamente anterior ao início caso `in_ms` caia na fronteira de áudio/IDR.
-        let ready_segment_ids = select_ready_segment_ids_for_save_last(&ready_segments, in_ms, out_ms);
+        let ready_segment_ids =
+            select_ready_segment_ids_for_save_last(&ready_segments, in_ms, out_ms);
         let now_utc_ms = clock.now_utc_ms();
 
         let params = CreateSaveLastParams {
@@ -1805,111 +1916,32 @@ impl IpcRouter {
         }
     }
 
-    fn handle_voice(&self, id: u64, action: String) -> IpcResponse {
-        #[cfg(not(feature = "discord-rpc"))]
-        {
-            let _ = action;
-            IpcResponse::err(
-                id,
-                IpcError::unsupported(
-                    "discord-rpc",
-                    "comando Voice indisponível sem a feature `discord-rpc`",
-                ),
-            )
-        }
-        #[cfg(feature = "discord-rpc")]
-        {
-            IpcResponse::ok(
-                id,
-                IpcResponsePayload::OptionalFeatureAccepted {
-                    feature: "discord-rpc".to_string(),
-                    detail: format!("Voice({action}) habilitado na compilação (execução em B11)"),
-                },
-            )
-        }
+    fn handle_voice(&self, id: u64, _action: String) -> IpcResponse {
+        IpcResponse::err(
+            id,
+            IpcError::unsupported("discord-rpc", "Voice indisponível no MVP"),
+        )
     }
-
     fn handle_service_toggle(
         &self,
         id: u64,
         service: OptionalService,
-        connect: bool,
+        _connect: bool,
     ) -> IpcResponse {
-        let verb = if connect { "Connect" } else { "Disconnect" };
-        match service {
-            OptionalService::Discord => {
-                #[cfg(not(feature = "discord-rpc"))]
-                {
-                    IpcResponse::err(
-                        id,
-                        IpcError::unsupported(
-                            "discord-rpc",
-                            format!("comando {verb}(Discord) indisponível sem a feature `discord-rpc`"),
-                        ),
-                    )
-                }
-                #[cfg(feature = "discord-rpc")]
-                {
-                    IpcResponse::ok(
-                        id,
-                        IpcResponsePayload::OptionalFeatureAccepted {
-                            feature: "discord-rpc".to_string(),
-                            detail: format!("{verb}(Discord) habilitado na compilação (execução em B11)"),
-                        },
-                    )
-                }
-            }
-            OptionalService::GoogleDrive => {
-                #[cfg(not(feature = "drive"))]
-                {
-                    IpcResponse::err(
-                        id,
-                        IpcError::unsupported(
-                            "drive",
-                            format!("comando {verb}(GoogleDrive) indisponível sem a feature `drive`"),
-                        ),
-                    )
-                }
-                #[cfg(feature = "drive")]
-                {
-                    IpcResponse::ok(
-                        id,
-                        IpcResponsePayload::OptionalFeatureAccepted {
-                            feature: "drive".to_string(),
-                            detail: format!(
-                                "{verb}(GoogleDrive) habilitado na compilação (execução em B12-B13)"
-                            ),
-                        },
-                    )
-                }
-            }
-        }
+        let name = match service {
+            OptionalService::Discord => "discord-rpc",
+            OptionalService::GoogleDrive => "drive",
+        };
+        IpcResponse::err(
+            id,
+            IpcError::unsupported(name, "Integração indisponível no MVP"),
+        )
     }
-
-    fn handle_retry_upload(&self, id: u64, export_id: i64) -> IpcResponse {
-        #[cfg(not(feature = "drive"))]
-        {
-            let _ = export_id;
-            IpcResponse::err(
-                id,
-                IpcError::unsupported(
-                    "drive",
-                    "comando RetryUpload indisponível sem a feature `drive`",
-                ),
-            )
-        }
-        #[cfg(feature = "drive")]
-        {
-            IpcResponse::ok(
-                id,
-                IpcResponsePayload::OptionalFeatureAccepted {
-                    feature: "drive".to_string(),
-                    detail: format!(
-                        "RetryUpload({export_id}) habilitado na compilação (execução em B12-B13)"
-                    ),
-                },
-            )
-        }
+    fn handle_retry_upload(&self, id: u64, _export_id: i64) -> IpcResponse {
+        IpcResponse::err(
+            id,
+            IpcError::unsupported("drive", "Upload indisponível no MVP"),
+        )
     }
 }
 
@@ -1949,7 +1981,8 @@ pub fn finalize_save_last_with_open_tail(
         video_assembler.snapshot_open_prefix_for_save_last(max_video_pts_90k, now_utc_ms)?;
 
     if let Some(sealed) = sealed_opt {
-        let (audio_tracks, audio_trims) = audio_segmenter.snapshot_tracks_for_video_segment(&sealed);
+        let (audio_tracks, audio_trims) =
+            audio_segmenter.snapshot_tracks_for_video_segment(&sealed);
         let mut tracks = Vec::with_capacity(1 + audio_tracks.len());
         tracks.push(sealed.video_track);
         tracks.extend(audio_tracks);
@@ -1991,7 +2024,12 @@ pub fn finalize_save_last_with_open_tail(
         // 1) Persiste `tail_snapshot_path` ainda em `awaiting_tail` (durável para crash recovery).
         index.set_export_tail_snapshot(export_id, &written.rel_path, now_utc_ms)?;
         // 2) Promove `awaiting_tail -> queued`.
-        index.promote_awaiting_tail_to_queued(export_id, Some(&written.rel_path), &[], now_utc_ms)?;
+        index.promote_awaiting_tail_to_queued(
+            export_id,
+            Some(&written.rel_path),
+            &[],
+            now_utc_ms,
+        )?;
         return Ok(Some(written.rel_path));
     }
 
@@ -2073,8 +2111,8 @@ pub fn execute_queued_export_job(
     let session_id = export.session_id.ok_or_else(|| {
         RemuxError::InvalidRange(format!("export {export_id} sem session_id associado"))
     })?;
-    let mode = ExportMode::from_str(&export.mode)
-        .map_err(|e| RemuxError::InvalidRange(e.to_string()))?;
+    let mode =
+        ExportMode::from_str(&export.mode).map_err(|e| RemuxError::InvalidRange(e.to_string()))?;
 
     index
         .transition_export_state(export_id, ExportDbState::Remuxing, now_utc_ms, None)
@@ -2152,7 +2190,20 @@ pub fn execute_queued_export_job(
             mode,
             strategy,
         )?;
-        execute_remux_plan(&plan, Path::new(&export.local_path), cancel_flag)
+        let mut last = std::time::Instant::now();
+        let mut copied = 0u64;
+        crate::media::remux::execute_with_progress(
+            &plan,
+            Path::new(&export.local_path),
+            cancel_flag,
+            &mut |n| {
+                copied += n as u64;
+                if last.elapsed().as_millis() >= 250 {
+                    let _ = index.remux_progress(export_id, copied);
+                    last = std::time::Instant::now();
+                }
+            },
+        )
     })();
 
     // Limpeza garantida do snapshot temporário de cauda ao atingir qualquer estado terminal.
@@ -2213,7 +2264,7 @@ pub fn execute_queued_export_job(
     }
 }
 
-fn select_ready_segment_ids_for_save_last(
+pub(crate) fn select_ready_segment_ids_for_save_last(
     ready_segments: &[SegmentRecord],
     in_ms: u64,
     out_ms: u64,

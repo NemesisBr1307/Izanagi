@@ -111,8 +111,9 @@ pub fn allow_set_foreground_for_pid(daemon_pid: u32) -> Result<(), PipeError> {
     #[cfg(windows)]
     {
         use windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow;
-        unsafe { AllowSetForegroundWindow(daemon_pid) }
-            .map_err(|err| PipeError::Win32(format!("AllowSetForegroundWindow({daemon_pid}): {err}")))
+        unsafe { AllowSetForegroundWindow(daemon_pid) }.map_err(|err| {
+            PipeError::Win32(format!("AllowSetForegroundWindow({daemon_pid}): {err}"))
+        })
     }
 
     #[cfg(not(windows))]
@@ -144,11 +145,9 @@ mod win {
         TOKEN_USER,
     };
     use windows::Win32::Storage::FileSystem::{
-        CreateFileW, FlushFileBuffers, ReadFile, WriteFile, FILE_FLAGS_AND_ATTRIBUTES,
-        FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, FILE_SHARE_MODE, OPEN_EXISTING,
-        PIPE_ACCESS_DUPLEX,
+        CreateFileW, ReadFile, WriteFile, FILE_FLAGS_AND_ATTRIBUTES, FILE_FLAG_FIRST_PIPE_INSTANCE,
+        FILE_FLAG_OVERLAPPED, FILE_SHARE_MODE, OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
     };
-    use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
     use windows::Win32::System::Pipes::{
         ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, GetNamedPipeClientProcessId,
         WaitNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
@@ -160,6 +159,7 @@ mod win {
         EXTENDED_STARTUPINFO_PRESENT, INFINITE, LPPROC_THREAD_ATTRIBUTE_LIST, PROCESS_INFORMATION,
         PROC_THREAD_ATTRIBUTE_HANDLE_LIST, STARTUPINFOEXW,
     };
+    use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 
     fn to_wide_null(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -325,7 +325,8 @@ mod win {
             let mut overlapped = OVERLAPPED::default();
             overlapped.hEvent = io_event;
 
-            let res = unsafe { ReadFile(pipe, Some(&mut buf[offset..]), None, Some(&mut overlapped)) };
+            let res =
+                unsafe { ReadFile(pipe, Some(&mut buf[offset..]), None, Some(&mut overlapped)) };
             match res {
                 Ok(()) => {}
                 Err(err) if err.code() == ERROR_IO_PENDING.to_hresult() => {
@@ -645,7 +646,8 @@ mod win {
             }
 
             let mut client_pid: u32 = 0;
-            let pid_ok = unsafe { GetNamedPipeClientProcessId(pipe.raw(), &mut client_pid) }.is_ok();
+            let pid_ok =
+                unsafe { GetNamedPipeClientProcessId(pipe.raw(), &mut client_pid) }.is_ok();
             if !pid_ok {
                 unsafe {
                     let _ = DisconnectNamedPipe(pipe.raw());
@@ -660,7 +662,11 @@ mod win {
                     pipe.raw(),
                     io_event.raw(),
                     Some(stop_event.raw()),
-                    INFINITE,
+                    if session.is_authenticated() {
+                        INFINITE
+                    } else {
+                        3000
+                    },
                 ) {
                     Ok(envelope) => {
                         let response = router.handle_envelope(envelope, &mut session);
@@ -695,7 +701,6 @@ mod win {
             router.on_client_disconnected(session.is_authenticated());
 
             unsafe {
-                let _ = FlushFileBuffers(pipe.raw());
                 let _ = DisconnectNamedPipe(pipe.raw());
             }
         }
@@ -765,13 +770,36 @@ mod win {
             auth_token: &str,
             timeout: Duration,
         ) -> Result<Self, PipeError> {
+            Self::connect_expected(pipe_name, auth_token, timeout, 0)
+        }
+
+        pub fn connect_expected(
+            pipe_name: &str,
+            auth_token: &str,
+            timeout: Duration,
+            expected: u32,
+        ) -> Result<Self, PipeError> {
             let mut client = Self::connect(pipe_name, timeout)?;
+            let mut server = 0;
+            unsafe {
+                windows::Win32::System::Pipes::GetNamedPipeServerProcessId(
+                    client.pipe.raw(),
+                    &mut server,
+                )
+            }
+            .map_err(|e| PipeError::Win32(e.to_string()))?;
+            if expected != 0 && server != expected {
+                return Err(PipeError::Disconnected);
+            }
             let resp = client.send_command(IpcCommand::Hello {
                 protocol_version: PROTOCOL_VERSION,
                 auth_token: auth_token.to_string(),
             })?;
             match resp.payload {
                 IpcResponsePayload::HelloAck { daemon_pid, .. } => {
+                    if daemon_pid != server {
+                        return Err(PipeError::Disconnected);
+                    }
                     client.daemon_pid = Some(daemon_pid);
                     Ok(client)
                 }
@@ -859,10 +887,9 @@ mod win {
             let mut storage = vec![0u64; words];
             let attr_list = LPPROC_THREAD_ATTRIBUTE_LIST(storage.as_mut_ptr().cast::<c_void>());
 
-            unsafe { InitializeProcThreadAttributeList(attr_list, 1, 0, &mut size) }
-                .map_err(|e| {
-                    PipeError::Win32(format!("InitializeProcThreadAttributeList falhou: {e}"))
-                })?;
+            unsafe { InitializeProcThreadAttributeList(attr_list, 1, 0, &mut size) }.map_err(
+                |e| PipeError::Win32(format!("InitializeProcThreadAttributeList falhou: {e}")),
+            )?;
 
             let guard = Self {
                 _storage: storage,
@@ -913,7 +940,6 @@ mod win {
     pub struct SpawnedUiProcess {
         pid: u32,
         process_handle: OwnedHandle,
-        _sync_event: OwnedHandle,
     }
 
     impl SpawnedUiProcess {
@@ -963,19 +989,20 @@ mod win {
     /// Inicia o processo `--ui` isolando explicitamente a herança de handles via
     /// `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` (nenhum handle acidental de mídia/SQLite vaza ao filho).
     pub fn spawn_ui_process_isolated(args: &UiSpawnArgs) -> Result<SpawnedUiProcess, PipeError> {
-        // Cria um único evento herdável dedicado para o processo filho, evitando herança global.
-        let sync_event = create_manual_reset_event(true)?;
-        unsafe {
-            SetHandleInformation(
-                sync_event.raw(),
-                HANDLE_FLAG_INHERIT.0,
-                HANDLE_FLAG_INHERIT,
-            )
+        use std::io::Write;
+        use std::os::windows::io::AsRawHandle;
+        let (reader, mut writer) = std::io::pipe().map_err(|e| PipeError::Io(e.to_string()))?;
+        let read = HANDLE(reader.as_raw_handle());
+        if args.auth_token.len() > 256 {
+            return Err(PipeError::Io("token longo".into()));
         }
-        .map_err(|e| PipeError::Win32(format!("SetHandleInformation(INHERIT) falhou: {e}")))?;
-
-        let attr_guard = HandleListAttributeGuard::new(vec![sync_event.raw()])?;
-
+        writer
+            .write_all(args.auth_token.as_bytes())
+            .map_err(|e| PipeError::Io(e.to_string()))?;
+        drop(writer);
+        unsafe { SetHandleInformation(read, HANDLE_FLAG_INHERIT.0, HANDLE_FLAG_INHERIT) }
+            .map_err(|e| PipeError::Win32(e.to_string()))?;
+        let attr_guard = HandleListAttributeGuard::new(vec![read])?;
         let mut startup_info_ex = STARTUPINFOEXW::default();
         startup_info_ex.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
         startup_info_ex.lpAttributeList = attr_guard.as_raw();
@@ -986,8 +1013,8 @@ mod win {
             "--ui".to_string(),
             "--pipe".to_string(),
             quote_windows_arg(&args.pipe_name),
-            "--token".to_string(),
-            quote_windows_arg(&args.auth_token),
+            "--auth-handle".to_string(),
+            (read.0 as usize).to_string(),
             "--daemon-pid".to_string(),
             args.daemon_pid.to_string(),
         ];
@@ -1015,15 +1042,14 @@ mod win {
             )
         };
 
-        // Remove imediatamente a herdabilidade do evento no processo pai após CreateProcessW.
+        // Remove imediatamente a herdabilidade da leitura no processo pai após CreateProcessW.
         unsafe {
-            let _ = SetHandleInformation(sync_event.raw(), HANDLE_FLAG_INHERIT.0, HANDLE_FLAGS(0));
+            let _ = SetHandleInformation(read, HANDLE_FLAG_INHERIT.0, HANDLE_FLAGS(0));
         }
         drop(attr_guard);
 
-        create_res.map_err(|e| {
-            PipeError::Win32(format!("CreateProcessW(--ui isolado) falhou: {e}"))
-        })?;
+        create_res
+            .map_err(|e| PipeError::Win32(format!("CreateProcessW(--ui isolado) falhou: {e}")))?;
 
         if !pi.hThread.is_invalid() && !pi.hThread.0.is_null() {
             unsafe {
@@ -1034,7 +1060,6 @@ mod win {
         Ok(SpawnedUiProcess {
             pid: pi.dwProcessId,
             process_handle: OwnedHandle(pi.hProcess),
-            _sync_event: sync_event,
         })
     }
 }
@@ -1065,6 +1090,9 @@ mod non_win {
 
     pub struct NamedPipeClient;
     impl NamedPipeClient {
+        pub fn connect_expected(_: &str, _: &str, _: Duration, _: u32) -> Result<Self, PipeError> {
+            Err(PipeError::UnsupportedPlatform)
+        }
         pub fn connect(_pipe_name: &str, _timeout: Duration) -> Result<Self, PipeError> {
             Err(PipeError::UnsupportedPlatform)
         }

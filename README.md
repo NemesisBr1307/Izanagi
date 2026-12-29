@@ -11,6 +11,14 @@ Gravador e clipador nativo de jogos open-source para **Windows 10/11 x64** (`x86
 - **Mídia e exportação sem recodificação**: buffer circular fMP4 (fragmentos de ~5 s) com 1 trilha H.264 e 4 trilhas AAC-LC (Jogo, Discord, Microfone e Mix), permitindo exportação rápida mixada ou separada para edição por cópia de amostras.
 - **Extensões opcionais (`B11–B13`)**: `discord-rpc` e `drive` ficam desativadas por padrão no `Cargo.toml`, isolando `tokio` e `reqwest` fora do núcleo offline.
 
+## Usar o pacote portátil
+
+Extraia os três arquivos e compare `(Get-FileHash .\izanagi.exe -Algorithm SHA256).Hash` com `SHA256SUMS.txt`. Execute `.\izanagi.exe --daemon` e abra a interface pela bandeja ou com `.\izanagi.exe --ui`. Em Configurações, adicione o caminho completo do jogo à allowlist, confirme as pastas e arme a captura. O microfone exige ativação explícita. A mudança da pasta do buffer vale após reiniciar e cada pasta conserva seu próprio índice.
+
+Feche a janela para liberar a GUI. Use a bandeja para salvar os últimos segundos ou sair. Para exportar, selecione um trecho na timeline e escolha Mixado ou Para Edição. Se o editor não interpretar as pausas, selecione a divisão por trecho. Acompanhe a fila em Exportações.
+
+O arquivo de configuração fica em `%LOCALAPPDATA%\Izanagi\config.json`. Consulte o [roteiro de homologação](docs/homologacao-mvp.md) no repositório. A build portátil é gerada no GitHub Actions por execução manual de Build portátil Windows ou por tag `v*`. Habilite `run_hw_tests` apenas em sessão interativa preparada.
+
 ## Compatibilidade
 
 - **Vídeo automático**: Windows 10 1903+ com `GraphicsCaptureSession::IsSupported`, D3D11 e Media Foundation. Em edições Windows N é necessário o *Media Feature Pack*.
@@ -23,9 +31,9 @@ $ErrorActionPreference = 'Stop'
 $target = 'x86_64-pc-windows-msvc'
 rustup target add $target
 if ($LASTEXITCODE -ne 0) { throw 'Target MSVC indisponível' }
-cargo check --locked --workspace --all-targets --target $target
+cargo check --workspace --all-targets --target $target
 if ($LASTEXITCODE -ne 0) { throw 'Falha no cargo check' }
-cargo test --locked --workspace --target $target
+cargo test --workspace --target $target
 if ($LASTEXITCODE -ne 0) { throw 'Falha no cargo test' }
 ```
 

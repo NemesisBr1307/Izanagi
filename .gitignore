@@ -11,3 +11,5 @@ coverage/
 package.json
 package-lock.json
 .preview-server.mjs
+/target/
+/Cargo.lock
