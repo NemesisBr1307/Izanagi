@@ -1657,9 +1657,12 @@ impl IpcRouter {
             }
 
             if let Some((new_root, new_db, new_store)) = pending_storage_swap {
-                if let Some(old_store) = guard.store.as_mut() {
-                    let _ = guard.plans.on_ui_disconnected(old_store);
-                    let _ = old_store.checkpoint_passive();
+                {
+                    let RouterInner { store, plans, .. } = &mut *guard;
+                    if let Some(old_store) = store.as_mut() {
+                        let _ = plans.on_ui_disconnected(old_store);
+                        let _ = old_store.checkpoint_passive();
+                    }
                 }
                 if let Ok(free) = OsVolumeSpaceProvider.query_free_bytes(new_root.dir()) {
                     guard.free_volume_bytes = free;
