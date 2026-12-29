@@ -721,7 +721,8 @@ impl SessionVideoReader {
             };
             let annex_b = avcc_sample_to_annex_b(&raw, self.avcc.length_size, prepend);
             let pts_ms = pts_90k_to_ms(sample.pts_track);
-            let dur_ms = ((u64::from(sample.duration) * 1_000) / VIDEO_TIMESCALE_HZ).max(1);
+            let dur_ms =
+                ((u64::from(sample.duration) * 1_000) / (VIDEO_TIMESCALE_HZ as u64)).max(1);
             let capture_output = idx + 3 >= target_sample_idx;
             if let Some(frame) =
                 self.decoder
@@ -749,7 +750,8 @@ impl SessionVideoReader {
                 };
                 let annex_b = avcc_sample_to_annex_b(&raw, self.avcc.length_size, prepend);
                 let pts_ms = pts_90k_to_ms(sample.pts_track);
-                let dur_ms = ((u64::from(sample.duration) * 1_000) / VIDEO_TIMESCALE_HZ).max(1);
+                let dur_ms =
+                    ((u64::from(sample.duration) * 1_000) / (VIDEO_TIMESCALE_HZ as u64)).max(1);
                 if let Some(frame) = self.decoder.feed_and_pull_nv12(&annex_b, pts_ms, dur_ms, true)?
                 {
                     let target_pts = pts_90k_to_ms(samples[target_sample_idx].pts_track);
@@ -879,7 +881,8 @@ impl SessionVideoReader {
                 None
             };
             let annex_b = avcc_sample_to_annex_b(&raw, self.avcc.length_size, prepend);
-            let dur_ms = ((u64::from(sample.duration) * 1_000) / VIDEO_TIMESCALE_HZ).max(1);
+            let dur_ms =
+                ((u64::from(sample.duration) * 1_000) / (VIDEO_TIMESCALE_HZ as u64)).max(1);
 
             self.cursor = Some(VideoSampleCursor {
                 segment_idx: seg_idx,

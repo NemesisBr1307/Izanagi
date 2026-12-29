@@ -1193,7 +1193,7 @@ pub fn render_timeline_panel(
                     if let Some(tex) = preview_mgr.get_texture(nearest.descriptor.thumbnail_id) {
                         let u_max = (cell_w / tile_w).clamp(0.05_f32, 1.0_f32);
                         painter.image(
-                            tex.id(),
+                            tex.texture.id(),
                             cell_rect,
                             egui::Rect::from_min_max(
                                 egui::pos2(0.0_f32, 0.0_f32),

@@ -447,8 +447,8 @@ impl AsyncVideoPreviewPlayer {
         let gen = self.seek_gen;
         self.decoding_pending = true;
 
-        let worker = self.ensure_worker();
-        let (lock, cvar) = &*worker.shared;
+        let shared = Arc::clone(&self.ensure_worker().shared);
+        let (lock, cvar) = &*shared;
         if let Ok(mut guard) = lock.lock() {
             guard.pending_seek = Some((gen, target_ms));
             if let Some(play_cfg) = guard.playing.as_mut() {
@@ -682,7 +682,7 @@ impl AsyncVideoPreviewPlayer {
                 if let Some(tex) = preview_mgr.get_texture(nearest.descriptor.thumbnail_id) {
                     let img_rect = fit_rect_with_aspect(player_rect.shrink(1.0_f32), 16.0_f32 / 9.0_f32);
                     painter.image(
-                        tex.id(),
+                        tex.texture.id(),
                         img_rect,
                         egui::Rect::from_min_max(egui::pos2(0.0_f32, 0.0_f32), egui::pos2(1.0_f32, 1.0_f32)),
                         egui::Color32::WHITE,
