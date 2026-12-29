@@ -140,16 +140,16 @@ pub(super) fn exports(mut index: StoreIndex, mut root: ManagedBufferRoot, router
         }
         match router.claim_export() {
             Ok(Some((id, flag))) => {
-                let compact = index
+                let split_explicit = index
                     .get_export(id)
                     .ok()
                     .flatten()
                     .and_then(|e| e.plan_id)
-                    .is_some_and(|p| !p.starts_with("split-"));
-                let strategy = if compact {
-                    MultiRunStrategy::CompactWithElst
-                } else {
+                    .is_some_and(|p| p.starts_with("split-"));
+                let strategy = if split_explicit {
                     MultiRunStrategy::SplitByRunNo
+                } else {
+                    MultiRunStrategy::CompactWithElst
                 };
                 if let Err(e) = execute_queued_export_job(
                     &mut index,
@@ -220,17 +220,38 @@ fn format_ui_detection_status(
         .map(|id| exe_basename(&id.exe_key).to_string())
         .filter(|s| !s.is_empty());
 
+    if matches!(actor.state(), DaemonState::Disarmed) {
+        return (fg_exe, "Captura pausada manualmente".into());
+    }
     if let Some(active) = actor.active_session() {
-        return (
-            fg_exe,
-            format!("Gravando: {}", active.identity.display_name),
-        );
+        let is_focused = snapshot.is_some_and(|s| s.runtime.same_window(&active.runtime));
+        let status = if is_focused {
+            format!("Gravando: {}", active.identity.display_name)
+        } else {
+            format!(
+                "Gravando (em segundo plano): {}",
+                active.identity.display_name
+            )
+        };
+        return (fg_exe, status);
     }
     if let Some(paused) = actor.paused_session() {
-        return (
-            fg_exe,
-            format!("Captura pausada: {}", paused.identity.display_name),
-        );
+        let status = match paused.pause_reason {
+            PauseReason::Minimized => {
+                format!("Pausado (jogo minimizado): {}", paused.identity.display_name)
+            }
+            PauseReason::FocusLost => {
+                format!("Aguardando foco: {}", paused.identity.display_name)
+            }
+            PauseReason::ScreenLocked => {
+                format!("Pausado (tela bloqueada): {}", paused.identity.display_name)
+            }
+            PauseReason::SystemSuspended => {
+                format!("Pausado (sistema suspenso): {}", paused.identity.display_name)
+            }
+            _ => format!("Pausado: {}", paused.identity.display_name),
+        };
+        return (fg_exe, status);
     }
     if let DaemonState::Candidate(cand) = actor.state() {
         return (
@@ -296,13 +317,14 @@ pub(super) fn record(
     };
     let mut storage_gen = router.storage_binding().map(|(g, _, _)| g).unwrap_or(0);
     let mut actor = DaemonActor::new(clock.clone(), cfg)?;
+    actor.seed_next_session_id(db.index.max_session_id().unwrap_or(0).saturating_add(1));
     let mut rec: Option<Recording> = None;
     let mut next = Instant::now();
     let mut maintenance = Instant::now();
     let mut waits = std::collections::HashMap::new();
     let mut retry = Instant::now();
     let mut previous = 0u64;
-    let mut last_logged_detection: Option<(u64, String, String)> = None;
+    let mut last_logged_detection: Option<(String, String)> = None;
     let mut last_armed_logged: Option<bool> = None;
 
     while !router.allow_exit_flag().load(Ordering::Acquire) {
@@ -332,7 +354,14 @@ pub(super) fn record(
             }
         }
 
-        if !armed || config.is_some() {
+        let storage_changed = router
+            .storage_binding()
+            .is_some_and(|(gen, _, _)| gen != storage_gen);
+        let config_affects_media = config
+            .as_ref()
+            .is_some_and(|c| storage_changed || actor.config().affects_active_media_pipeline(c));
+
+        if !armed || config_affects_media {
             if let Some(r) = rec.take() {
                 if let Err(e) = r.close(&mut db) {
                     router.set_capture_diagnostic(Some(e.to_string()));
@@ -343,38 +372,13 @@ pub(super) fn record(
                 router.set_active_session_info(None, Some("disarmed".into()));
             }
             if !armed {
-                router.set_detection_feedback(None, Some("Detecção desarmada".into()));
+                router.set_detection_feedback(None, Some("Captura pausada manualmente".into()));
                 router.set_pending_suggested_game(None);
                 last_logged_detection = None;
             }
         }
 
         if let Some(c) = config {
-            if let Some((gen, new_db, new_root)) = router.storage_binding() {
-                if gen != storage_gen {
-                    let _ = db.index.checkpoint_passive();
-                    match StoreIndex::open(&new_db) {
-                        Ok(new_index) => {
-                            db.index = new_index;
-                            db.root = new_root;
-                            storage_gen = gen;
-                            waits.clear();
-                            crate::logging::log(format!(
-                                "Worker de gravação alternado para novo buffer={} (gen={gen})",
-                                db.root.dir().display()
-                            ));
-                        }
-                        Err(err) => {
-                            let msg = format!(
-                                "Falha ao abrir índice no novo buffer ({}): {err}",
-                                new_db.display()
-                            );
-                            crate::logging::log(msg.clone());
-                            router.set_capture_diagnostic(Some(msg));
-                        }
-                    }
-                }
-            }
             if let Err(err) = fs::create_dir_all(&c.export_root) {
                 let msg = format!(
                     "Falha ao preparar pasta de exports ({}): {err}",
@@ -383,17 +387,65 @@ pub(super) fn record(
                 crate::logging::log(msg.clone());
                 router.set_capture_diagnostic(Some(msg));
             }
-            crate::logging::log(format!(
-                "Worker de gravação recarregou configuração rev={} buffer_root={} allowlist={} blocklist={} strict_mode={}",
-                c.revision,
-                c.buffer_root.display(),
-                c.allowlist.len(),
-                c.blocklist.len(),
-                c.strict_mode
-            ));
-            actor = DaemonActor::new(clock.clone(), c)?;
-            last_logged_detection = None;
-            next = Instant::now();
+
+            if !config_affects_media {
+                actor.update_config_preserving_session(c.clone())?;
+                if let Some(r) = &mut rec {
+                    r.update_non_media_config(c.clone());
+                }
+                crate::logging::log(format!(
+                    "Worker de gravação aplicou configuração a quente (sessão/run preservados): rev={} buffer_root={} allowlist={} blocklist={} strict_mode={} pause_minimized={} pause_focus_loss={}",
+                    c.revision,
+                    c.buffer_root.display(),
+                    c.allowlist.len(),
+                    c.blocklist.len(),
+                    c.strict_mode,
+                    c.pause_when_minimized,
+                    c.pause_on_focus_loss
+                ));
+                next = Instant::now();
+            } else {
+                if let Some((gen, new_db, new_root)) = router.storage_binding() {
+                    if gen != storage_gen {
+                        let _ = db.index.checkpoint_passive();
+                        match StoreIndex::open(&new_db) {
+                            Ok(new_index) => {
+                                db.index = new_index;
+                                db.root = new_root;
+                                storage_gen = gen;
+                                waits.clear();
+                                crate::logging::log(format!(
+                                    "Worker de gravação alternado para novo buffer={} (gen={gen})",
+                                    db.root.dir().display()
+                                ));
+                            }
+                            Err(err) => {
+                                let msg = format!(
+                                    "Falha ao abrir índice no novo buffer ({}): {err}",
+                                    new_db.display()
+                                );
+                                crate::logging::log(msg.clone());
+                                router.set_capture_diagnostic(Some(msg));
+                            }
+                        }
+                    }
+                }
+                let next_sid = actor
+                    .next_session_id()
+                    .max(db.index.max_session_id().unwrap_or(0).saturating_add(1));
+                crate::logging::log(format!(
+                    "Worker de gravação recarregou configuração de mídia rev={} buffer_root={} allowlist={} blocklist={} strict_mode={} next_session_id={next_sid}",
+                    c.revision,
+                    c.buffer_root.display(),
+                    c.allowlist.len(),
+                    c.blocklist.len(),
+                    c.strict_mode
+                ));
+                actor = DaemonActor::new(clock.clone(), c)?;
+                actor.seed_next_session_id(next_sid);
+                last_logged_detection = None;
+                next = Instant::now();
+            }
         }
 
         for (exe_key, display_name) in router.take_pending_game_confirmations() {
@@ -406,6 +458,7 @@ pub(super) fn record(
 
         if Instant::now() >= maintenance {
             maintenance = Instant::now() + Duration::from_secs(1);
+            router.expire_idle_mic_test();
             router.with_store(|i, p| p.purge_expired_plans(i))??;
             if let Err(e) = db.reconcile_tails(&mut waits) {
                 router.set_capture_diagnostic(Some(e.to_string()));
@@ -444,7 +497,7 @@ pub(super) fn record(
                         .map(|id| id.exe_key.clone())
                         .unwrap_or_else(|| "<desconhecido>".into());
                     let decision_tag = format_decision_tag(decision);
-                    let log_key = (s.runtime.hwnd, full_key.clone(), decision_tag.clone());
+                    let log_key = (full_key.clone(), decision_tag.clone());
                     if last_logged_detection.as_ref() != Some(&log_key) {
                         let base = exe_basename(&full_key);
                         let geom = classify_geometry(s.window_rect, s.monitor);
@@ -456,7 +509,7 @@ pub(super) fn record(
                         last_logged_detection = Some(log_key);
                     }
                 } else if snap.is_none() {
-                    let log_key = (0u64, "<sem_foco>".to_string(), "None".to_string());
+                    let log_key = ("<sem_foco>".to_string(), "None".to_string());
                     if last_logged_detection.as_ref() != Some(&log_key) {
                         crate::logging::log("Detecção: nenhuma janela elegível em foco");
                         last_logged_detection = Some(log_key);
@@ -542,11 +595,33 @@ pub(super) fn record(
                         },
                     );
             }
-            if let (Some(r), Some(s)) = (&mut rec, actor.active_session()) {
-                if foreground::current() == s.runtime.hwnd && r.tick(&mut db)? && s.awaiting_idr {
-                    actor.handle(DaemonEvent::FirstIdrConfirmed {
-                        generation: s.generation,
-                    });
+            if let Some(active) = actor.active_session().cloned() {
+                if actor.config().pause_when_minimized && foreground::is_minimized(active.runtime.hwnd)
+                {
+                    let min_events = actor.handle(DaemonEvent::TrackedWindowMinimized);
+                    for ev in min_events {
+                        if let ActorEffect::SealSafeSegment { .. } = ev {
+                            if let Some(r) = &mut rec {
+                                r.pause(&mut db)?;
+                            }
+                        }
+                    }
+                    let name = actor
+                        .paused_session()
+                        .map(|p| p.identity.display_name.clone());
+                    router.set_active_session_info(name, Some(actor.state().label().into()));
+                    let (fg_exe, det_status) = format_ui_detection_status(&actor, None, None);
+                    router.set_detection_feedback(fg_exe, Some(det_status));
+                } else if let Some(r) = &mut rec {
+                    let can_tick = foreground::current() == active.runtime.hwnd
+                        || (!actor.config().pause_on_focus_loss
+                            && !foreground::is_minimized(active.runtime.hwnd)
+                            && foreground::is_window_valid(active.runtime.hwnd));
+                    if can_tick && r.tick(&mut db)? && active.awaiting_idr {
+                        actor.handle(DaemonEvent::FirstIdrConfirmed {
+                            generation: active.generation,
+                        });
+                    }
                 }
             }
             Ok(())

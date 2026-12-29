@@ -207,6 +207,8 @@ pub enum DaemonEvent {
         pid: u32,
         process_creation_time_100ns: u64,
     },
+    /// Janela do jogo atualmente gravado foi minimizada (`IsIconic`).
+    TrackedWindowMinimized,
     SourceLost,
     ScreenLocked,
     ScreenUnlocked,
@@ -377,6 +379,27 @@ impl DaemonActor {
         }
     }
 
+    pub fn next_session_id(&self) -> u64 {
+        self.next_session_id
+    }
+
+    /// Garante que o contador de sessões nunca reinicie abaixo dos IDs já presentes no SQLite.
+    pub fn seed_next_session_id(&mut self, next_id: u64) {
+        self.next_session_id = self.next_session_id.max(next_id.max(1));
+    }
+
+    /// Atualiza configuração não-estrutural preservando estado, `session_id` e `run_no` atuais.
+    pub fn update_config_preserving_session(
+        &mut self,
+        mut config: AppConfig,
+    ) -> Result<(), ConfigError> {
+        config.normalize();
+        config.validate()?;
+        self.config = config;
+        self.rules = build_rules(&self.config);
+        Ok(())
+    }
+
     /// Confere se um callback de captura (vídeo, áudio ou miniatura) pertence à geração,
     /// foco, HWND e PID ativos no momento (seção 5).
     pub fn should_accept_capture_callback(
@@ -421,6 +444,11 @@ impl DaemonActor {
             DaemonEvent::SystemSuspended => self.handle_system_suspended(&mut effects),
             DaemonEvent::SystemResumed => {
                 self.system_suspended = false;
+            }
+            DaemonEvent::TrackedWindowMinimized => {
+                if self.config.pause_when_minimized {
+                    self.pause_active_if_recording(PauseReason::Minimized, false, &mut effects);
+                }
             }
             DaemonEvent::SourceLost => {
                 self.pause_active_if_recording(PauseReason::SourceLost, false, &mut effects)
@@ -741,7 +769,9 @@ impl DaemonActor {
         if let Some(snapshot) = foreground {
             self.handle_foreground(snapshot, readiness, effects);
         } else if matches!(self.state, DaemonState::Recording(_)) {
-            self.pause_active_if_recording(PauseReason::FocusLost, false, effects);
+            if self.config.pause_on_focus_loss {
+                self.pause_active_if_recording(PauseReason::FocusLost, false, effects);
+            }
         } else if matches!(self.state, DaemonState::Candidate(_)) {
             self.state = DaemonState::Armed;
         }
@@ -776,14 +806,38 @@ impl DaemonActor {
         match decision {
             DetectionDecision::Rejected(veto) => {
                 let pause_reason = match veto {
-                    VetoReason::Minimized => PauseReason::Minimized,
-                    VetoReason::ScreenLocked => PauseReason::ScreenLocked,
-                    VetoReason::SystemSuspended => PauseReason::SystemSuspended,
-                    VetoReason::WgcUnavailable => PauseReason::SourceLost,
-                    _ => PauseReason::FocusLost,
+                    VetoReason::Minimized => Some(PauseReason::Minimized),
+                    VetoReason::ScreenLocked => Some(PauseReason::ScreenLocked),
+                    VetoReason::SystemSuspended => Some(PauseReason::SystemSuspended),
+                    VetoReason::WgcUnavailable => Some(PauseReason::SourceLost),
+                    _ => None,
                 };
-                if matches!(self.state, DaemonState::Recording(_)) {
-                    self.pause_active_if_recording(pause_reason, false, effects);
+                if let DaemonState::Recording(ref active) = self.state {
+                    let should_pause = match pause_reason {
+                        Some(PauseReason::ScreenLocked)
+                        | Some(PauseReason::SystemSuspended)
+                        | Some(PauseReason::SourceLost) => true,
+                        Some(PauseReason::Minimized) => {
+                            if active.runtime.same_window(&snapshot.runtime) {
+                                self.config.pause_when_minimized
+                            } else {
+                                self.config.pause_on_focus_loss
+                            }
+                        }
+                        _ => self.config.pause_on_focus_loss,
+                    };
+                    if should_pause {
+                        let effective_reason = match pause_reason {
+                            Some(PauseReason::Minimized)
+                                if !active.runtime.same_window(&snapshot.runtime) =>
+                            {
+                                PauseReason::FocusLost
+                            }
+                            Some(r) => r,
+                            None => PauseReason::FocusLost,
+                        };
+                        self.pause_active_if_recording(effective_reason, false, effects);
+                    }
                 } else if matches!(self.state, DaemonState::Candidate(_)) {
                     self.state = DaemonState::Armed;
                 } else if let DaemonState::Paused(paused) = &mut self.state {
@@ -798,9 +852,11 @@ impl DaemonActor {
                 has_audio_activity,
                 module_probe_neutral,
             } => {
-                // Nunca gravar antes da confirmação; pausar sessão anterior pois A perdeu foco.
+                // Nunca gravar jogo desconhecido antes da confirmação; só pausar A se configurado.
                 if matches!(self.state, DaemonState::Recording(_)) {
-                    self.pause_active_if_recording(PauseReason::FocusLost, false, effects);
+                    if self.config.pause_on_focus_loss {
+                        self.pause_active_if_recording(PauseReason::FocusLost, false, effects);
+                    }
                 } else if matches!(self.state, DaemonState::Candidate(_)) {
                     self.state = DaemonState::Armed;
                 } else if let DaemonState::Paused(paused) = &mut self.state {

@@ -348,6 +348,19 @@ pub struct ExportOutcomeRecord {
     pub local_size_bytes: Option<u64>,
     pub local_checksum: Option<String>,
     pub error_code: Option<String>,
+    /// Caminhos reais gravados em disco (1 arquivo ou `_part01`/`_part02` quando dividido).
+    #[serde(default)]
+    pub output_paths: Vec<String>,
+}
+
+impl ExportOutcomeRecord {
+    /// Retorna a lista de caminhos reais para exibição na UI e ação "Mostrar no Explorer".
+    pub fn resolved_output_paths(&self) -> Vec<String> {
+        if !self.output_paths.is_empty() {
+            return self.output_paths.clone();
+        }
+        resolve_existing_export_paths_from_base(&self.export.local_path, self.export.state)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -447,6 +460,9 @@ impl StoreIndex {
                 "user_version SQLite incompatível: {user_version}"
             )));
         }
+
+        // Garante coluna opcional `output_paths_json` em bancos existentes sem alterar `user_version`.
+        ensure_exports_output_paths_column(&conn)?;
 
         // Reafirma PRAGMAs de sessão após migração.
         conn.execute_batch(
@@ -1303,6 +1319,28 @@ impl StoreIndex {
         Ok(())
     }
 
+    /// Registra os caminhos reais gravados em disco para a exportação (1 arquivo ou partes `_part01`/`_part02`).
+    pub fn set_export_output_paths(
+        &mut self,
+        export_id: i64,
+        paths: &[String],
+    ) -> Result<(), StoreError> {
+        let json = serde_json::to_string(paths)
+            .map_err(|e| StoreError::InvalidState(format!("serialização output_paths: {e}")))?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let updated = tx.execute(
+            "UPDATE exports SET output_paths_json = ?1 WHERE export_id = ?2",
+            params![json, export_id],
+        )?;
+        if updated == 0 {
+            return Err(StoreError::NotFound(format!("export {export_id}")));
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Revisão 2.1: ao cancelar, desconectar ou expirar um plano `planning` nunca confirmado,
     /// executar `DELETE` (acionando `ON DELETE CASCADE` em `export_segments`) para não poluir
     /// o histórico nem colidir em `UNIQUE(local_path)`.
@@ -1441,12 +1479,30 @@ impl StoreIndex {
             Option<i64>,
             Option<String>,
             Option<String>,
+            Option<String>,
         ) = self.conn.query_row(
-            "SELECT actual_in_ms, actual_out_ms, local_size_bytes, local_checksum, error_code
+            "SELECT actual_in_ms, actual_out_ms, local_size_bytes, local_checksum, error_code, output_paths_json
              FROM exports WHERE export_id = ?1",
             params![export_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
+            },
         )?;
+        let output_paths: Vec<String> = extra
+            .5
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<Vec<String>>(raw).ok())
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| {
+                resolve_existing_export_paths_from_base(&export.local_path, export.state)
+            });
         Ok(Some(ExportOutcomeRecord {
             export,
             actual_in_ms: extra.0.map(|v| v as u64),
@@ -1454,6 +1510,7 @@ impl StoreIndex {
             local_size_bytes: extra.2.map(|v| v as u64),
             local_checksum: extra.3,
             error_code: extra.4,
+            output_paths,
         }))
     }
 
@@ -2075,6 +2132,68 @@ impl StoreIndex {
         }
         Ok(out)
     }
+
+    /// Maior `session_id` já registrado no índice SQLite (0 se vazio).
+    pub fn max_session_id(&self) -> Result<u64, StoreError> {
+        let max_id: i64 = self.conn.query_row(
+            "SELECT COALESCE(MAX(session_id), 0) FROM sessions",
+            [],
+            |r| r.get(0),
+        )?;
+        Ok(max_id.max(0) as u64)
+    }
+
+    /// Resumo leve dos segmentos `ready`: `(contagem, maior_segment_id, Option<(min_start_utc_ms, max_end_utc_ms)>)`.
+    pub fn ready_segments_summary(&self) -> Result<(u64, i64, Option<(i64, i64)>), StoreError> {
+        let (count, max_id, min_start, max_end): (i64, i64, Option<i64>, Option<i64>) =
+            self.conn.query_row(
+                "SELECT COUNT(*), COALESCE(MAX(segment_id), 0), MIN(start_utc_ms), MAX(end_utc_ms)
+                 FROM segments WHERE state = 'ready'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )?;
+        Ok((count.max(0) as u64, max_id, min_start.zip(max_end)))
+    }
+}
+
+fn ensure_exports_output_paths_column(conn: &Connection) -> Result<(), StoreError> {
+    let mut has_col = false;
+    {
+        let mut stmt = conn.prepare("PRAGMA table_info(exports)")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(1))?;
+        for col in rows {
+            if col?.eq_ignore_ascii_case("output_paths_json") {
+                has_col = true;
+                break;
+            }
+        }
+    }
+    if !has_col {
+        conn.execute_batch("ALTER TABLE exports ADD COLUMN output_paths_json TEXT;")?;
+    }
+    Ok(())
+}
+
+fn resolve_existing_export_paths_from_base(local_path: &str, state: ExportDbState) -> Vec<String> {
+    if local_path.trim().is_empty() {
+        return Vec::new();
+    }
+    let base = Path::new(local_path);
+    if state == ExportDbState::LocalReady && !base.exists() {
+        let mut parts = Vec::new();
+        for idx in 1..=99 {
+            let p = crate::media::derive_split_part_path(base, idx);
+            if p.exists() {
+                parts.push(p.to_string_lossy().to_string());
+            } else {
+                break;
+            }
+        }
+        if !parts.is_empty() {
+            return parts;
+        }
+    }
+    vec![local_path.to_string()]
 }
 
 type SegmentTuple = (

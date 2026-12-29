@@ -527,7 +527,9 @@ fn windows10_yellow_border_signaling_and_null_hwnd_refusal_without_monitor_fallb
 #[test]
 fn alt_tab_preserves_active_session_and_resets_capture_health_on_return() {
     let clock = Arc::new(FakeClock::new_10mhz(BASE_UTC_MS));
-    let mut actor = DaemonActor::new(clock.clone(), make_config()).expect("criar ator");
+    let mut cfg = make_config();
+    cfg.pause_on_focus_loss = true;
+    let mut actor = DaemonActor::new(clock.clone(), cfg).expect("criar ator");
     let hwnd = 0x4004_u64;
     let snap_a = game_a_snapshot(hwnd);
     let (session_id, gen1) = start_recording_game_a(&mut actor, &clock, &snap_a);

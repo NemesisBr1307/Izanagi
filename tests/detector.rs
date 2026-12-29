@@ -133,7 +133,9 @@ fn start_recording_game_a(
 #[test]
 fn alt_tab_2s_12s_and_5min_keep_same_session_and_release_pools_at_10s() {
     let clock = FakeClock::new_10mhz(BASE_UTC_MS);
-    let mut actor = DaemonActor::new(Arc::new(clock.clone()), make_config()).unwrap();
+    let mut cfg = make_config();
+    cfg.pause_on_focus_loss = true;
+    let mut actor = DaemonActor::new(Arc::new(clock.clone()), cfg).unwrap();
     let snap_a = game_snapshot(101, 1000, 111_111, "C:\\Games\\GameA\\game_a.exe", "Game A");
     let browser = desktop_browser_snapshot();
 
@@ -400,7 +402,9 @@ fn screen_lock_and_suspend_pause_immediately_and_block_capture_until_unlock() {
 #[test]
 fn recycled_pid_never_inherits_previous_session() {
     let clock = FakeClock::new_10mhz(BASE_UTC_MS);
-    let mut actor = DaemonActor::new(Arc::new(clock.clone()), make_config()).unwrap();
+    let mut cfg = make_config();
+    cfg.pause_on_focus_loss = true;
+    let mut actor = DaemonActor::new(Arc::new(clock.clone()), cfg).unwrap();
     let snap_a_old = game_snapshot(101, 4200, 100_000, "C:\\Games\\GameA\\game_a.exe", "Game A");
     let browser = desktop_browser_snapshot();
 

@@ -1,3 +1,4 @@
+use crate::audio::microphone::{ActiveMicTelemetry, OnDemandMicMeter};
 use crate::daemon::actor::BreakReason;
 use crate::daemon::clock::{Clock, SystemClock};
 use crate::daemon::config::{AppConfig, ConfigPatch};
@@ -26,6 +27,7 @@ use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 /// Limite rígido de payload JSON por quadro IPC (1 MiB) para evitar alocação abusiva.
 pub const MAX_IPC_FRAME_BYTES: usize = 1024 * 1024;
@@ -238,6 +240,10 @@ pub enum IpcCommand {
     RetryUpload {
         export_id: i64,
     },
+    /// Heartbeat sob demanda do teste de volume do microfone (VU meter em Configurações).
+    MicTestHeartbeat {
+        active: bool,
+    },
 }
 
 /// Ação do usuário para um executável inédito sugerido pela heurística de tela cheia.
@@ -326,6 +332,12 @@ pub struct DaemonStatusSnapshot {
     pub detection_status: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_suggested_game: Option<SuggestedGameInfo>,
+    #[serde(default)]
+    pub ready_segments_count: u64,
+    #[serde(default)]
+    pub latest_segment_id: i64,
+    #[serde(default)]
+    pub storage_generation: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -433,6 +445,16 @@ pub enum IpcResponsePayload {
     OptionalFeatureAccepted {
         feature: String,
         detail: String,
+    },
+    MicTestLevel {
+        active: bool,
+        peak_linear: f32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        device_name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+        #[serde(default)]
+        using_active_recording: bool,
     },
     Error(IpcError),
 }
@@ -574,6 +596,9 @@ struct RouterInner {
     foreground_exe: Option<String>,
     detection_status: Option<String>,
     pending_suggested_game: Option<SuggestedGameInfo>,
+    active_mic_telemetry: Arc<ActiveMicTelemetry>,
+    mic_meter: OnDemandMicMeter,
+    mic_test_last_heartbeat: Option<Instant>,
 }
 
 /// Roteador IPC do daemon: autentica conexões, aplica fronteira de features opcionais
@@ -626,6 +651,9 @@ impl IpcRouter {
                 foreground_exe: None,
                 detection_status: None,
                 pending_suggested_game: None,
+                active_mic_telemetry: Arc::new(ActiveMicTelemetry::new()),
+                mic_meter: OnDemandMicMeter::new(),
+                mic_test_last_heartbeat: None,
             }),
         }
     }
@@ -672,6 +700,27 @@ impl IpcRouter {
         Ok(f(index, plans))
     }
 
+    pub fn active_mic_telemetry(&self) -> Arc<ActiveMicTelemetry> {
+        self.inner
+            .lock()
+            .map(|g| Arc::clone(&g.active_mic_telemetry))
+            .unwrap_or_else(|_| Arc::new(ActiveMicTelemetry::new()))
+    }
+
+    /// Fecha o medidor de microfone sob demanda se a UI parar de enviar heartbeats por > 2,5 s.
+    pub fn expire_idle_mic_test(&self) {
+        if let Ok(mut guard) = self.inner.lock() {
+            if let Some(last) = guard.mic_test_last_heartbeat {
+                if last.elapsed() >= Duration::from_millis(2500) {
+                    guard.mic_meter.stop();
+                    guard.mic_test_last_heartbeat = None;
+                }
+            } else if guard.mic_meter.is_running() {
+                guard.mic_meter.stop();
+            }
+        }
+    }
+
     pub fn status_snapshot(&self) -> Result<DaemonStatusSnapshot, IpcError> {
         let guard = self
             .inner
@@ -682,6 +731,11 @@ impl IpcRouter {
             .as_ref()
             .and_then(|s| s.total_managed_bytes().ok())
             .unwrap_or(0);
+        let (ready_segments_count, latest_segment_id, _) = guard
+            .store
+            .as_ref()
+            .and_then(|s| s.ready_segments_summary().ok())
+            .unwrap_or((0, 0, None));
         Ok(DaemonStatusSnapshot {
             protocol_version: PROTOCOL_VERSION,
             daemon_pid: self.daemon_pid,
@@ -703,6 +757,9 @@ impl IpcRouter {
             foreground_exe: guard.foreground_exe.clone(),
             detection_status: guard.detection_status.clone(),
             pending_suggested_game: guard.pending_suggested_game.clone(),
+            ready_segments_count,
+            latest_segment_id,
+            storage_generation: guard.storage_generation,
         })
     }
 
@@ -902,6 +959,8 @@ impl IpcRouter {
         let Ok(mut guard) = self.inner.lock() else {
             return 0;
         };
+        guard.mic_meter.stop();
+        guard.mic_test_last_heartbeat = None;
         let RouterInner { store, plans, .. } = &mut *guard;
         let Some(index) = store.as_mut() else {
             return 0;
@@ -1270,7 +1329,66 @@ impl IpcRouter {
             IpcCommand::Connect { service } => self.handle_service_toggle(id, service, true),
             IpcCommand::Disconnect { service } => self.handle_service_toggle(id, service, false),
             IpcCommand::RetryUpload { export_id } => self.handle_retry_upload(id, export_id),
+            IpcCommand::MicTestHeartbeat { active } => self.handle_mic_test_heartbeat(id, active),
         }
+    }
+
+    fn handle_mic_test_heartbeat(&self, id: u64, active: bool) -> IpcResponse {
+        let mut guard = match self.inner.lock() {
+            Ok(g) => g,
+            Err(_) => {
+                return IpcResponse::err(
+                    id,
+                    IpcError::new(IpcErrorCode::Internal, "lock do roteador corrompido"),
+                )
+            }
+        };
+
+        if !active {
+            guard.mic_meter.stop();
+            guard.mic_test_last_heartbeat = None;
+            return IpcResponse::ok(
+                id,
+                IpcResponsePayload::MicTestLevel {
+                    active: false,
+                    peak_linear: 0.0,
+                    device_name: None,
+                    error: None,
+                    using_active_recording: false,
+                },
+            );
+        }
+
+        guard.mic_test_last_heartbeat = Some(Instant::now());
+
+        if let Some((peak_linear, device_name)) = guard.active_mic_telemetry.read_snapshot() {
+            if guard.mic_meter.is_running() {
+                guard.mic_meter.stop();
+            }
+            return IpcResponse::ok(
+                id,
+                IpcResponsePayload::MicTestLevel {
+                    active: true,
+                    peak_linear,
+                    device_name,
+                    error: None,
+                    using_active_recording: true,
+                },
+            );
+        }
+
+        guard.mic_meter.ensure_started();
+        let sample = guard.mic_meter.sample();
+        IpcResponse::ok(
+            id,
+            IpcResponsePayload::MicTestLevel {
+                active: true,
+                peak_linear: sample.peak_linear,
+                device_name: sample.device_name,
+                error: sample.error,
+                using_active_recording: false,
+            },
+        )
     }
 
     fn handle_query_timeline(
@@ -1311,14 +1429,25 @@ impl IpcRouter {
         };
         let eff_limit = if limit == 0 { 200 } else { limit as usize };
         match index.query_timeline_page(from_utc_ms, to_utc_ms, cursor, eff_limit) {
-            Ok(page) => IpcResponse::ok(
-                id,
-                IpcResponsePayload::TimelinePage {
-                    items: page.items,
-                    next_cursor: page.next_cursor,
-                    has_more: page.has_more,
-                },
-            ),
+            Ok(page) => {
+                if cursor.is_none() && page.items.is_empty() {
+                    if let Ok((ready_count, _, bounds)) = index.ready_segments_summary() {
+                        if ready_count > 0 {
+                            crate::logging::log(format!(
+                                "Timeline: janela UTC [{from_utc_ms}, {to_utc_ms}) retornou 0 segmentos, mas existem {ready_count} prontos no SQLite (intervalo={bounds:?})"
+                            ));
+                        }
+                    }
+                }
+                IpcResponse::ok(
+                    id,
+                    IpcResponsePayload::TimelinePage {
+                        items: page.items,
+                        next_cursor: page.next_cursor,
+                        has_more: page.has_more,
+                    },
+                )
+            }
             Err(err) => IpcResponse::err(id, map_store_error(err)),
         }
     }
@@ -2594,14 +2723,32 @@ pub fn execute_queued_export_job(
             }
         }
 
-        let plan = plan_remux_selection(
+        let plan = match plan_remux_selection(
             &init_abs,
             &sources,
             export.in_ms,
             export.out_ms,
             mode,
             strategy,
-        )?;
+        ) {
+            Ok(plan) => plan,
+            Err(RemuxError::IncompatibleMultiRun(reason))
+                if strategy == MultiRunStrategy::CompactWithElst && export.plan_id.is_none() =>
+            {
+                crate::logging::log(format!(
+                    "Exportação {export_id} (SaveLast) requer divisão por trecho (SplitByRunNo): motivo={reason}"
+                ));
+                plan_remux_selection(
+                    &init_abs,
+                    &sources,
+                    export.in_ms,
+                    export.out_ms,
+                    mode,
+                    MultiRunStrategy::SplitByRunNo,
+                )?
+            }
+            Err(err) => return Err(err),
+        };
         let mut last = std::time::Instant::now();
         let mut copied = 0u64;
         crate::media::remux::execute_with_progress(
@@ -2627,12 +2774,26 @@ pub fn execute_queued_export_job(
 
     match run_result {
         Ok(report) => {
+            let written_paths: Vec<String> = report
+                .files
+                .iter()
+                .map(|a| a.path.to_string_lossy().to_string())
+                .collect();
+            if report.files.len() > 1 {
+                crate::logging::log(format!(
+                    "Exportação {export_id} concluída em {} partes ({:?}): {}",
+                    report.files.len(),
+                    report.strategy,
+                    written_paths.join(", ")
+                ));
+            }
             let primary_checksum = report
                 .files
                 .first()
                 .map(|a| a.sha256_hex.as_str())
                 .unwrap_or("");
             let total_output_bytes: u64 = report.files.iter().map(|a| a.size_bytes).sum();
+            let _ = index.set_export_output_paths(export_id, &written_paths);
             index
                 .mark_export_local_ready(
                     export_id,

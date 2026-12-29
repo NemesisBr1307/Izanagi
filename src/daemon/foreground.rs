@@ -76,6 +76,22 @@ pub fn current() -> u64 {
     unsafe { GetForegroundWindow().0 as u64 }
 }
 
+pub fn is_window_valid(hwnd: u64) -> bool {
+    if hwnd == 0 {
+        return false;
+    }
+    let h = HWND(hwnd as *mut std::ffi::c_void);
+    unsafe { IsWindow(h).as_bool() }
+}
+
+pub fn is_minimized(hwnd: u64) -> bool {
+    if hwnd == 0 {
+        return false;
+    }
+    let h = HWND(hwnd as *mut std::ffi::c_void);
+    unsafe { IsWindow(h).as_bool() && IsIconic(h).as_bool() }
+}
+
 // O PID vem do handle de processo criado pelo daemon, nunca de um HWND enviado por IPC.
 pub fn signal_ui(pid: u32, close: bool) -> bool {
     struct Target {

@@ -754,14 +754,13 @@ pub(crate) fn execute_with_progress(
             } else {
                 for (part_idx, run) in plan.run_tracks.iter().enumerate() {
                     if is_cancelled(cancel_flag) {
-                        // Limpa arquivos parciais/já gerados desta operação cancelada.
                         for done in &files {
                             let _ = fs::remove_file(&done.path);
                         }
                         return Err(RemuxError::Cancelled);
                     }
                     let part_path = derive_split_part_path(output_path, part_idx + 1);
-                    let artifact = write_single_fast_start_mp4(
+                    match write_single_fast_start_mp4(
                         &init_tracks,
                         &plan.sources,
                         std::slice::from_ref(run),
@@ -769,8 +768,16 @@ pub(crate) fn execute_with_progress(
                         &part_path,
                         cancel_flag,
                         progress,
-                    )?;
-                    files.push(artifact);
+                    ) {
+                        Ok(artifact) => files.push(artifact),
+                        Err(err) => {
+                            // Remove qualquer parte já gravada nesta operação para não deixar `_part01` órfão.
+                            for done in &files {
+                                let _ = fs::remove_file(&done.path);
+                            }
+                            return Err(err);
+                        }
+                    }
                 }
             }
         }
@@ -798,6 +805,147 @@ pub fn derive_split_part_path(base_output: &Path, part_index_1based: usize) -> P
         .and_then(|s| s.to_str())
         .unwrap_or("mp4");
     base_output.with_file_name(format!("{stem}_part{part_index_1based:02}.{ext}"))
+}
+
+const WINDOWS_RESERVED_FILENAMES: &[&str] = &[
+    "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
+    "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+];
+
+/// Higieniza o nome do jogo para uso seguro em nomes de arquivo no Windows:
+/// remove `\ / : * ? " < > |`, caracteres de controle, espaços duplicados, pontos/espaços no fim
+/// e nomes reservados (`CON`, `PRN`, `AUX`, `NUL`, `COM1..9`, `LPT1..9`). Fallback: `"Clipe"`.
+pub fn sanitize_export_game_name(raw: &str) -> String {
+    let mut cleaned = String::with_capacity(raw.len());
+    let mut prev_space = false;
+
+    for ch in raw.chars() {
+        let invalid = matches!(
+            ch,
+            '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|'
+        ) || ch.is_control();
+        if invalid || ch.is_whitespace() {
+            if !prev_space && !cleaned.is_empty() {
+                cleaned.push(' ');
+                prev_space = true;
+            }
+        } else {
+            cleaned.push(ch);
+            prev_space = false;
+        }
+    }
+
+    let trimmed = cleaned.trim_matches(|c: char| c == ' ' || c == '.');
+    let mut truncated: String = trimmed.chars().take(64).collect();
+    truncated = truncated
+        .trim_matches(|c: char| c == ' ' || c == '.')
+        .to_string();
+
+    if truncated.is_empty() {
+        return "Clipe".to_string();
+    }
+
+    let base_token = truncated
+        .split('.')
+        .next()
+        .unwrap_or(&truncated)
+        .trim()
+        .to_ascii_uppercase();
+    if WINDOWS_RESERVED_FILENAMES.contains(&base_token.as_str()) {
+        return format!("{truncated}_Clipe");
+    }
+
+    truncated
+}
+
+/// Formata componentes de data/hora local no padrão `YYYY-MM-DD_HH-mm-ss`.
+pub fn format_export_timestamp_parts(
+    year: u16,
+    month: u16,
+    day: u16,
+    hour: u16,
+    minute: u16,
+    second: u16,
+) -> String {
+    format!("{year:04}-{month:02}-{day:02}_{hour:02}-{minute:02}-{second:02}")
+}
+
+/// Retorna a data/hora local atual formatada como `YYYY-MM-DD_HH-mm-ss`
+/// (via Win32 `GetLocalTime` no Windows; fallback UTC em outros sistemas).
+pub fn format_local_timestamp_for_filename() -> String {
+    #[cfg(windows)]
+    {
+        let st = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+        format_export_timestamp_parts(
+            st.wYear,
+            st.wMonth,
+            st.wDay,
+            st.wHour,
+            st.wMinute,
+            st.wSecond,
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        let secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        let (year, month, day, hour, minute, second) = unix_secs_to_utc_parts(secs);
+        format_export_timestamp_parts(year, month, day, hour, minute, second)
+    }
+}
+
+#[cfg(not(windows))]
+fn unix_secs_to_utc_parts(secs: i64) -> (u16, u16, u16, u16, u16, u16) {
+    let days = secs.div_euclid(86_400);
+    let rem = secs.rem_euclid(86_400);
+    let hour = (rem / 3600) as u16;
+    let minute = ((rem % 3600) / 60) as u16;
+    let second = (rem % 60) as u16;
+
+    // Algoritmo civil_from_days (Howard Hinnant).
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = (y + if m <= 2 { 1 } else { 0 }).max(1970) as u16;
+    (year, m as u16, d as u16, hour, minute, second)
+}
+
+/// Gera o caminho legível e único `<NomeDoJogo>_<YYYY-MM-DD>_<HH-mm-ss>[_edicao][_N].mp4`
+/// evitando colisões tanto com `<base>.mp4` quanto com `<base>_part01.mp4`.
+pub fn build_unique_export_path(
+    export_root: &Path,
+    game_name: &str,
+    mode: ExportMode,
+    timestamp: &str,
+) -> PathBuf {
+    let clean_game = sanitize_export_game_name(game_name);
+    let mode_suffix = match mode {
+        ExportMode::Mixed => "",
+        ExportMode::Editing => "_edicao",
+    };
+    let stem = format!("{clean_game}_{timestamp}{mode_suffix}");
+
+    let first = export_root.join(format!("{stem}.mp4"));
+    if !first.exists() && !derive_split_part_path(&first, 1).exists() {
+        return first;
+    }
+
+    for counter in 2u32..10_000 {
+        let candidate = export_root.join(format!("{stem}_{counter}.mp4"));
+        if !candidate.exists() && !derive_split_part_path(&candidate, 1).exists() {
+            return candidate;
+        }
+    }
+
+    export_root.join(format!("{stem}_extra.mp4"))
 }
 
 #[derive(Debug, Clone)]

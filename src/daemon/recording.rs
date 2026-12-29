@@ -56,7 +56,13 @@ struct Sound {
     reconcile: Instant,
 }
 impl Sound {
-    fn start(c: &AppConfig, mode: AudioCaptureMode, run: u32, pts: i64) -> Result<Self> {
+    fn start(
+        c: &AppConfig,
+        mode: AudioCaptureMode,
+        run: u32,
+        pts: i64,
+        mic_telemetry: Arc<ActiveMicTelemetry>,
+    ) -> Result<Self> {
         let mut mixer = AudioMixer48k::new(mode, c.audio.clone());
         if run > 1 {
             mixer.resume_run(run, pts);
@@ -70,11 +76,14 @@ impl Sound {
                 Source::new(AudioSourceKind::Game),
                 Source::new(AudioSourceKind::Discord),
             ],
-            mic: MicrophoneCapturer::start(MicrophoneConfig {
-                enabled: c.audio.microphone_enabled,
-                muted: c.audio.mic_muted,
-                device_id: None,
-            }),
+            mic: MicrophoneCapturer::start_with_telemetry(
+                MicrophoneConfig {
+                    enabled: c.audio.microphone_enabled,
+                    muted: c.audio.mic_muted,
+                    device_id: None,
+                },
+                Some(mic_telemetry),
+            ),
             mixer,
             enc,
             packets: AudioFragmentSegmenter::new(),
@@ -153,6 +162,7 @@ pub(super) struct Recording {
     run: Option<Run>,
     video: Option<VideoFragmentAssembler>,
     stored: Option<(i64, [u8; 32])>,
+    last_published_segment: Option<(i64, u32, u64, u64)>,
     check_tail: Instant,
     segment_start: u64,
 }
@@ -222,10 +232,22 @@ impl Recording {
             run: None,
             video: None,
             stored: None,
+            last_published_segment: None,
             check_tail: Instant::now(),
             segment_start: 0,
         }
     }
+
+    /// Aplica alterações não-estruturais (export_root, retenção, ganhos/mutes, regras de pausa)
+    /// sem derrubar o pipeline de captura ativo nem reiniciar `session_id`/`run_no`.
+    pub fn update_non_media_config(&mut self, cfg: AppConfig) {
+        if let Some(r) = &mut self.run {
+            r.sound.mic.set_muted(cfg.audio.mic_muted);
+            r.sound.mixer.set_mix_config(cfg.audio.clone());
+        }
+        self.cfg = cfg;
+    }
+
     pub fn start(
         &mut self,
         s: ActiveSession,
@@ -240,7 +262,7 @@ impl Recording {
         let now = s.clock.relative_100ns(db.clock.now_qpc())?;
         self.segment_start = (now / 10000) as u64;
         let c = &self.cfg;
-        let sound = Sound::start(c, mode, run, now)?;
+        let sound = Sound::start(c, mode, run, now, db.router.active_mic_telemetry())?;
         let mut config = WgcCaptureConfig::for_window(s.runtime.hwnd);
         config.max_output_width = c.max_width;
         config.max_output_height = c.max_height;
@@ -312,8 +334,22 @@ impl Recording {
                 });
             }
         }
-        r.images
-            .extend(r.thumbs.poll_results().iter().map(|p| p.to_payload()));
+        for encoded_thumb in r.thumbs.poll_results() {
+            let payload = encoded_thumb.to_payload();
+            if let (Some((session_id, _)), Some((seg_id, seq, seg_start, seg_end))) =
+                (self.stored, self.last_published_segment)
+            {
+                if payload.timestamp_ms >= seg_start && payload.timestamp_ms < seg_end {
+                    if let Ok(params) =
+                        write_thumbnail_atomic_unsynced(&db.root, session_id, seq, &payload)
+                    {
+                        let _ = db.index.attach_thumbnail_to_ready_segment(seg_id, &params);
+                    }
+                    continue;
+                }
+            }
+            r.images.push(payload);
+        }
         let mut newest = None;
         for ev in r.wgc.events().try_iter() {
             match ev {
@@ -456,7 +492,11 @@ impl Recording {
         images.retain(|i| i.timestamp_ms >= seg.start_ms);
         db.reserve(&self.cfg, MAX_FRAGMENT_BYTES)?;
         let mask = r.sound.mixer.current_source_mask();
-        publish_sealed_five_track_segment(
+        let seg_start = seg.start_ms;
+        let seg_end = seg.end_ms;
+        let seg_run = seg.run_no;
+        let seg_seq = seg.seq;
+        let published = publish_sealed_five_track_segment(
             &SegmentWriter::new(),
             &mut db.index,
             &db.root,
@@ -469,6 +509,16 @@ impl Recording {
             images,
             pins,
         )?;
+        self.last_published_segment = Some((published.segment_id, seg_seq, seg_start, seg_end));
+        crate::logging::log(format!(
+            "Segmento selado: id={} session={} run={} seq={} dur={}ms thumbs={}",
+            published.segment_id,
+            id,
+            seg_run,
+            seg_seq,
+            seg_end.saturating_sub(seg_start),
+            published.thumbnails_written
+        ));
         r.pending = None;
         Ok(())
     }
@@ -492,12 +542,15 @@ impl Recording {
             out_ms
         };
         let ready_segment_ids = select_ready_segment_ids_for_save_last(&ready, in_ms, out_ms);
-        let local_path = self
-            .cfg
-            .export_root
-            .join(format!("Izanagi-{request_key}.mp4"))
-            .to_string_lossy()
-            .into_owned();
+        let timestamp = crate::media::format_local_timestamp_for_filename();
+        let local_path = crate::media::build_unique_export_path(
+            &self.cfg.export_root,
+            &game_name,
+            ExportMode::Mixed,
+            &timestamp,
+        )
+        .to_string_lossy()
+        .into_owned();
         db.index.create_save_last_export(&CreateSaveLastParams {
             request_key,
             session_id: id,

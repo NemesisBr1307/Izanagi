@@ -2,6 +2,7 @@ pub mod microphone;
 pub mod mixer;
 pub mod process_loopback;
 pub mod resample;
+pub mod vu;
 
 use std::fmt;
 
@@ -42,12 +43,17 @@ impl fmt::Display for AudioError {
 impl std::error::Error for AudioError {}
 
 pub use microphone::{
-    list_microphone_devices, CaptureDeviceInfo, MicrophoneCapturer, MicrophoneConfig,
-    MicrophoneStatus,
+    list_microphone_devices, ActiveMicTelemetry, CaptureDeviceInfo, MicMeterSample,
+    MicrophoneCapturer, MicrophoneConfig, MicrophoneStatus, OnDemandMicMeter,
 };
 pub use mixer::{
     f32_stereo_to_pcm16_interleaved, AudioMixer48k, MixedAudioBlock, MixerTelemetry, PeakLimiter,
     DEFAULT_LIMITER_CEILING,
+};
+pub use vu::{
+    apply_mic_gain_and_mute, classify_vu_band, dbfs_to_normalized, format_dbfs_readout,
+    linear_to_dbfs, MicVuMeterState, VuBand, VU_CLIP_HOLD_MS, VU_CLIP_THRESHOLD_DBFS,
+    VU_MIN_DBFS, VU_PEAK_DECAY_DB_PER_SEC, VU_PEAK_HOLD_MS, VU_YELLOW_THRESHOLD_DBFS,
 };
 pub use process_loopback::{
     collect_ancestor_pids, collect_descendant_pids, decode_pcm_packet_to_stereo_f32,

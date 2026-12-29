@@ -1,3 +1,7 @@
+use crate::audio::{
+    dbfs_to_normalized, MicVuMeterState, VU_CLIP_THRESHOLD_DBFS, VU_MIN_DBFS,
+    VU_YELLOW_THRESHOLD_DBFS,
+};
 use crate::daemon::config::{
     AppConfig, ConfigPatch, DEFAULT_ESTIMATED_JPEG_BYTES, DEFAULT_THUMBNAIL_INTERVAL_SECS,
     GB_DECIMAL,
@@ -208,6 +212,8 @@ impl SettingsDraft {
             stability_ms: Some(self.config.stability_ms),
             strict_mode: Some(self.config.strict_mode),
             auto_record_on_start: Some(self.config.auto_record_on_start),
+            pause_when_minimized: Some(self.config.pause_when_minimized),
+            pause_on_focus_loss: Some(self.config.pause_on_focus_loss),
             allow_software_h264: Some(self.config.allow_software_h264),
             ultrawide_16_9_crop: Some(self.config.ultrawide_16_9_crop),
             audio: Some(self.config.audio.clone()),
@@ -216,6 +222,16 @@ impl SettingsDraft {
             known_catalog: None,
         }
     }
+}
+
+/// Estado local da interface para o medidor VU em tempo real do microfone na aba Configurações.
+#[derive(Debug, Clone, Default)]
+pub struct MicTestUiState {
+    pub active: bool,
+    pub meter: MicVuMeterState,
+    pub device_name: Option<String>,
+    pub error: Option<String>,
+    pub using_active_recording: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -228,6 +244,7 @@ pub enum SettingsUiAction {
     PickFolder(DialogTarget),
     PickExecutables(DialogTarget),
     TestOptionalService(OptionalService),
+    ToggleMicTest(bool),
 }
 
 fn split_display_name_and_path(entry: &str) -> (String, Option<&str>) {
@@ -254,6 +271,7 @@ fn split_display_name_and_path(entry: &str) -> (String, Option<&str>) {
 pub fn render_settings_panel(
     ui: &mut egui::Ui,
     draft: &mut SettingsDraft,
+    mic_test: &MicTestUiState,
     discord_rpc_compiled: bool,
     drive_compiled: bool,
     dialog_open: bool,
@@ -559,6 +577,9 @@ pub fn render_settings_panel(
                     draft.dirty = true;
                 }
             });
+
+            ui.add_space(4.0);
+            render_mic_vu_tester(ui, draft, mic_test, &mut action);
         });
 
         ui.add_space(8.0);
@@ -592,6 +613,24 @@ pub fn render_settings_panel(
                 .checkbox(
                     &mut draft.config.strict_mode,
                     "Modo estrito (aceitar apenas executáveis na allowlist explícita)",
+                )
+                .changed()
+            {
+                draft.dirty = true;
+            }
+            if ui
+                .checkbox(
+                    &mut draft.config.pause_when_minimized,
+                    "Pausar gravação quando o jogo for minimizado",
+                )
+                .changed()
+            {
+                draft.dirty = true;
+            }
+            if ui
+                .checkbox(
+                    &mut draft.config.pause_on_focus_loss,
+                    "Pausar gravação ao dar Alt-Tab / perder foco (desmarcado = grava em segundo plano)",
                 )
                 .changed()
             {
@@ -766,6 +805,142 @@ pub fn render_settings_panel(
     });
 
     action
+}
+
+fn render_mic_vu_tester(
+    ui: &mut egui::Ui,
+    draft: &SettingsDraft,
+    mic_test: &MicTestUiState,
+    action: &mut Option<SettingsUiAction>,
+) {
+    ui.horizontal_wrapped(|ui| {
+        let button = if mic_test.active {
+            egui::Button::new("Parar teste").fill(egui::Color32::from_rgb(165, 65, 65))
+        } else {
+            egui::Button::new("Testar microfone")
+        };
+        if ui.add(button).clicked() {
+            *action = Some(SettingsUiAction::ToggleMicTest(!mic_test.active));
+        }
+
+        // Barra horizontal VU (-60 .. 0 dBFS) com zonas verde/amarela/vermelha e peak-hold.
+        let desired = egui::vec2(220.0, 14.0);
+        let (rect, _resp) = ui.allocate_exact_size(desired, egui::Sense::hover());
+        let painter = ui.painter();
+        painter.rect_filled(rect, 3.0, egui::Color32::from_gray(28));
+
+        let level = if mic_test.active {
+            mic_test.meter.normalized_level()
+        } else {
+            0.0
+        };
+        let yellow_norm = dbfs_to_normalized(VU_YELLOW_THRESHOLD_DBFS);
+        let red_norm = dbfs_to_normalized(VU_CLIP_THRESHOLD_DBFS);
+        let width = rect.width();
+
+        if level > 0.0 {
+            let green_end = level.min(yellow_norm);
+            if green_end > 0.0 {
+                let r = egui::Rect::from_min_max(
+                    rect.min,
+                    egui::pos2(rect.left() + width * green_end, rect.bottom()),
+                );
+                painter.rect_filled(r, 2.0, egui::Color32::from_rgb(72, 200, 110));
+            }
+            if level > yellow_norm {
+                let yellow_end = level.min(red_norm);
+                let r = egui::Rect::from_min_max(
+                    egui::pos2(rect.left() + width * yellow_norm, rect.top()),
+                    egui::pos2(rect.left() + width * yellow_end, rect.bottom()),
+                );
+                painter.rect_filled(r, 0.0, egui::Color32::from_rgb(235, 195, 55));
+            }
+            if level > red_norm {
+                let r = egui::Rect::from_min_max(
+                    egui::pos2(rect.left() + width * red_norm, rect.top()),
+                    egui::pos2(rect.left() + width * level, rect.bottom()),
+                );
+                painter.rect_filled(r, 0.0, egui::Color32::from_rgb(235, 70, 70));
+            }
+        }
+
+        // Marcações discretas da escala (-18 dBFS, -6 dBFS, -1 dBFS).
+        for tick_db in [-18.0_f32, VU_YELLOW_THRESHOLD_DBFS, VU_CLIP_THRESHOLD_DBFS] {
+            let x = rect.left() + width * dbfs_to_normalized(tick_db);
+            painter.line_segment(
+                [egui::pos2(x, rect.top()), egui::pos2(x, rect.bottom())],
+                egui::Stroke::new(1.0, egui::Color32::from_rgba_unmultiplied(255, 255, 255, 45)),
+            );
+        }
+
+        // Indicador peak-hold com decaimento suave.
+        if mic_test.active {
+            let peak_norm = mic_test.meter.normalized_peak_hold();
+            if peak_norm > 0.0 {
+                let px = (rect.left() + width * peak_norm).clamp(rect.left() + 1.0, rect.right() - 1.0);
+                let peak_color = if mic_test.meter.peak_hold_dbfs >= VU_CLIP_THRESHOLD_DBFS {
+                    egui::Color32::from_rgb(255, 90, 90)
+                } else if mic_test.meter.peak_hold_dbfs >= VU_YELLOW_THRESHOLD_DBFS {
+                    egui::Color32::from_rgb(255, 220, 90)
+                } else {
+                    egui::Color32::from_gray(240)
+                };
+                painter.line_segment(
+                    [egui::pos2(px, rect.top() + 1.0), egui::pos2(px, rect.bottom() - 1.0)],
+                    egui::Stroke::new(2.0, peak_color),
+                );
+            }
+        }
+
+        painter.rect_stroke(
+            rect,
+            3.0,
+            egui::Stroke::new(1.0, egui::Color32::from_gray(75)),
+            egui::StrokeKind::Inside,
+        );
+
+        let readout = if mic_test.active {
+            mic_test.meter.readout()
+        } else {
+            format!("Inativo ({} dBFS)", VU_MIN_DBFS as i32)
+        };
+        ui.monospace(readout);
+
+        if mic_test.active && mic_test.meter.is_clipping() {
+            ui.colored_label(egui::Color32::from_rgb(245, 75, 75), "CLIP!");
+        }
+    });
+
+    if let Some(err) = &mic_test.error {
+        ui.colored_label(
+            egui::Color32::from_rgb(235, 95, 95),
+            format!("Teste de microfone indisponível: {err}"),
+        );
+    } else if mic_test.active {
+        let dev = mic_test
+            .device_name
+            .as_deref()
+            .unwrap_or("Microfone padrão do Windows");
+        let source = if mic_test.using_active_recording {
+            " (via gravação ativa)"
+        } else {
+            ""
+        };
+        ui.small(format!(
+            "Entrada: {dev}{source} | Zona saudável: -18 a -6 dBFS (ganho/mute do rascunho aplicados ao vivo)"
+        ));
+    } else {
+        ui.small("Teste o volume em tempo real antes de salvar (zona saudável: -18 a -6 dBFS).");
+    }
+
+    if mic_test.active && draft.config.audio.mic_muted {
+        ui.colored_label(
+            egui::Color32::from_rgb(235, 190, 75),
+            "Aviso: 'Mutar Mic' está marcado no rascunho — o medidor mostra silêncio.",
+        );
+    } else if mic_test.active && !draft.config.audio.microphone_enabled {
+        ui.small("Nota: captura de microfone está desabilitada para gravação, mas o teste monitora a entrada padrão.");
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

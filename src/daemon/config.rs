@@ -47,6 +47,10 @@ impl Default for AudioMixConfig {
     }
 }
 
+fn default_pause_when_minimized() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AppConfig {
     pub revision: u64,
@@ -65,6 +69,12 @@ pub struct AppConfig {
     pub reconcile_interval_ms: u64,
     pub strict_mode: bool,
     pub auto_record_on_start: bool,
+    /// Pausar automaticamente quando a janela do jogo for minimizada (`IsIconic`).
+    #[serde(default = "default_pause_when_minimized")]
+    pub pause_when_minimized: bool,
+    /// Pausar automaticamente quando o jogo perder foco sem minimizar (ex.: Alt-Tab rápido).
+    #[serde(default)]
+    pub pause_on_focus_loss: bool,
     pub allow_software_h264: bool,
     pub ultrawide_16_9_crop: bool,
     pub audio: AudioMixConfig,
@@ -95,6 +105,8 @@ impl Default for AppConfig {
             reconcile_interval_ms: DEFAULT_RECONCILE_INTERVAL_MS,
             strict_mode: false,
             auto_record_on_start: false,
+            pause_when_minimized: true,
+            pause_on_focus_loss: false,
             allow_software_h264: false,
             ultrawide_16_9_crop: false,
             audio: AudioMixConfig::default(),
@@ -137,6 +149,10 @@ pub struct ConfigPatch {
     pub stability_ms: Option<u64>,
     pub strict_mode: Option<bool>,
     pub auto_record_on_start: Option<bool>,
+    #[serde(default)]
+    pub pause_when_minimized: Option<bool>,
+    #[serde(default)]
+    pub pause_on_focus_loss: Option<bool>,
     pub allow_software_h264: Option<bool>,
     pub ultrawide_16_9_crop: Option<bool>,
     pub audio: Option<AudioMixConfig>,
@@ -237,6 +253,21 @@ impl AppConfig {
             }
         }
         self.known_catalog = deduped;
+    }
+
+    /// Indica se a mudança entre duas configurações exige recriar o pipeline de mídia ou
+    /// alternar o volume do buffer (evitando interromper sessão/run ativos quando apenas regras
+    /// de detecção, export_root, retenção ou opções de pausa mudam).
+    pub fn affects_active_media_pipeline(&self, other: &Self) -> bool {
+        self.buffer_root != other.buffer_root
+            || self.max_width != other.max_width
+            || self.max_height != other.max_height
+            || self.fps != other.fps
+            || self.video_bitrate_bps != other.video_bitrate_bps
+            || self.aac_bitrate_bps != other.aac_bitrate_bps
+            || self.ultrawide_16_9_crop != other.ultrawide_16_9_crop
+            || self.allow_software_h264 != other.allow_software_h264
+            || self.audio != other.audio
     }
 
     /// Valida todos os limites, ganhos e restrições de diretório da spec (seções 1, 5, 7.1 e 7.3).
@@ -374,6 +405,12 @@ impl AppConfig {
         }
         if let Some(v) = patch.auto_record_on_start {
             candidate.auto_record_on_start = v;
+        }
+        if let Some(v) = patch.pause_when_minimized {
+            candidate.pause_when_minimized = v;
+        }
+        if let Some(v) = patch.pause_on_focus_loss {
+            candidate.pause_on_focus_loss = v;
         }
         if let Some(v) = patch.allow_software_h264 {
             candidate.allow_software_h264 = v;

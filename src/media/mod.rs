@@ -167,12 +167,14 @@ pub use init::{
     validate_init_segment, InitSegmentConfig, ParsedInitInfo,
 };
 pub use remux::{
-    compute_co64_and_mdat_layout, derive_split_part_path, execute_remux_plan, inspect_exported_mp4,
-    inspect_exported_mp4_bytes, parse_init_track_descriptors, plan_remux_selection,
-    read_fragment_sample_index, ExportedMp4Artifact, IndexedFragment, IndexedTrackFragment,
-    IndexedTrackSample, InitTrackDescriptor, InspectedExportedMp4, InspectedExportedTrack,
-    MdatLayout64, MultiRunStrategy, PlannedRunSlice, PreparedRemuxPlan, RemuxError,
-    RemuxOutputReport, RemuxPlanSummary, RemuxSourceFragment, REMUX_STREAM_BUFFER_BYTES,
+    build_unique_export_path, compute_co64_and_mdat_layout, derive_split_part_path,
+    execute_remux_plan, format_export_timestamp_parts, format_local_timestamp_for_filename,
+    inspect_exported_mp4, inspect_exported_mp4_bytes, parse_init_track_descriptors,
+    plan_remux_selection, read_fragment_sample_index, sanitize_export_game_name,
+    ExportedMp4Artifact, IndexedFragment, IndexedTrackFragment, IndexedTrackSample,
+    InitTrackDescriptor, InspectedExportedMp4, InspectedExportedTrack, MdatLayout64,
+    MultiRunStrategy, PlannedRunSlice, PreparedRemuxPlan, RemuxError, RemuxOutputReport,
+    RemuxPlanSummary, RemuxSourceFragment, REMUX_STREAM_BUFFER_BYTES,
 };
 pub use samples::{
     annex_b_to_avcc, avcc_contains_idr, extract_sps_pps_from_annex_b, parse_annex_b_nalus,

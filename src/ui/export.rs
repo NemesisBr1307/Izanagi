@@ -621,6 +621,7 @@ pub enum ExportUiAction {
     SwitchStrategy(MultiRunStrategy),
     CancelExportJob(i64),
     RefreshExports,
+    RevealInExplorer(String),
 }
 
 /// Renderiza a barra de seleção In/Out, alerta explícito de pausas compactadas,
@@ -897,7 +898,36 @@ pub fn render_exports_history_panel(
                 });
 
                 ui.add(egui::ProgressBar::new(progress).desired_height(6.0));
-                ui.small(format!("Arquivo: {}", exp.local_path));
+                let resolved_paths = item.resolved_output_paths();
+                if resolved_paths.len() <= 1 {
+                    let display_path = resolved_paths
+                        .first()
+                        .map(String::as_str)
+                        .unwrap_or(exp.local_path.as_str());
+                    ui.horizontal_wrapped(|ui| {
+                        ui.small(format!("Arquivo: {display_path}"));
+                        if exp.state == ExportDbState::LocalReady
+                            && !display_path.is_empty()
+                            && ui.small_button("Mostrar no Explorer").clicked()
+                        {
+                            action =
+                                Some(ExportUiAction::RevealInExplorer(display_path.to_string()));
+                        }
+                    });
+                } else {
+                    ui.small(format!("Arquivos ({} partes):", resolved_paths.len()));
+                    for (idx, part_path) in resolved_paths.iter().enumerate() {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.small(format!("Parte {:02}: {part_path}", idx + 1));
+                            if exp.state == ExportDbState::LocalReady
+                                && ui.small_button("Mostrar no Explorer").clicked()
+                            {
+                                action =
+                                    Some(ExportUiAction::RevealInExplorer(part_path.clone()));
+                            }
+                        });
+                    }
+                }
                 if let Some(code) = &item.error_code {
                     ui.colored_label(
                         egui::Color32::from_rgb(230, 110, 110),

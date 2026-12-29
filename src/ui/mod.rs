@@ -19,7 +19,8 @@ pub use preview::{
     DEFAULT_DECODE_QUEUE_CAPACITY, DEFAULT_THUMBNAIL_LRU_CAPACITY,
 };
 pub use settings::{
-    dedup_exe_list_case_insensitive, render_settings_panel, SettingsDraft, SettingsUiAction,
+    dedup_exe_list_case_insensitive, render_settings_panel, MicTestUiState, SettingsDraft,
+    SettingsUiAction,
 };
 pub use timeline::{
     analyze_selection_pauses, color32_from_rgb, render_timeline_panel, PauseCrossingAnalysis,
@@ -215,14 +216,20 @@ struct IzanagiUiApp {
     status: Option<DaemonStatusSnapshot>,
     lifecycle: UiLifecycleState,
     active_tab: UiTab,
+    prev_tab: UiTab,
     timeline: TimelineState,
     preview_mgr: PreviewTextureManager,
     export_ctrl: SelectionExportController,
     exports_history: Vec<ExportOutcomeRecord>,
     settings: SettingsDraft,
+    mic_test: MicTestUiState,
+    last_mic_poll: std::time::Instant,
+    last_seen_segment_id: i64,
+    last_seen_ready_count: u64,
+    last_seen_storage_gen: u64,
+    timeline_needs_refresh: bool,
     dialogs: NativeDialogController,
     save_last_seconds: u32,
-    export_seq_counter: u64,
     feedback: String,
     pending_close_command: bool,
 }
@@ -297,6 +304,9 @@ impl IzanagiUiApp {
             match result {
                 Ok(Connection::Connected(client, status)) => {
                     log(format!("IPC conectado ao daemon pid={}", status.daemon_pid));
+                    self.last_seen_segment_id = status.latest_segment_id;
+                    self.last_seen_ready_count = status.ready_segments_count;
+                    self.last_seen_storage_gen = status.storage_generation;
                     self.client = Some(client);
                     self.status = Some(status);
                     self.feedback = "Conectado ao daemon".into();
@@ -370,14 +380,20 @@ impl IzanagiUiApp {
             status: None,
             lifecycle: UiLifecycleState::new(),
             active_tab: UiTab::Timeline,
+            prev_tab: UiTab::Timeline,
             timeline: TimelineState::new(now_ms),
             preview_mgr: PreviewTextureManager::new(DEFAULT_THUMBNAIL_LRU_CAPACITY),
             export_ctrl: SelectionExportController::new(),
             exports_history: Vec::new(),
             settings: SettingsDraft::default(),
+            mic_test: MicTestUiState::default(),
+            last_mic_poll: std::time::Instant::now(),
+            last_seen_segment_id: 0,
+            last_seen_ready_count: 0,
+            last_seen_storage_gen: 0,
+            timeline_needs_refresh: false,
             dialogs: NativeDialogController::new(),
             save_last_seconds,
-            export_seq_counter: 1,
             feedback: "Conectando ao daemon local...".to_string(),
             pending_close_command: false,
         }
@@ -400,9 +416,32 @@ impl IzanagiUiApp {
     fn refresh_status(&mut self) {
         match self.send_command(IpcCommand::GetStatus) {
             Ok(IpcResponsePayload::Status(snapshot)) => {
+                let storage_swapped = snapshot.storage_generation != self.last_seen_storage_gen;
+                let segments_changed = snapshot.latest_segment_id != self.last_seen_segment_id
+                    || snapshot.ready_segments_count != self.last_seen_ready_count;
+
+                self.last_seen_storage_gen = snapshot.storage_generation;
+                self.last_seen_segment_id = snapshot.latest_segment_id;
+                self.last_seen_ready_count = snapshot.ready_segments_count;
                 self.status = Some(snapshot);
+
                 if self.feedback.is_empty() {
                     self.feedback = "Conectado ao daemon local via Named Pipe.".to_string();
+                }
+
+                if storage_swapped {
+                    self.preview_mgr.clear_all();
+                    self.timeline = TimelineState::new(current_utc_ms());
+                    self.export_ctrl = SelectionExportController::new();
+                    self.refresh_config(false);
+                    self.reload_timeline_window();
+                    self.refresh_exports_list();
+                } else if segments_changed {
+                    if self.active_tab == UiTab::Timeline {
+                        self.reload_timeline_window();
+                    } else {
+                        self.timeline_needs_refresh = true;
+                    }
                 }
             }
             Ok(IpcResponsePayload::Error(err)) => {
@@ -525,12 +564,48 @@ impl IzanagiUiApp {
     }
 
     fn reload_timeline_window(&mut self) {
+        self.timeline_needs_refresh = false;
         let now_ms = current_utc_ms();
-        if self.timeline.window_end_utc_ms < now_ms {
-            self.timeline.window_end_utc_ms = now_ms.saturating_add(60_000);
-        }
+        self.timeline.window_end_utc_ms = now_ms.saturating_add(60_000);
         self.timeline.clear_entries();
         self.load_timeline_page(None);
+
+        // Se a janela inicial (ex.: últimas 2h) veio vazia mas o SQLite possui segmentos prontos,
+        // amplia automaticamente a janela UTC para carregar os segmentos existentes sem ficar preso em 0.
+        if self.timeline.entries.is_empty()
+            && self
+                .status
+                .as_ref()
+                .is_some_and(|s| s.ready_segments_count > 0)
+        {
+            self.timeline.window_start_utc_ms = 0;
+            self.timeline.window_end_utc_ms = now_ms.saturating_add(60_000);
+            self.load_timeline_page(None);
+            if let (Some(first), Some(last)) =
+                (self.timeline.entries.first(), self.timeline.entries.last())
+            {
+                self.timeline.window_start_utc_ms =
+                    first.segment.start_utc_ms.saturating_sub(60_000);
+                self.timeline.window_end_utc_ms = last
+                    .segment
+                    .end_utc_ms
+                    .saturating_add(60_000)
+                    .max(now_ms.saturating_add(60_000));
+            }
+        }
+
+        if let Some(sel_sid) = self.timeline.selected_session_id {
+            let still_present = self
+                .timeline
+                .entries
+                .iter()
+                .any(|e| e.segment.session_id == sel_sid);
+            if !still_present {
+                self.timeline.selected_session_id =
+                    self.timeline.entries.last().map(|e| e.segment.session_id);
+            }
+        }
+
         self.sync_default_selection_for_active_session();
         self.refresh_visible_thumbnails_descriptors();
     }
@@ -652,28 +727,103 @@ impl IzanagiUiApp {
         }
     }
 
-    fn build_output_path(&mut self, mode: ExportMode) -> String {
-        let base_dir: PathBuf = self.settings.config.export_root.clone();
-        let game_slug: String = self
-            .export_ctrl
-            .game_name
-            .chars()
-            .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
-            .take(32)
-            .collect();
-        let slug = if game_slug.is_empty() {
-            "clip".to_string()
-        } else {
-            game_slug
-        };
-        let seq = self.export_seq_counter;
-        self.export_seq_counter = self.export_seq_counter.saturating_add(1);
-        let ts = current_utc_ms();
-        let filename = format!("{slug}_{}_{ts}_{seq}.mp4", mode.as_str());
-        base_dir.join(filename).to_string_lossy().to_string()
+    fn build_output_path(&self, mode: ExportMode) -> String {
+        let timestamp = crate::media::format_local_timestamp_for_filename();
+        crate::media::build_unique_export_path(
+            &self.settings.config.export_root,
+            &self.export_ctrl.game_name,
+            mode,
+            &timestamp,
+        )
+        .to_string_lossy()
+        .into_owned()
+    }
+
+    fn stop_mic_test(&mut self) {
+        if !self.mic_test.active {
+            return;
+        }
+        self.mic_test.active = false;
+        self.mic_test.meter.reset();
+        self.mic_test.error = None;
+        self.mic_test.using_active_recording = false;
+        if self.client.is_some() {
+            let _ = self.send_command(IpcCommand::MicTestHeartbeat { active: false });
+        }
+    }
+
+    fn poll_mic_test(&mut self) {
+        if !self.mic_test.active
+            || self.active_tab != UiTab::Settings
+            || self.lifecycle.are_repaints_suspended()
+            || self.client.is_none()
+        {
+            return;
+        }
+        let elapsed = self.last_mic_poll.elapsed();
+        if elapsed < Duration::from_millis(55) {
+            return;
+        }
+        self.last_mic_poll = std::time::Instant::now();
+        match self.send_command(IpcCommand::MicTestHeartbeat { active: true }) {
+            Ok(IpcResponsePayload::MicTestLevel {
+                active,
+                peak_linear,
+                device_name,
+                error,
+                using_active_recording,
+            }) => {
+                self.mic_test.device_name = device_name;
+                self.mic_test.error = error;
+                self.mic_test.using_active_recording = using_active_recording;
+                if active {
+                    self.mic_test.meter.update(
+                        peak_linear,
+                        self.settings.config.audio.mic_gain,
+                        self.settings.config.audio.mic_muted,
+                        elapsed.as_millis() as u64,
+                    );
+                } else {
+                    self.mic_test.active = false;
+                    self.mic_test.meter.reset();
+                }
+            }
+            Ok(IpcResponsePayload::Error(err)) => {
+                self.mic_test.error = Some(err.message);
+                self.mic_test.meter.reset();
+            }
+            Err(err) => {
+                self.mic_test.error = Some(err);
+                self.mic_test.active = false;
+                self.mic_test.meter.reset();
+            }
+            _ => {}
+        }
+    }
+
+    fn reveal_in_explorer(&mut self, path: &str) {
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            let sanitized = path.replace('"', "");
+            let arg = format!("/select,\"{sanitized}\"");
+            if let Err(err) = std::process::Command::new("explorer.exe")
+                .raw_arg(arg)
+                .spawn()
+            {
+                let msg = format!("Não foi possível abrir o Explorer para {path}: {err}");
+                log(&msg);
+                self.feedback = msg;
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            self.feedback = format!("Mostrar no Explorer disponível apenas no Windows ({path}).");
+        }
     }
 
     fn trigger_send_to_tray_close(&mut self, ctx: &egui::Context) {
+        self.stop_mic_test();
         self.preview_mgr.clear_all();
         let mut disp = PipeDispatcher {
             client: &mut self.client,
@@ -711,8 +861,9 @@ impl eframe::App for IzanagiUiApp {
             return;
         }
 
-        // Enquanto minimizada (WM_SIZE / SIZE_MINIMIZED), mantém `--ui` vivo sem repaints, prefetch ou uploads GPU.
+        // Enquanto minimizada (WM_SIZE / SIZE_MINIMIZED), mantém `--ui` vivo sem repaints, prefetch, VU ou uploads GPU.
         if self.lifecycle.are_repaints_suspended() {
+            self.stop_mic_test();
             return;
         }
 
@@ -782,16 +933,16 @@ impl eframe::App for IzanagiUiApp {
                 let toggle_text = if self.status.as_ref().is_some_and(|s| s.recording_active) {
                     "Pausar captura"
                 } else {
-                    "Armar captura"
+                    "Retomar captura"
                 };
                 if ui.button(toggle_text).clicked() {
                     if let Ok(IpcResponsePayload::RecordingToggled { recording_active }) =
                         self.send_command(IpcCommand::ToggleRecording)
                     {
                         self.feedback = if recording_active {
-                            "Captura armada no daemon.".to_string()
+                            "Captura retomada no daemon.".to_string()
                         } else {
-                            "Captura pausada no daemon.".to_string()
+                            "Captura pausada manualmente no daemon.".to_string()
                         };
                         self.refresh_status();
                     }
@@ -852,7 +1003,7 @@ impl eframe::App for IzanagiUiApp {
                                 Some("paused") => "Captura pausada".into(),
                                 Some("fault") => "Falha de captura".into(),
                                 _ if status.recording_active => "Aguardando jogo".into(),
-                                _ => "Detecção desarmada".into(),
+                                _ => "Captura pausada manualmente".into(),
                             }
                         };
                         let state_color = if !status.recording_active {
@@ -992,6 +1143,21 @@ impl eframe::App for IzanagiUiApp {
             });
 
             ui.add_space(6.0);
+
+            if self.active_tab != self.prev_tab {
+                if self.prev_tab == UiTab::Settings {
+                    self.stop_mic_test();
+                }
+                if self.active_tab == UiTab::Timeline
+                    && (self.timeline_needs_refresh || self.timeline.entries.is_empty())
+                {
+                    self.reload_timeline_window();
+                } else if self.active_tab == UiTab::Exports {
+                    self.refresh_exports_list();
+                }
+                self.prev_tab = self.active_tab;
+            }
+            self.poll_mic_test();
 
             match self.active_tab {
                 UiTab::Timeline => {
@@ -1154,7 +1320,9 @@ impl eframe::App for IzanagiUiApp {
                                 );
                                 self.refresh_status();
                             }
-                            ExportUiAction::CancelExportJob(_) | ExportUiAction::RefreshExports => {}
+                            ExportUiAction::CancelExportJob(_)
+                            | ExportUiAction::RefreshExports
+                            | ExportUiAction::RevealInExplorer(_) => {}
                         }
                     }
                 }
@@ -1177,6 +1345,9 @@ impl eframe::App for IzanagiUiApp {
                                 self.refresh_exports_list();
                             }
                             ExportUiAction::RefreshExports => self.refresh_exports_list(),
+                            ExportUiAction::RevealInExplorer(path) => {
+                                self.reveal_in_explorer(&path);
+                            }
                             _ => {}
                         }
                     }
@@ -1195,6 +1366,7 @@ impl eframe::App for IzanagiUiApp {
                     if let Some(set_action) = render_settings_panel(
                         ui,
                         &mut self.settings,
+                        &self.mic_test,
                         discord_compiled,
                         drive_compiled,
                         dialog_open,
@@ -1221,6 +1393,7 @@ impl eframe::App for IzanagiUiApp {
                                             format!("Configurações salvas no daemon (rev {new_rev})."),
                                             false,
                                         );
+                                        self.timeline_needs_refresh = true;
                                         self.refresh_status();
                                         self.refresh_config(false);
                                     }
@@ -1305,13 +1478,31 @@ impl eframe::App for IzanagiUiApp {
                                     }
                                 }
                             }
+                            SettingsUiAction::ToggleMicTest(enable) => {
+                                if enable {
+                                    self.mic_test.active = true;
+                                    self.mic_test.error = None;
+                                    self.mic_test.meter.reset();
+                                    self.last_mic_poll = std::time::Instant::now()
+                                        .checked_sub(Duration::from_millis(60))
+                                        .unwrap_or_else(std::time::Instant::now);
+                                    self.poll_mic_test();
+                                } else {
+                                    self.stop_mic_test();
+                                }
+                            }
                         }
                     }
                 }
             }
         });
 
-        ctx.request_repaint_after(Duration::from_millis(500));
+        let repaint_ms = if self.mic_test.active && self.active_tab == UiTab::Settings {
+            55
+        } else {
+            500
+        };
+        ctx.request_repaint_after(Duration::from_millis(repaint_ms));
     }
 }
 
