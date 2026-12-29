@@ -294,7 +294,7 @@ fn changing_selection_automatically_cancels_previous_planning_row_without_orphan
                     session_id: session.session_id,
                     seq,
                     run_no: 1,
-                    break_reason: BreakReason::None,
+                    break_reason: BreakReason::Initial,
                     start_ms,
                     end_ms,
                     start_utc_ms: base_utc_ms + start_ms as i64,
@@ -304,6 +304,7 @@ fn changing_selection_automatically_cancels_previous_planning_row_without_orphan
                     config_hash_sha256: config_hash_bytes,
                     tracks,
                     thumbnails: Vec::new(),
+                    awaiting_tail_export_ids: Vec::new(),
                 },
             )
             .expect("publish segment");
