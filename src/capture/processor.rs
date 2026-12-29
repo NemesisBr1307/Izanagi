@@ -410,6 +410,92 @@ mod win_processor {
         pub plan: GpuConvertPlan,
     }
 
+    // Algumas GPUs recusam uma entrada BGRA criada apenas com BIND_SHADER_RESOURCE.
+    // Reutilize uma textura compatível só após essa recusa, sem readback para a CPU.
+    struct InputCopy {
+        texture: ID3D11Texture2D,
+        width: u32,
+        height: u32,
+        bindings: u32,
+    }
+
+    fn bgra_input_view(
+        device: &ID3D11Device,
+        context: &ID3D11DeviceContext,
+        video: &ID3D11VideoDevice,
+        enumerator: &ID3D11VideoProcessorEnumerator,
+        source: &ID3D11Texture2D,
+        desc: &D3D11_TEXTURE2D_DESC,
+        cache: &mut Option<InputCopy>,
+    ) -> windows::core::Result<ID3D11VideoProcessorInputView> {
+        use windows::Win32::Foundation::E_INVALIDARG;
+        let view_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
+            FourCC: 0,
+            ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
+            Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 {
+                Texture2D: D3D11_TEX2D_VPIV {
+                    MipSlice: 0,
+                    ArraySlice: 0,
+                },
+            },
+        };
+        let create = |texture: &ID3D11Texture2D| {
+            let mut view = None;
+            unsafe {
+                video.CreateVideoProcessorInputView(
+                    texture,
+                    enumerator,
+                    &view_desc,
+                    Some(&mut view),
+                )?;
+            }
+            view.ok_or_else(|| windows::core::Error::from(E_FAIL))
+        };
+        if cache.as_ref().is_some_and(|c| {
+            c.width != desc.Width || c.height != desc.Height || c.bindings != desc.BindFlags
+        }) {
+            *cache = None;
+        }
+        if desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM
+            || desc.SampleDesc.Count != 1
+            || desc.MipLevels != 1
+            || desc.ArraySize != 1
+            || desc.BindFlags & D3D11_BIND_RENDER_TARGET.0 as u32 != 0
+        {
+            return create(source);
+        }
+        let copy = if let Some(existing) = cache {
+            existing
+        } else {
+            match create(source) {
+                Err(e) if e.code() == E_INVALIDARG => {}
+                result => return result,
+            }
+            let compatible = D3D11_TEXTURE2D_DESC {
+                BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
+                Usage: D3D11_USAGE_DEFAULT,
+                CPUAccessFlags: 0,
+                MiscFlags: 0,
+                ..*desc
+            };
+            let mut texture = None;
+            unsafe {
+                device.CreateTexture2D(&compatible, None, Some(&mut texture))?;
+            }
+            cache.insert(InputCopy {
+                texture: texture.ok_or_else(|| windows::core::Error::from(E_FAIL))?,
+                width: desc.Width,
+                height: desc.Height,
+                bindings: desc.BindFlags,
+            })
+        };
+        let view = create(&copy.texture)?;
+        unsafe {
+            context.CopyResource(&copy.texture, source);
+        }
+        Ok(view)
+    }
+
     struct CachedProcessorState {
         input_width: u32,
         input_height: u32,
@@ -427,6 +513,7 @@ mod win_processor {
         video_device: ID3D11VideoDevice,
         video_context: ID3D11VideoContext,
         cached: Option<CachedProcessorState>,
+        input_copy: Option<InputCopy>,
         staging_sample_tex: Option<ID3D11Texture2D>,
         output_frame_counter: u32,
     }
@@ -444,6 +531,7 @@ mod win_processor {
                 video_device,
                 video_context,
                 cached: None,
+                input_copy: None,
                 staging_sample_tex: None,
                 output_frame_counter: 0,
             })
@@ -576,7 +664,6 @@ mod win_processor {
             let nv12_texture =
                 self.allocate_nv12_output_texture(plan.output_width, plan.output_height)?;
             let nv12_resource: ID3D11Resource = nv12_texture.cast()?;
-            let bgra_resource: ID3D11Resource = bgra_texture.cast()?;
 
             let output_frame_index = self.output_frame_counter;
             self.output_frame_counter = self.output_frame_counter.wrapping_add(1);
@@ -591,26 +678,15 @@ mod win_processor {
                 (state.enumerator.clone(), state.processor.clone())
             };
 
-            let input_view_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
-                FourCC: 0,
-                ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
-                Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 {
-                    Texture2D: D3D11_TEX2D_VPIV {
-                        MipSlice: 0,
-                        ArraySlice: 0,
-                    },
-                },
-            };
-            let mut input_view: Option<ID3D11VideoProcessorInputView> = None;
-            unsafe {
-                self.video_device.CreateVideoProcessorInputView(
-                    &bgra_resource,
-                    &enumerator,
-                    &input_view_desc,
-                    Some(&mut input_view),
-                )?;
-            }
-            let input_view = input_view.ok_or_else(|| windows::core::Error::from(E_FAIL))?;
+            let input_view = bgra_input_view(
+                &self.device,
+                &self.context,
+                &self.video_device,
+                &enumerator,
+                bgra_texture,
+                &src_desc,
+                &mut self.input_copy,
+            )?;
 
             let output_view_desc = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
                 ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
@@ -799,6 +875,7 @@ mod win_processor {
         video_device: ID3D11VideoDevice,
         video_context: ID3D11VideoContext,
         cached: Option<CachedProcessorState>,
+        input_copy: Option<InputCopy>,
         rt_bgra_160x90: ID3D11Texture2D,
         staging_slots: [StagingThumbSlot; THUMBNAIL_STAGING_SLOT_COUNT],
         next_submit_slot: usize,
@@ -866,6 +943,7 @@ mod win_processor {
                 video_device,
                 video_context,
                 cached: None,
+                input_copy: None,
                 rt_bgra_160x90,
                 staging_slots: [
                     StagingThumbSlot {
@@ -1000,30 +1078,18 @@ mod win_processor {
             };
 
             let (enumerator, processor) = self.ensure_processor(src_desc.Width, src_desc.Height)?;
-            let bgra_res: ID3D11Resource = bgra_texture.cast()?;
             let rt_res: ID3D11Resource = self.rt_bgra_160x90.cast()?;
             let staging_res: ID3D11Resource = self.staging_slots[slot_index].texture.cast()?;
 
-            let input_view_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
-                FourCC: 0,
-                ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
-                Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 {
-                    Texture2D: D3D11_TEX2D_VPIV {
-                        MipSlice: 0,
-                        ArraySlice: 0,
-                    },
-                },
-            };
-            let mut input_view_opt: Option<ID3D11VideoProcessorInputView> = None;
-            unsafe {
-                self.video_device.CreateVideoProcessorInputView(
-                    &bgra_res,
-                    &enumerator,
-                    &input_view_desc,
-                    Some(&mut input_view_opt),
-                )?;
-            }
-            let input_view = input_view_opt.ok_or_else(|| windows::core::Error::from(E_FAIL))?;
+            let input_view = bgra_input_view(
+                &self.device,
+                &self.context,
+                &self.video_device,
+                &enumerator,
+                bgra_texture,
+                &src_desc,
+                &mut self.input_copy,
+            )?;
 
             let output_view_desc = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
                 ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,

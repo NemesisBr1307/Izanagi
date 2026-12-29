@@ -103,7 +103,8 @@ impl Sound {
             let discord: Vec<_> = live
                 .iter()
                 .filter(|p| {
-                    crate::detect::exe_basename(&p.exe_key).eq_ignore_ascii_case("discord.exe")
+                    !self.mixer.mix_config().discord_muted
+                        && crate::detect::exe_basename(&p.exe_key).eq_ignore_ascii_case("discord.exe")
                 })
                 .map(|p| p.key)
                 .collect();

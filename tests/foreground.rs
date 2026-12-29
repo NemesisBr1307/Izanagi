@@ -653,6 +653,15 @@ fn hardware_d3d11_video_processor_converts_bgra_to_nv12_with_ultrawide_crop_and_
     }
     assert_eq!(out_desc.Format, DXGI_FORMAT_NV12);
     assert_eq!((out_desc.Width, out_desc.Height), (1920, 1080));
+    let crop = converted.plan.src_crop;
+    assert_eq!((crop.x, crop.y, crop.width, crop.height), (440, 0, 2560, 1440));
+
+    // Outra superfície do pool com as mesmas dimensões percorre o caminho em regime contínuo.
+    let next = pipeline
+        .convert_bgra_to_nv12(&make_bgra(3440, 1440), 3440, 1440, true, 1920, 1080)
+        .expect("converter a segunda superfície BGRA")
+        .expect("segundo quadro NV12");
+    assert_eq!(next.plan, converted.plan);
 
     // 2) Simula redimensionamento para 1280x720 com content_size antigo (3440x1440) -> clamping seguro.
     let tex_small = make_bgra(1280, 720);
@@ -666,6 +675,8 @@ fn hardware_d3d11_video_processor_converts_bgra_to_nv12_with_ultrawide_crop_and_
     }
     assert_eq!(small_desc.Format, DXGI_FORMAT_NV12);
     assert_eq!((small_desc.Width, small_desc.Height), (1280, 720));
+    assert_eq!(converted_small.plan.src_crop.x, 0);
+    assert_eq!(converted_small.plan.src_crop.width, 1280);
 }
 
 #[cfg(windows)]

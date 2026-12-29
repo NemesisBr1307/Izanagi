@@ -197,6 +197,12 @@ fn wgc_nv12_hardware_avc_quad_aac_wic_and_fast_start() {
         strict_mode: true,
         auto_record_on_start: true,
         allow_software_h264: false,
+        // Não abrir clientes de áudio de terceiros durante o smoke da janela sintética.
+        audio: izanagi::daemon::AudioMixConfig {
+            discord_muted: true,
+            microphone_enabled: false,
+            ..Default::default()
+        },
         ..Default::default()
     };
     config.save_atomic(&f.home.join("config.json")).unwrap();
