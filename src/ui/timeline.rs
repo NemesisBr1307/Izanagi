@@ -315,7 +315,7 @@ pub fn render_timeline_panel(
 
     let Some(active_sid) = timeline.selected_session_id else {
         ui.add_space(12.0);
-        ui.label("Nenhum segmento `ready` na janela UTC atual.");
+        ui.label("Nenhum segmento pronto na janela UTC atual.");
         return events;
     };
 
@@ -607,7 +607,7 @@ pub fn render_timeline_panel(
                 egui::pos2(box_rect.left() + 6.0, box_rect.bottom() - 11.0),
                 egui::Align2::LEFT_CENTER,
                 format!(
-                    "Thumb {} (Δ {:+} ms)",
+                    "Thumb {} (d {:+} ms)",
                     format_ms_short(nearest.descriptor.timestamp_ms),
                     nearest.signed_delta_ms
                 ),

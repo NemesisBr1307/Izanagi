@@ -221,8 +221,10 @@ pub struct StorageEstimate {
 }
 
 impl AppConfig {
-    /// Normaliza listas de regras (sem duplicatas, minúsculas e separadores padronizados).
+    /// Normaliza caminhos e listas de regras (sem duplicatas, minúsculas e separadores padronizados).
     pub fn normalize(&mut self) {
+        self.buffer_root = sanitize_root_path(&self.buffer_root);
+        self.export_root = sanitize_root_path(&self.export_root);
         self.allowlist = normalize_rule_list(&self.allowlist);
         self.blocklist = normalize_rule_list(&self.blocklist);
 
@@ -496,21 +498,67 @@ impl AppConfig {
     }
 }
 
+fn sanitize_root_path(path: &Path) -> PathBuf {
+    let raw = path.to_string_lossy();
+    let trimmed = raw
+        .trim()
+        .trim_matches(|c| c == '"' || c == '\'')
+        .trim();
+    if trimmed.is_empty() {
+        return PathBuf::new();
+    }
+    let bytes = trimmed.as_bytes();
+    if bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return PathBuf::from(format!("{trimmed}\\"));
+    }
+    PathBuf::from(trimmed)
+}
+
+#[cfg(windows)]
 fn replace_file_atomic(tmp_path: &Path, target: &Path) -> std::io::Result<()> {
-    match fs::rename(tmp_path, target) {
-        Ok(()) => Ok(()),
-        Err(err) => {
-            #[cfg(windows)]
-            {
-                // No Windows `MoveFile` falha se o destino já existir; remove e renomeia.
-                if target.exists() {
-                    fs::remove_file(target)?;
-                    return fs::rename(tmp_path, target);
-                }
+    use std::os::windows::ffi::OsStrExt;
+    use windows::core::PCWSTR;
+    use windows::Win32::Storage::FileSystem::{
+        MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+    };
+
+    let src: Vec<u16> = tmp_path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let dst: Vec<u16> = target
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+
+    let flags = MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH;
+    let mut last_err = None;
+    for attempt in 0..5 {
+        let res = unsafe { MoveFileExW(PCWSTR(src.as_ptr()), PCWSTR(dst.as_ptr()), flags) };
+        match res {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                last_err = Some(std::io::Error::new(
+                    std::io::ErrorKind::Other,
+                    format!("MoveFileExW falhou (tentativa {}): {err}", attempt + 1),
+                ));
+                std::thread::sleep(std::time::Duration::from_millis(20));
             }
-            Err(err)
         }
     }
+    Err(last_err.unwrap_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::Other,
+            "falha desconhecida ao substituir arquivo de configuração",
+        )
+    }))
+}
+
+#[cfg(not(windows))]
+fn replace_file_atomic(tmp_path: &Path, target: &Path) -> std::io::Result<()> {
+    fs::rename(tmp_path, target)
 }
 
 fn validate_gain(channel: &'static str, gain: f32) -> Result<(), ConfigError> {

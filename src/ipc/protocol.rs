@@ -2,6 +2,7 @@ use crate::daemon::actor::BreakReason;
 use crate::daemon::clock::{Clock, SystemClock};
 use crate::daemon::config::{AppConfig, ConfigPatch};
 use crate::daemon::shortcuts::ShortcutBinding;
+use crate::detect::rules::{normalize_exe_key, CatalogGameRule};
 use crate::media::{
     hex_to_32_bytes, parse_and_verify_fragment_m4s, plan_remux_selection, AudioFragmentSegmenter,
     AudioTrimMap, MultiRunStrategy, RemuxError, RemuxOutputReport, RemuxSourceFragment,
@@ -12,14 +13,17 @@ use crate::store::index::{
     ExportRecord, GameRecord, SegmentDbState, SegmentRecord, StoreError, StoreIndex,
     ThumbnailCursor, TimelineCursor, TimelineSegmentEntry,
 };
-use crate::store::retention::{MonotonicPlanRegistry, DEFAULT_PLAN_TTL_MS};
+use crate::store::retention::{
+    MonotonicPlanRegistry, OsVolumeSpaceProvider, VolumeSpaceProvider, DEFAULT_PLAN_TTL_MS,
+};
 use crate::store::writer::{
     remove_tail_snapshot, ManagedBufferRoot, SaveLastTailSnapshotRequest, SegmentWriter,
 };
 use crate::{generate_request_key_hex, generate_uuid_v4, PROTOCOL_VERSION};
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
-use std::path::Path;
+use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -147,6 +151,12 @@ pub enum IpcCommand {
         expected_revision: u64,
         patch: ConfigPatch,
     },
+    /// Confirma, bloqueia ou ignora um jogo inédito detectado em tela cheia.
+    ResolveSuggestedGame {
+        exe_key: String,
+        display_name: String,
+        action: SuggestedGameAction,
+    },
     CreateExportPlan {
         session_id: i64,
         game_name: String,
@@ -230,6 +240,26 @@ pub enum IpcCommand {
     },
 }
 
+/// Ação do usuário para um executável inédito sugerido pela heurística de tela cheia.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SuggestedGameAction {
+    AllowAndRecord,
+    Block,
+    Ignore,
+}
+
+/// Informações sobre um jogo inédito aguardando confirmação explícita na UI.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SuggestedGameInfo {
+    pub exe_key: String,
+    pub display_name: String,
+    #[serde(default)]
+    pub has_graphics_dll: bool,
+    #[serde(default)]
+    pub has_audio_activity: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct IpcEnvelope {
     pub id: u64,
@@ -290,6 +320,12 @@ pub struct DaemonStatusSnapshot {
     pub active_game_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_session_state: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub foreground_exe: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detection_status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_suggested_game: Option<SuggestedGameInfo>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -509,9 +545,14 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 }
 
 struct RouterInner {
-    pending_saves: std::collections::VecDeque<(u32, i64)>,
+    pending_saves: VecDeque<(u32, i64)>,
+    pending_game_confirmations: VecDeque<(String, String)>,
     running: Option<(i64, Arc<AtomicBool>)>,
-    config_file: Option<std::path::PathBuf>,
+    config_file: Option<PathBuf>,
+    home_dir: Option<PathBuf>,
+    fixed_db_path: Option<PathBuf>,
+    db_path: Option<PathBuf>,
+    storage_generation: u64,
     ui_pid: Option<u32>,
     store: Option<StoreIndex>,
     managed_root: Option<ManagedBufferRoot>,
@@ -530,6 +571,9 @@ struct RouterInner {
     free_volume_bytes: u64,
     active_game_name: Option<String>,
     active_session_state: Option<String>,
+    foreground_exe: Option<String>,
+    detection_status: Option<String>,
+    pending_suggested_game: Option<SuggestedGameInfo>,
 }
 
 /// Roteador IPC do daemon: autentica conexões, aplica fronteira de features opcionais
@@ -554,8 +598,13 @@ impl IpcRouter {
             allow_exit,
             inner: Mutex::new(RouterInner {
                 pending_saves: Default::default(),
+                pending_game_confirmations: Default::default(),
                 running: None,
                 config_file: None,
+                home_dir: None,
+                fixed_db_path: None,
+                db_path: None,
+                storage_generation: 0,
                 ui_pid: None,
                 store,
                 managed_root: None,
@@ -574,6 +623,9 @@ impl IpcRouter {
                 free_volume_bytes: 50 * crate::daemon::config::GB_DECIMAL,
                 active_game_name: None,
                 active_session_state: None,
+                foreground_exe: None,
+                detection_status: None,
+                pending_suggested_game: None,
             }),
         }
     }
@@ -648,6 +700,9 @@ impl IpcRouter {
             free_volume_bytes: guard.free_volume_bytes,
             active_game_name: guard.active_game_name.clone(),
             active_session_state: guard.active_session_state.clone(),
+            foreground_exe: guard.foreground_exe.clone(),
+            detection_status: guard.detection_status.clone(),
+            pending_suggested_game: guard.pending_suggested_game.clone(),
         })
     }
 
@@ -693,10 +748,34 @@ impl IpcRouter {
         }
     }
 
+    pub fn set_detection_feedback(
+        &self,
+        foreground_exe: Option<String>,
+        detection_status: Option<String>,
+    ) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.foreground_exe = foreground_exe;
+            guard.detection_status = detection_status;
+        }
+    }
+
+    pub fn set_pending_suggested_game(&self, suggestion: Option<SuggestedGameInfo>) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.pending_suggested_game = suggestion;
+        }
+    }
+
     pub fn set_app_config(&self, config: AppConfig) {
         if let Ok(mut guard) = self.inner.lock() {
             guard.config = config;
         }
+    }
+
+    pub fn current_config(&self) -> AppConfig {
+        self.inner
+            .lock()
+            .map(|g| g.config.clone())
+            .unwrap_or_default()
     }
 
     pub fn set_shortcuts(&self, shortcuts: Vec<ShortcutBinding>) {
@@ -714,11 +793,36 @@ impl IpcRouter {
         }
     }
 
-    pub(crate) fn enable_runtime(&self, path: std::path::PathBuf, bind_pid: bool) {
+    pub fn configure_runtime_storage(
+        &self,
+        config_file: PathBuf,
+        home_dir: PathBuf,
+        db_path: PathBuf,
+        fixed_db_path: Option<PathBuf>,
+        bind_pid: bool,
+    ) {
+        let mut g = self.inner.lock().unwrap();
+        g.config_file = Some(config_file);
+        g.home_dir = Some(home_dir);
+        g.db_path = Some(db_path);
+        g.fixed_db_path = fixed_db_path;
+        g.ui_pid = bind_pid.then_some(0);
+    }
+
+    pub fn storage_binding(&self) -> Option<(u64, PathBuf, ManagedBufferRoot)> {
+        let g = self.inner.lock().ok()?;
+        let db = g.db_path.clone()?;
+        let root = g.managed_root.clone()?;
+        Some((g.storage_generation, db, root))
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn enable_runtime(&self, path: PathBuf, bind_pid: bool) {
         let mut g = self.inner.lock().unwrap();
         g.config_file = Some(path);
         g.ui_pid = bind_pid.then_some(0);
     }
+
     pub(crate) fn bind_ui(&self, pid: u32) {
         self.inner.lock().unwrap().ui_pid = Some(pid);
     }
@@ -730,6 +834,14 @@ impl IpcRouter {
             (g.config.revision != revision).then(|| g.config.clone()),
             g.pending_saves.drain(..).collect(),
         )
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn take_pending_game_confirmations(&self) -> Vec<(String, String)> {
+        self.inner
+            .lock()
+            .map(|mut g| g.pending_game_confirmations.drain(..).collect())
+            .unwrap_or_default()
     }
 
     // Reserva sob o mesmo mutex de CancelExport. A cópia usa outra conexão WAL.
@@ -982,6 +1094,11 @@ impl IpcRouter {
                 expected_revision,
                 patch,
             } => self.handle_set_config(id, expected_revision, patch),
+            IpcCommand::ResolveSuggestedGame {
+                exe_key,
+                display_name,
+                action,
+            } => self.handle_resolve_suggested_game(id, exe_key, display_name, action),
             IpcCommand::CreateExportPlan {
                 session_id,
                 game_name,
@@ -1423,30 +1540,292 @@ impl IpcRouter {
                 )
             }
         };
+        let prev_buffer_root = guard.config.buffer_root.clone();
+        let prev_export_root = guard.config.export_root.clone();
+        crate::logging::log(format!(
+            "SetConfig recebido: expected_rev={} atual_rev={}",
+            expected_revision, guard.config.revision
+        ));
+
         let mut next = guard.config.clone();
-        match next.apply_patch(expected_revision, patch) {
-            Ok(_) => {
-                if let Some(path) = &guard.config_file {
-                    if let Err(e) = next.save_atomic(path) {
+        if let Err(err) = next.apply_patch(expected_revision, patch) {
+            crate::logging::log(format!("SetConfig recusado na validação: {err}"));
+            return IpcResponse::err(
+                id,
+                IpcError::new(IpcErrorCode::InvalidRequest, err.to_string()),
+            );
+        }
+
+        let buffer_root_changed = next.buffer_root != prev_buffer_root;
+        let export_root_changed = next.export_root != prev_export_root;
+
+        if let Some(config_path) = guard.config_file.clone() {
+            // Garante que o diretório de exportação exista e seja acessível antes de persistir.
+            if let Err(err) = std::fs::create_dir_all(&next.export_root) {
+                let msg = format!(
+                    "Não foi possível preparar a pasta de exports ({}): {err}",
+                    next.export_root.display()
+                );
+                crate::logging::log(format!("SetConfig falhou: {msg}"));
+                return IpcResponse::err(id, IpcError::new(IpcErrorCode::InvalidRequest, msg));
+            }
+
+            // Troca segura de volume/diretório do buffer: nunca usa rename entre volumes.
+            // Inicializa a nova raiz gerenciada + SQLite no destino e só então salva config.json.
+            let pending_storage_swap = if buffer_root_changed {
+                if let Err(err) = std::fs::create_dir_all(&next.buffer_root) {
+                    let msg = format!(
+                        "Não foi possível criar/acessar a pasta do buffer ({}): {err}",
+                        next.buffer_root.display()
+                    );
+                    crate::logging::log(format!("SetConfig falhou: {msg}"));
+                    return IpcResponse::err(
+                        id,
+                        IpcError::new(IpcErrorCode::InvalidRequest, msg),
+                    );
+                }
+
+                let existing_uuid = guard
+                    .managed_root
+                    .as_ref()
+                    .map(|r| r.marker().buffer_uuid.clone())
+                    .or_else(|| {
+                        guard.home_dir.as_ref().and_then(|home| {
+                            std::fs::read_to_string(home.join("buffer-id"))
+                                .ok()
+                                .map(|s| s.trim().to_string())
+                                .filter(|s| !s.is_empty())
+                        })
+                    });
+
+                let new_root = match ManagedBufferRoot::initialize(
+                    &next.buffer_root,
+                    existing_uuid.as_deref(),
+                ) {
+                    Ok(root) => root,
+                    Err(err) => {
+                        let msg = format!(
+                            "Falha ao inicializar buffer em {}: {err}",
+                            next.buffer_root.display()
+                        );
+                        crate::logging::log(format!("SetConfig falhou: {msg}"));
                         return IpcResponse::err(
                             id,
-                            IpcError::new(IpcErrorCode::Internal, e.to_string()),
+                            IpcError::new(IpcErrorCode::InvalidRequest, msg),
                         );
                     }
+                };
+
+                if let Some(home) = &guard.home_dir {
+                    let pointer = home.join("buffer-id");
+                    if !pointer.exists() {
+                        let _ = std::fs::write(&pointer, &new_root.marker().buffer_uuid);
+                    }
                 }
-                guard.config = next;
-                IpcResponse::ok(
+
+                let new_db = guard
+                    .fixed_db_path
+                    .clone()
+                    .unwrap_or_else(|| new_root.dir().join("index.sqlite"));
+                let new_store = match StoreIndex::open(&new_db) {
+                    Ok(store) => store,
+                    Err(err) => {
+                        let msg = format!(
+                            "Falha ao abrir índice SQLite no novo buffer ({}): {err}",
+                            new_db.display()
+                        );
+                        crate::logging::log(format!("SetConfig falhou: {msg}"));
+                        return IpcResponse::err(
+                            id,
+                            IpcError::new(IpcErrorCode::Internal, msg),
+                        );
+                    }
+                };
+
+                Some((new_root, new_db, new_store))
+            } else {
+                None
+            };
+
+            if let Err(err) = next.save_atomic(&config_path) {
+                let msg = format!(
+                    "Falha ao gravar configuração em {}: {err}",
+                    config_path.display()
+                );
+                crate::logging::log(format!("SetConfig falhou: {msg}"));
+                return IpcResponse::err(id, IpcError::new(IpcErrorCode::Internal, msg));
+            }
+
+            if let Some((new_root, new_db, new_store)) = pending_storage_swap {
+                if let Some(old_store) = guard.store.as_mut() {
+                    let _ = guard.plans.on_ui_disconnected(old_store);
+                    let _ = old_store.checkpoint_passive();
+                }
+                if let Ok(free) = OsVolumeSpaceProvider.query_free_bytes(new_root.dir()) {
+                    guard.free_volume_bytes = free;
+                }
+                crate::logging::log(format!(
+                    "Buffer alternado com sucesso: {} -> {} (db={})",
+                    prev_buffer_root.display(),
+                    next.buffer_root.display(),
+                    new_db.display()
+                ));
+                guard.managed_root = Some(new_root);
+                guard.store = Some(new_store);
+                guard.db_path = Some(new_db);
+                guard.storage_generation = guard.storage_generation.saturating_add(1);
+                guard.capture_diagnostic = None;
+            }
+        }
+
+        crate::logging::log(format!(
+            "Configuração salva rev={} buffer_root={} (alterado={}) export_root={} (alterado={}) allowlist={} blocklist={} strict_mode={} auto_record={}",
+            next.revision,
+            next.buffer_root.display(),
+            buffer_root_changed,
+            next.export_root.display(),
+            export_root_changed,
+            next.allowlist.len(),
+            next.blocklist.len(),
+            next.strict_mode,
+            next.auto_record_on_start
+        ));
+        guard.config = next;
+        IpcResponse::ok(
+            id,
+            IpcResponsePayload::ConfigUpdated {
+                config: guard.config.clone(),
+            },
+        )
+    }
+
+    fn handle_resolve_suggested_game(
+        &self,
+        id: u64,
+        exe_key: String,
+        display_name: String,
+        action: SuggestedGameAction,
+    ) -> IpcResponse {
+        let mut guard = match self.inner.lock() {
+            Ok(g) => g,
+            Err(_) => {
+                return IpcResponse::err(
+                    id,
+                    IpcError::new(IpcErrorCode::Internal, "lock do roteador corrompido"),
+                )
+            }
+        };
+        let norm_key = normalize_exe_key(&exe_key);
+        if norm_key.is_empty() {
+            return IpcResponse::err(
+                id,
+                IpcError::new(IpcErrorCode::InvalidRequest, "executável sugerido inválido"),
+            );
+        }
+        let clean_name = if display_name.trim().is_empty() {
+            norm_key.clone()
+        } else {
+            display_name.trim().to_string()
+        };
+
+        match action {
+            SuggestedGameAction::Ignore => {
+                guard.pending_suggested_game = None;
+                crate::logging::log(format!(
+                    "Detecção: sugestão ignorada pelo usuário exe={norm_key}"
+                ));
+                return IpcResponse::ok(
                     id,
                     IpcResponsePayload::ConfigUpdated {
                         config: guard.config.clone(),
                     },
-                )
+                );
             }
-            Err(err) => IpcResponse::err(
-                id,
-                IpcError::new(IpcErrorCode::InvalidRequest, err.to_string()),
-            ),
+            SuggestedGameAction::AllowAndRecord => {
+                let mut next = guard.config.clone();
+                next.blocklist.retain(|e| normalize_exe_key(e) != norm_key);
+                if !next.allowlist.iter().any(|e| normalize_exe_key(e) == norm_key) {
+                    next.allowlist.push(norm_key.clone());
+                }
+                if !next
+                    .known_catalog
+                    .iter()
+                    .any(|g| normalize_exe_key(&g.exe_key) == norm_key)
+                {
+                    next.known_catalog
+                        .push(CatalogGameRule::new(&norm_key, clean_name.clone()));
+                }
+                next.normalize();
+                if let Err(err) = next.validate() {
+                    return IpcResponse::err(
+                        id,
+                        IpcError::new(IpcErrorCode::InvalidRequest, err.to_string()),
+                    );
+                }
+                next.revision = next.revision.saturating_add(1);
+                if let Some(config_path) = &guard.config_file {
+                    if let Err(err) = next.save_atomic(config_path) {
+                        return IpcResponse::err(
+                            id,
+                            IpcError::new(
+                                IpcErrorCode::Internal,
+                                format!("Falha ao salvar autorização do jogo: {err}"),
+                            ),
+                        );
+                    }
+                }
+                guard.config = next;
+                guard.pending_suggested_game = None;
+                guard
+                    .pending_game_confirmations
+                    .push_back((norm_key.clone(), clean_name.clone()));
+                crate::logging::log(format!(
+                    "Detecção: jogo autorizado pelo usuário exe={norm_key} ({clean_name}) rev={}",
+                    guard.config.revision
+                ));
+            }
+            SuggestedGameAction::Block => {
+                let mut next = guard.config.clone();
+                next.allowlist.retain(|e| normalize_exe_key(e) != norm_key);
+                next.known_catalog
+                    .retain(|g| normalize_exe_key(&g.exe_key) != norm_key);
+                if !next.blocklist.iter().any(|e| normalize_exe_key(e) == norm_key) {
+                    next.blocklist.push(norm_key.clone());
+                }
+                next.normalize();
+                if let Err(err) = next.validate() {
+                    return IpcResponse::err(
+                        id,
+                        IpcError::new(IpcErrorCode::InvalidRequest, err.to_string()),
+                    );
+                }
+                next.revision = next.revision.saturating_add(1);
+                if let Some(config_path) = &guard.config_file {
+                    if let Err(err) = next.save_atomic(config_path) {
+                        return IpcResponse::err(
+                            id,
+                            IpcError::new(
+                                IpcErrorCode::Internal,
+                                format!("Falha ao salvar bloqueio do jogo: {err}"),
+                            ),
+                        );
+                    }
+                }
+                guard.config = next;
+                guard.pending_suggested_game = None;
+                crate::logging::log(format!(
+                    "Detecção: jogo bloqueado pelo usuário exe={norm_key} ({clean_name}) rev={}",
+                    guard.config.revision
+                ));
+            }
         }
+
+        IpcResponse::ok(
+            id,
+            IpcResponsePayload::ConfigUpdated {
+                config: guard.config.clone(),
+            },
+        )
     }
 
     #[allow(clippy::too_many_arguments)]

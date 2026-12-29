@@ -640,7 +640,7 @@ pub fn render_export_controls(
             ui.strong("Seleção e Exportação (sem recodificação)");
             ui.separator();
             ui.label(format!(
-                "Solicitado: {} → {} ({})",
+                "Solicitado: {} -> {} ({})",
                 format_ms_short(controller.requested_in_ms),
                 format_ms_short(controller.requested_out_ms),
                 format_ms_short(
@@ -655,7 +655,7 @@ pub fn render_export_controls(
                 ui.colored_label(
                     egui::Color32::from_rgb(100, 210, 140),
                     format!(
-                        "IDR efetivo: {} → {} (pré-roll: +{} ms)",
+                        "IDR efetivo: {} -> {} (pré-roll: +{} ms)",
                         format_ms_short(ain),
                         format_ms_short(aout),
                         preroll
@@ -683,7 +683,7 @@ pub fn render_export_controls(
                     ui.colored_label(
                         egui::Color32::from_rgb(245, 195, 70),
                         format!(
-                            "⚠ Pausas detectadas na seleção: {} trechos (run_no), {} excluídos na compactação.",
+                            "[!] Pausas detectadas na seleção: {} trechos (run_no), {} excluídos na compactação.",
                             effective_runs,
                             format_ms_short(effective_pause_ms)
                         ),
@@ -742,7 +742,7 @@ pub fn render_export_controls(
                 ));
             }
 
-            ui.menu_button("▾ Modos", |ui| {
+            ui.menu_button("v Modos", |ui| {
                 if ui
                     .add_enabled(
                         can_export,
@@ -878,13 +878,13 @@ pub fn render_exports_history_panel(
 
             ui.group(|ui| {
                 ui.horizontal(|ui| {
-                    ui.strong(format!("#{} — {}", exp.export_id, exp.game_name));
+                    ui.strong(format!("#{} - {}", exp.export_id, exp.game_name));
                     ui.colored_label(color, format!("[{badge}]"));
                     ui.label(format!("Modo: {}", exp.mode));
                     let range_in = item.actual_in_ms.unwrap_or(exp.in_ms);
                     let range_out = item.actual_out_ms.unwrap_or(exp.out_ms);
                     ui.label(format!(
-                        "{} → {}",
+                        "{} -> {}",
                         format_ms_short(range_in),
                         format_ms_short(range_out)
                     ));

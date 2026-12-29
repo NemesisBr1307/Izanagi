@@ -3,26 +3,53 @@ use crate::daemon::config::{
     GB_DECIMAL,
 };
 use crate::daemon::shortcuts::ShortcutBinding;
+use crate::detect::rules::{exe_basename, normalize_exe_key};
 use crate::ipc::protocol::OptionalService;
 use crate::store::index::GameRecord;
+use crate::ui::dialogs::{enumerate_open_windows, DialogTarget, OpenWindowEntry};
 use crate::ui::timeline::color32_from_rgb;
 use eframe::egui;
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 
-/// Rascunho editável das configurações essenciais do MVP no processo `--ui`.
+/// Deduplica uma lista de executáveis ou caminhos sem distinção de caixa,
+/// removendo espaços/aspas excedentes e preservando a primeira ocorrência legível.
+pub fn dedup_exe_list_case_insensitive(items: &[String]) -> Vec<String> {
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::with_capacity(items.len());
+    for raw in items {
+        let cleaned = raw
+            .trim()
+            .trim_matches(|c| c == '"' || c == '\'')
+            .trim()
+            .to_string();
+        let key = normalize_exe_key(&cleaned);
+        if !key.is_empty() && seen.insert(key) {
+            out.push(cleaned);
+        }
+    }
+    out
+}
+
+/// Rascunho editável das configurações no processo `--ui`.
 #[derive(Debug, Clone)]
 pub struct SettingsDraft {
     pub config: AppConfig,
     pub buffer_root_text: String,
     pub export_root_text: String,
-    pub allowlist_text: String,
-    pub blocklist_text: String,
+    pub allowlist_entries: Vec<String>,
+    pub blocklist_entries: Vec<String>,
+    pub allowlist_manual_input: String,
+    pub blocklist_manual_input: String,
     pub shortcuts: Vec<ShortcutBinding>,
     pub known_games: Vec<GameRecord>,
     pub managed_bytes: u64,
     pub free_volume_bytes: u64,
     pub dirty: bool,
     pub status_message: String,
+    pub status_is_error: bool,
+    pub window_picker_target: Option<DialogTarget>,
+    pub open_windows: Vec<OpenWindowEntry>,
 }
 
 impl Default for SettingsDraft {
@@ -47,35 +74,128 @@ impl SettingsDraft {
     ) -> Self {
         let buffer_root_text = config.buffer_root.to_string_lossy().to_string();
         let export_root_text = config.export_root.to_string_lossy().to_string();
-        let allowlist_text = config.allowlist.join("\n");
-        let blocklist_text = config.blocklist.join("\n");
+        let allowlist_entries = dedup_exe_list_case_insensitive(&config.allowlist);
+        let blocklist_entries = dedup_exe_list_case_insensitive(&config.blocklist);
         Self {
             config,
             buffer_root_text,
             export_root_text,
-            allowlist_text,
-            blocklist_text,
+            allowlist_entries,
+            blocklist_entries,
+            allowlist_manual_input: String::new(),
+            blocklist_manual_input: String::new(),
             shortcuts,
             known_games,
             managed_bytes,
             free_volume_bytes,
             dirty: false,
             status_message: String::new(),
+            status_is_error: false,
+            window_picker_target: None,
+            open_windows: Vec::new(),
         }
     }
 
+    /// Atualiza o rascunho a partir do daemon apenas se não houver edições pendentes (`dirty == false`).
+    /// Métricas somente leitura (espaço livre, bytes gerenciados, atalhos e catálogo) são sempre atualizadas.
+    pub fn apply_remote_config_if_clean(
+        &mut self,
+        config: AppConfig,
+        shortcuts: Vec<ShortcutBinding>,
+        known_games: Vec<GameRecord>,
+        managed_bytes: u64,
+        free_volume_bytes: u64,
+    ) -> bool {
+        self.shortcuts = shortcuts;
+        self.known_games = known_games;
+        self.managed_bytes = managed_bytes;
+        self.free_volume_bytes = free_volume_bytes;
+
+        if self.dirty {
+            return false;
+        }
+
+        self.buffer_root_text = config.buffer_root.to_string_lossy().to_string();
+        self.export_root_text = config.export_root.to_string_lossy().to_string();
+        self.allowlist_entries = dedup_exe_list_case_insensitive(&config.allowlist);
+        self.blocklist_entries = dedup_exe_list_case_insensitive(&config.blocklist);
+        self.config = config;
+        true
+    }
+
+    pub fn set_feedback(&mut self, message: impl Into<String>, is_error: bool) {
+        self.status_message = message.into();
+        self.status_is_error = is_error;
+    }
+
+    pub fn set_buffer_root(&mut self, path: PathBuf) {
+        self.buffer_root_text = path.to_string_lossy().to_string();
+        self.dirty = true;
+    }
+
+    pub fn set_export_root(&mut self, path: PathBuf) {
+        self.export_root_text = path.to_string_lossy().to_string();
+        self.dirty = true;
+    }
+
+    pub fn add_allowlist_entry(&mut self, raw: &str) -> bool {
+        Self::push_unique_entry(&mut self.allowlist_entries, raw, &mut self.dirty)
+    }
+
+    pub fn add_blocklist_entry(&mut self, raw: &str) -> bool {
+        Self::push_unique_entry(&mut self.blocklist_entries, raw, &mut self.dirty)
+    }
+
+    pub fn remove_allowlist_entry(&mut self, idx: usize) -> bool {
+        if idx < self.allowlist_entries.len() {
+            self.allowlist_entries.remove(idx);
+            self.dirty = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn remove_blocklist_entry(&mut self, idx: usize) -> bool {
+        if idx < self.blocklist_entries.len() {
+            self.blocklist_entries.remove(idx);
+            self.dirty = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn push_unique_entry(list: &mut Vec<String>, raw: &str, dirty: &mut bool) -> bool {
+        let cleaned = raw
+            .trim()
+            .trim_matches(|c| c == '"' || c == '\'')
+            .trim()
+            .to_string();
+        let key = normalize_exe_key(&cleaned);
+        if key.is_empty() {
+            return false;
+        }
+        if list.iter().any(|existing| normalize_exe_key(existing) == key) {
+            return false;
+        }
+        list.push(cleaned);
+        *dirty = true;
+        true
+    }
+
     pub fn build_patch(&self) -> ConfigPatch {
-        let parse_lines = |raw: &str| -> Vec<String> {
-            raw.lines()
-                .map(|l| l.trim())
-                .filter(|l| !l.is_empty())
-                .map(|l| l.to_string())
-                .collect()
+        let clean_path = |raw: &str| -> PathBuf {
+            let trimmed = raw
+                .trim()
+                .trim_matches(|c| c == '"' || c == '\'')
+                .trim();
+            PathBuf::from(trimmed)
         };
 
         ConfigPatch {
-            buffer_root: Some(PathBuf::from(self.buffer_root_text.trim())),
-            export_root: Some(PathBuf::from(self.export_root_text.trim())),
+            buffer_root: Some(clean_path(&self.buffer_root_text)),
+            export_root: Some(clean_path(&self.export_root_text)),
             max_width: Some(self.config.max_width),
             max_height: Some(self.config.max_height),
             fps: Some(self.config.fps),
@@ -91,8 +211,8 @@ impl SettingsDraft {
             allow_software_h264: Some(self.config.allow_software_h264),
             ultrawide_16_9_crop: Some(self.config.ultrawide_16_9_crop),
             audio: Some(self.config.audio.clone()),
-            allowlist: Some(parse_lines(&self.allowlist_text)),
-            blocklist: Some(parse_lines(&self.blocklist_text)),
+            allowlist: Some(dedup_exe_list_case_insensitive(&self.allowlist_entries)),
+            blocklist: Some(dedup_exe_list_case_insensitive(&self.blocklist_entries)),
             known_catalog: None,
         }
     }
@@ -105,76 +225,134 @@ pub enum SettingsUiAction {
         patch: ConfigPatch,
     },
     ReloadConfig,
+    PickFolder(DialogTarget),
+    PickExecutables(DialogTarget),
     TestOptionalService(OptionalService),
 }
 
-/// Renderiza o painel de configurações essenciais do MVP (seção 10 / B9):
-/// - Armazenamento com estimador de orçamento ao vivo (seção 7.3)
-/// - Captura e Áudio (resolução, FPS, bitrates, ganhos, mute, microfone)
-/// - Atalhos globais registrados
-/// - Lista de jogos (allowlist, blocklist e catálogo SQLite com cores determinísticas)
-/// - Fronteira explícita `Unsupported` para integrações opcionais B11–B13 (Discord RPC / Google Drive)
+fn split_display_name_and_path(entry: &str) -> (String, Option<&str>) {
+    let trimmed = entry.trim();
+    if trimmed.contains('\\') || trimmed.contains('/') {
+        let base = std::path::Path::new(trimmed)
+            .file_name()
+            .map(|f| f.to_string_lossy().into_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| exe_basename(&normalize_exe_key(trimmed)).to_string());
+        (base, Some(trimmed))
+    } else {
+        (trimmed.to_string(), None)
+    }
+}
+
+/// Renderiza o painel de configurações no processo `--ui`:
+/// - Cabeçalho fixo com botão Salvar e feedback colorido imediato
+/// - Armazenamento com seletor nativo de pastas (`IFileOpenDialog`) e estimador de orçamento
+/// - Captura e Áudio
+/// - Atalhos globais
+/// - Lista de jogos interativa (Allowlist / Blocklist com seletor `.exe` e seletor de janelas abertas)
+/// - Extensões Opcionais (B11-B13)
 pub fn render_settings_panel(
     ui: &mut egui::Ui,
     draft: &mut SettingsDraft,
     discord_rpc_compiled: bool,
     drive_compiled: bool,
+    dialog_open: bool,
 ) -> Option<SettingsUiAction> {
     let mut action = None;
 
-    egui::ScrollArea::vertical().show(ui, |ui| {
-        ui.horizontal(|ui| {
-            ui.heading("Configurações do MVP");
-            ui.separator();
-            ui.small(format!("Revisão atual: {}", draft.config.revision));
-            if ui.button("Recarregar do daemon").clicked() {
-                action = Some(SettingsUiAction::ReloadConfig);
-            }
-            if ui
-                .add_enabled(
-                    draft.dirty,
-                    egui::Button::new("Salvar configurações")
-                        .fill(egui::Color32::from_rgb(42, 130, 195)),
-                )
-                .clicked()
-            {
-                action = Some(SettingsUiAction::SaveConfig {
-                    expected_revision: draft.config.revision,
-                    patch: draft.build_patch(),
-                });
-            }
-        });
-        if !draft.status_message.is_empty() {
-            ui.small(&draft.status_message);
-        }
+    // Cabeçalho fixo fora do ScrollArea para que o botão Salvar e o feedback fiquem sempre visíveis.
+    ui.horizontal_wrapped(|ui| {
+        ui.heading("Configurações");
         ui.separator();
+        ui.small(format!("Revisão atual: {}", draft.config.revision));
+        if ui.button("Recarregar do daemon").clicked() {
+            action = Some(SettingsUiAction::ReloadConfig);
+        }
+        if ui
+            .add_enabled(
+                draft.dirty,
+                egui::Button::new("Salvar configurações")
+                    .fill(egui::Color32::from_rgb(42, 130, 195)),
+            )
+            .clicked()
+        {
+            action = Some(SettingsUiAction::SaveConfig {
+                expected_revision: draft.config.revision,
+                patch: draft.build_patch(),
+            });
+        }
+        if draft.dirty {
+            ui.colored_label(
+                egui::Color32::from_rgb(235, 190, 75),
+                "Alterações não salvas",
+            );
+        }
+        if !draft.status_message.is_empty() {
+            let color = if draft.status_is_error {
+                egui::Color32::from_rgb(235, 95, 95)
+            } else {
+                egui::Color32::from_rgb(95, 215, 135)
+            };
+            ui.colored_label(color, &draft.status_message);
+        }
+    });
+    ui.separator();
 
+    egui::ScrollArea::vertical().show(ui, |ui| {
         // 1) Armazenamento + Estimador de Orçamento (seção 7.3)
         ui.group(|ui| {
             ui.strong("Armazenamento e Estimador de Orçamento (GB decimal)");
             ui.horizontal(|ui| {
                 ui.label("Pasta do buffer:");
-                if ui.text_edit_singleline(&mut draft.buffer_root_text).changed() {
+                if ui
+                    .add(
+                        egui::TextEdit::singleline(&mut draft.buffer_root_text)
+                            .desired_width((ui.available_width() - 120.0).max(200.0)),
+                    )
+                    .changed()
+                {
                     draft.dirty = true;
+                }
+                if ui
+                    .add_enabled(!dialog_open, egui::Button::new("Procurar..."))
+                    .clicked()
+                {
+                    action = Some(SettingsUiAction::PickFolder(DialogTarget::BufferRoot));
                 }
             });
             ui.horizontal(|ui| {
                 ui.label("Pasta de exports:");
-                if ui.text_edit_singleline(&mut draft.export_root_text).changed() {
+                if ui
+                    .add(
+                        egui::TextEdit::singleline(&mut draft.export_root_text)
+                            .desired_width((ui.available_width() - 120.0).max(200.0)),
+                    )
+                    .changed()
+                {
                     draft.dirty = true;
+                }
+                if ui
+                    .add_enabled(!dialog_open, egui::Button::new("Procurar..."))
+                    .clicked()
+                {
+                    action = Some(SettingsUiAction::PickFolder(DialogTarget::ExportRoot));
                 }
             });
 
             let mut retention_mins = (draft.config.retention_secs / 60).clamp(1, 1440);
             if ui
-                .add(egui::Slider::new(&mut retention_mins, 1..=1440).text("Retenção desejada (min)"))
+                .add(
+                    egui::Slider::new(&mut retention_mins, 1..=1440)
+                        .text("Retenção desejada (min)"),
+                )
                 .changed()
             {
                 draft.config.retention_secs = retention_mins * 60;
                 draft.dirty = true;
             }
 
-            let mut cap_gb = (draft.config.max_buffer_bytes as f64 / GB_DECIMAL as f64).clamp(1.0, 500.0);
+            let mut cap_gb =
+                (draft.config.max_buffer_bytes as f64 / GB_DECIMAL as f64).clamp(1.0, 500.0);
             if ui
                 .add(egui::Slider::new(&mut cap_gb, 1.0..=250.0).text("Teto do buffer (GB)"))
                 .changed()
@@ -186,7 +364,10 @@ pub fn render_settings_panel(
             let mut reserve_gb =
                 (draft.config.min_free_reserve_bytes as f64 / GB_DECIMAL as f64).clamp(0.5, 100.0);
             if ui
-                .add(egui::Slider::new(&mut reserve_gb, 0.5..=50.0).text("Reserva livre mínima (GB)"))
+                .add(
+                    egui::Slider::new(&mut reserve_gb, 0.5..=50.0)
+                        .text("Reserva livre mínima (GB)"),
+                )
                 .changed()
             {
                 draft.config.min_free_reserve_bytes = (reserve_gb * GB_DECIMAL as f64).round() as u64;
@@ -201,7 +382,7 @@ pub fn render_settings_panel(
             );
             ui.separator();
             ui.label(format!(
-                "Taxa estimada (vídeo + 4×AAC + 2% contêiner + miniaturas): {:.2} MB/s ({} B/s)",
+                "Taxa estimada (vídeo + 4xAAC + 2% contêiner + miniaturas): {:.2} MB/s ({} B/s)",
                 est.bytes_per_second as f64 / 1_000_000.0,
                 est.bytes_per_second
             ));
@@ -233,7 +414,7 @@ pub fn render_settings_panel(
                 if ui
                     .selectable_label(
                         draft.config.max_width == 1920 && draft.config.max_height == 1080,
-                        "1920×1080",
+                        "1920x1080",
                     )
                     .clicked()
                 {
@@ -244,7 +425,7 @@ pub fn render_settings_panel(
                 if ui
                     .selectable_label(
                         draft.config.max_width == 2560 && draft.config.max_height == 1440,
-                        "2560×1440",
+                        "2560x1440",
                     )
                     .clicked()
                 {
@@ -255,7 +436,7 @@ pub fn render_settings_panel(
                 if ui
                     .selectable_label(
                         draft.config.max_width == 1280 && draft.config.max_height == 720,
-                        "1280×720",
+                        "1280x720",
                     )
                     .clicked()
                 {
@@ -272,9 +453,13 @@ pub fn render_settings_panel(
                 draft.dirty = true;
             }
 
-            let mut video_mbps = (draft.config.video_bitrate_bps as f64 / 1_000_000.0).clamp(1.0, 100.0);
+            let mut video_mbps =
+                (draft.config.video_bitrate_bps as f64 / 1_000_000.0).clamp(1.0, 100.0);
             if ui
-                .add(egui::Slider::new(&mut video_mbps, 2.0..=50.0).text("Bitrate H.264 (Mbit/s)"))
+                .add(
+                    egui::Slider::new(&mut video_mbps, 2.0..=50.0)
+                        .text("Bitrate H.264 (Mbit/s)"),
+                )
                 .changed()
             {
                 draft.config.video_bitrate_bps = (video_mbps * 1_000_000.0).round() as u64;
@@ -283,7 +468,10 @@ pub fn render_settings_panel(
 
             let mut aac_kbps = (draft.config.aac_bitrate_bps / 1_000).clamp(64, 320);
             if ui
-                .add(egui::Slider::new(&mut aac_kbps, 64..=256).text("Bitrate AAC por faixa (kbit/s)"))
+                .add(
+                    egui::Slider::new(&mut aac_kbps, 64..=256)
+                        .text("Bitrate AAC por faixa (kbit/s)"),
+                )
                 .changed()
             {
                 draft.config.aac_bitrate_bps = aac_kbps * 1_000;
@@ -321,11 +509,17 @@ pub fn render_settings_panel(
             }
 
             ui.horizontal(|ui| {
-                if ui.checkbox(&mut draft.config.audio.game_muted, "Mutar Jogo").changed() {
+                if ui
+                    .checkbox(&mut draft.config.audio.game_muted, "Mutar Jogo")
+                    .changed()
+                {
                     draft.dirty = true;
                 }
                 if ui
-                    .add(egui::Slider::new(&mut draft.config.audio.game_gain, 0.0..=2.0).text("Ganho Jogo"))
+                    .add(
+                        egui::Slider::new(&mut draft.config.audio.game_gain, 0.0..=2.0)
+                            .text("Ganho Jogo"),
+                    )
                     .changed()
                 {
                     draft.dirty = true;
@@ -349,11 +543,17 @@ pub fn render_settings_panel(
                 }
             });
             ui.horizontal(|ui| {
-                if ui.checkbox(&mut draft.config.audio.mic_muted, "Mutar Mic").changed() {
+                if ui
+                    .checkbox(&mut draft.config.audio.mic_muted, "Mutar Mic")
+                    .changed()
+                {
                     draft.dirty = true;
                 }
                 if ui
-                    .add(egui::Slider::new(&mut draft.config.audio.mic_gain, 0.0..=2.0).text("Ganho Mic"))
+                    .add(
+                        egui::Slider::new(&mut draft.config.audio.mic_gain, 0.0..=2.0)
+                            .text("Ganho Mic"),
+                    )
                     .changed()
                 {
                     draft.dirty = true;
@@ -398,22 +598,123 @@ pub fn render_settings_panel(
                 draft.dirty = true;
             }
 
+            ui.add_space(6.0);
             ui.columns(2, |cols| {
-                cols[0].label("Allowlist (um executável/caminho por linha):");
-                if cols[0]
-                    .add(egui::TextEdit::multiline(&mut draft.allowlist_text).desired_rows(4))
-                    .changed()
-                {
-                    draft.dirty = true;
-                }
-                cols[1].label("Blocklist (sempre prevalece sobre allowlist):");
-                if cols[1]
-                    .add(egui::TextEdit::multiline(&mut draft.blocklist_text).desired_rows(4))
-                    .changed()
-                {
-                    draft.dirty = true;
-                }
+                // Coluna 0: Allowlist
+                render_exe_rule_list(
+                    &mut cols[0],
+                    "Allowlist (jogos autorizados)",
+                    "Nenhum jogo na allowlist.",
+                    DialogTarget::Allowlist,
+                    &mut draft.allowlist_entries,
+                    &mut draft.allowlist_manual_input,
+                    &mut draft.dirty,
+                    &mut draft.window_picker_target,
+                    &mut draft.open_windows,
+                    dialog_open,
+                    &mut action,
+                );
+
+                // Coluna 1: Blocklist
+                render_exe_rule_list(
+                    &mut cols[1],
+                    "Blocklist (sempre prevalece sobre allowlist)",
+                    "Nenhum executável extra na blocklist.",
+                    DialogTarget::Blocklist,
+                    &mut draft.blocklist_entries,
+                    &mut draft.blocklist_manual_input,
+                    &mut draft.dirty,
+                    &mut draft.window_picker_target,
+                    &mut draft.open_windows,
+                    dialog_open,
+                    &mut action,
+                );
             });
+
+            // Seletor inline de janelas abertas quando ativado para Allowlist ou Blocklist.
+            if let Some(target) = draft.window_picker_target {
+                ui.add_space(6.0);
+                ui.group(|ui| {
+                    let target_label = match target {
+                        DialogTarget::Allowlist => "Allowlist",
+                        DialogTarget::Blocklist => "Blocklist",
+                        _ => "Lista",
+                    };
+                    ui.horizontal(|ui| {
+                        ui.strong(format!("Janelas abertas -> {target_label}"));
+                        if ui.button("Atualizar janelas").clicked() {
+                            draft.open_windows = enumerate_open_windows();
+                        }
+                        if ui.button("Fechar").clicked() {
+                            draft.window_picker_target = None;
+                        }
+                    });
+                    if draft.open_windows.is_empty() {
+                        ui.small("Nenhuma janela elegível encontrada no momento.");
+                    } else {
+                        let windows_snapshot = draft.open_windows.clone();
+                        egui::ScrollArea::vertical()
+                            .id_salt("open_windows_picker")
+                            .max_height(150.0)
+                            .show(ui, |ui| {
+                                for win in &windows_snapshot {
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.strong(&win.exe_name);
+                                        ui.small(format!("- {}", win.title));
+                                        if ui
+                                            .small_button("+ Nome (.exe)")
+                                            .on_hover_text(format!("Adicionar '{}'", win.exe_name))
+                                            .clicked()
+                                        {
+                                            let added = match target {
+                                                DialogTarget::Allowlist => {
+                                                    draft.add_allowlist_entry(&win.exe_name)
+                                                }
+                                                DialogTarget::Blocklist => {
+                                                    draft.add_blocklist_entry(&win.exe_name)
+                                                }
+                                                _ => false,
+                                            };
+                                            if added {
+                                                draft.set_feedback(
+                                                    format!(
+                                                        "{} adicionado à {target_label}. Clique em Salvar configurações.",
+                                                        win.exe_name
+                                                    ),
+                                                    false,
+                                                );
+                                            }
+                                        }
+                                        if ui
+                                            .small_button("+ Caminho completo")
+                                            .on_hover_text(&win.exe_path)
+                                            .clicked()
+                                        {
+                                            let added = match target {
+                                                DialogTarget::Allowlist => {
+                                                    draft.add_allowlist_entry(&win.exe_path)
+                                                }
+                                                DialogTarget::Blocklist => {
+                                                    draft.add_blocklist_entry(&win.exe_path)
+                                                }
+                                                _ => false,
+                                            };
+                                            if added {
+                                                draft.set_feedback(
+                                                    format!(
+                                                        "{} adicionado à {target_label}. Clique em Salvar configurações.",
+                                                        win.exe_name
+                                                    ),
+                                                    false,
+                                                );
+                                            }
+                                        }
+                                    });
+                                }
+                            });
+                    }
+                });
+            }
 
             if !draft.known_games.is_empty() {
                 ui.add_space(4.0);
@@ -421,7 +722,7 @@ pub fn render_settings_panel(
                 ui.horizontal_wrapped(|ui| {
                     for g in &draft.known_games {
                         let color = color32_from_rgb(g.color_rgb);
-                        ui.colored_label(color, format!("■ {} ({})", g.display_name, g.exe_key));
+                        ui.colored_label(color, format!("* {} ({})", g.display_name, g.exe_key));
                     }
                 });
             }
@@ -431,7 +732,7 @@ pub fn render_settings_panel(
 
         // 5) Fronteira explícita das extensões B11-B13 (Discord RPC / Google Drive)
         ui.group(|ui| {
-            ui.strong("Extensões Opcionais (B11–B13 — fora do núcleo offline MVP)");
+            ui.strong("Extensões Opcionais (B11-B13)");
             ui.horizontal_wrapped(|ui| {
                 ui.label(format!(
                     "Discord RPC: {}",
@@ -442,7 +743,9 @@ pub fn render_settings_panel(
                     }
                 ));
                 if ui.button("Validar fronteira Discord").clicked() {
-                    action = Some(SettingsUiAction::TestOptionalService(OptionalService::Discord));
+                    action = Some(SettingsUiAction::TestOptionalService(
+                        OptionalService::Discord,
+                    ));
                 }
                 ui.separator();
                 ui.label(format!(
@@ -463,4 +766,89 @@ pub fn render_settings_panel(
     });
 
     action
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_exe_rule_list(
+    ui: &mut egui::Ui,
+    title: &str,
+    empty_label: &str,
+    target: DialogTarget,
+    entries: &mut Vec<String>,
+    manual_input: &mut String,
+    dirty: &mut bool,
+    window_picker_target: &mut Option<DialogTarget>,
+    open_windows: &mut Vec<OpenWindowEntry>,
+    dialog_open: bool,
+    action: &mut Option<SettingsUiAction>,
+) {
+    ui.group(|ui| {
+        ui.strong(title);
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .add_enabled(!dialog_open, egui::Button::new("Adicionar .exe..."))
+                .clicked()
+            {
+                *action = Some(SettingsUiAction::PickExecutables(target));
+            }
+            if ui.button("Adicionar janela aberta...").clicked() {
+                if *window_picker_target == Some(target) {
+                    *window_picker_target = None;
+                } else {
+                    *open_windows = enumerate_open_windows();
+                    *window_picker_target = Some(target);
+                }
+            }
+        });
+
+        ui.horizontal(|ui| {
+            let input_resp = ui.add(
+                egui::TextEdit::singleline(manual_input)
+                    .hint_text("ex.: jogo.exe ou C:\\Jogos\\jogo.exe")
+                    .desired_width((ui.available_width() - 86.0).max(120.0)),
+            );
+            let submit_enter =
+                input_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            if ui.button("Adicionar").clicked() || submit_enter {
+                let raw = manual_input.clone();
+                if SettingsDraft::push_unique_entry(entries, &raw, dirty) {
+                    manual_input.clear();
+                }
+            }
+        });
+
+        ui.separator();
+        if entries.is_empty() {
+            ui.small(empty_label);
+        } else {
+            let mut remove_idx = None;
+            egui::ScrollArea::vertical()
+                .id_salt(("exe_rule_list", title))
+                .max_height(150.0)
+                .show(ui, |ui| {
+                    for (idx, entry) in entries.iter().enumerate() {
+                        let (base, full_opt) = split_display_name_and_path(entry);
+                        ui.horizontal(|ui| {
+                            let label_resp = ui.strong(&base);
+                            if let Some(full) = full_opt {
+                                label_resp.on_hover_text(full);
+                                ui.small(full).on_hover_text(full);
+                            }
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui.small_button("Remover").clicked() {
+                                        remove_idx = Some(idx);
+                                    }
+                                },
+                            );
+                        });
+                    }
+                });
+            if let Some(idx) = remove_idx {
+                entries.remove(idx);
+                *dirty = true;
+            }
+        }
+    });
 }

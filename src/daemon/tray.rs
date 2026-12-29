@@ -1,10 +1,49 @@
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
 /// Duração padrão do botão rápido "Salvar últimos X segundos" no menu da bandeja.
 pub const DEFAULT_TRAY_SAVE_LAST_SECONDS: u32 = 30;
+/// Janela mínima entre pedidos `OpenUi` vindos de cliques/duplo clique na bandeja.
+pub const DEFAULT_OPEN_UI_DEBOUNCE: Duration = Duration::from_millis(500);
+
+/// Deduplica eventos rápidos de abertura da UI (ex.: clique simples + duplo clique na bandeja).
+#[derive(Debug, Clone)]
+pub struct OpenUiDebouncer {
+    min_interval: Duration,
+    last_emitted: Option<Instant>,
+}
+
+impl OpenUiDebouncer {
+    pub fn new(min_interval: Duration) -> Self {
+        Self {
+            min_interval,
+            last_emitted: None,
+        }
+    }
+
+    pub fn allow(&mut self, now: Instant) -> bool {
+        if let Some(prev) = self.last_emitted {
+            if now.saturating_duration_since(prev) < self.min_interval {
+                return false;
+            }
+        }
+        self.last_emitted = Some(now);
+        true
+    }
+
+    pub fn allow_now(&mut self) -> bool {
+        self.allow(Instant::now())
+    }
+}
+
+impl Default for OpenUiDebouncer {
+    fn default() -> Self {
+        Self::new(DEFAULT_OPEN_UI_DEBOUNCE)
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TrayError {
@@ -148,6 +187,7 @@ pub struct SystemTrayHost {
     save_last_item: MenuItem,
     save_last_id: MenuId,
     exit_id: MenuId,
+    open_ui_debouncer: Mutex<OpenUiDebouncer>,
 }
 
 impl SystemTrayHost {
@@ -179,7 +219,7 @@ impl SystemTrayHost {
 
         let tray_icon = TrayIconBuilder::new()
             .with_menu(Box::new(menu))
-            .with_tooltip("Izanagi — Gravador e clipador nativo")
+            .with_tooltip("Izanagi - Gravador e clipador nativo")
             .with_menu_on_left_click(false)
             .with_icon(icon)
             .build()
@@ -194,6 +234,7 @@ impl SystemTrayHost {
             save_last_item,
             save_last_id,
             exit_id,
+            open_ui_debouncer: Mutex::new(OpenUiDebouncer::default()),
         })
     }
 
@@ -208,12 +249,14 @@ impl SystemTrayHost {
     }
 
     /// Drena eventos pendentes do menu e do ícone na bandeja, atualizando `allow_exit` e rótulos.
+    /// Cliques rápidos ou duplo clique no ícone são deduplicados para não disparar múltiplos `OpenUi`.
     pub fn poll_actions(&self) -> Vec<TrayAction> {
         let mut actions = Vec::new();
+        let mut open_ui_requested = false;
 
         while let Ok(event) = MenuEvent::receiver().try_recv() {
             if event.id == self.open_ui_id {
-                actions.push(TrayAction::OpenUi);
+                open_ui_requested = true;
             } else if event.id == self.toggle_recording_id {
                 self.state.apply_action(TrayAction::ToggleRecording);
                 self.sync_menu_labels();
@@ -238,9 +281,20 @@ impl SystemTrayHost {
                     button_state: MouseButtonState::Up,
                     ..
                 } => {
-                    actions.push(TrayAction::OpenUi);
+                    open_ui_requested = true;
                 }
                 _ => {}
+            }
+        }
+
+        if open_ui_requested {
+            let allowed = self
+                .open_ui_debouncer
+                .lock()
+                .map(|mut d| d.allow_now())
+                .unwrap_or(true);
+            if allowed {
+                actions.push(TrayAction::OpenUi);
             }
         }
 

@@ -1,16 +1,40 @@
 use crate::detect::*;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 use windows::{
-    core::PWSTR,
+    core::{Interface, HRESULT, PWSTR},
     Win32::{
         Foundation::*,
         Graphics::{Dwm::*, Gdi::*},
-        System::Threading::*,
+        Media::Audio::{
+            eConsole, eRender, AudioSessionStateActive, IAudioSessionControl2,
+            IAudioSessionManager2, IMMDeviceEnumerator, MMDeviceEnumerator,
+        },
+        System::{
+            Com::{CoCreateInstance, CLSCTX_ALL},
+            Diagnostics::ToolHelp::{
+                CreateToolhelp32Snapshot, Module32FirstW, Module32NextW, MODULEENTRY32W,
+                TH32CS_SNAPMODULE, TH32CS_SNAPMODULE32,
+            },
+            Threading::*,
+        },
         UI::{Accessibility::*, WindowsAndMessaging::*},
     },
 };
 
 static CHANGED: AtomicBool = AtomicBool::new(true);
+
+const MODULE_PROBE_CACHE_TTL: Duration = Duration::from_secs(5);
+const GRAPHICS_DLL_NAMES: &[&str] = &["d3d11.dll", "d3d12.dll", "vulkan-1.dll", "opengl32.dll"];
+
+type ModuleProbeCacheEntry = (u32, u64, Instant, ModuleProbeStatus);
+
+fn module_probe_cache() -> &'static Mutex<Option<ModuleProbeCacheEntry>> {
+    static CACHE: OnceLock<Mutex<Option<ModuleProbeCacheEntry>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(None))
+}
+
 pub(super) struct Hook(HWINEVENTHOOK);
 impl Hook {
     pub fn install() -> Self {
@@ -126,8 +150,169 @@ fn process(pid: u32) -> Option<(u64, String)> {
         ))
     }
 }
+
 pub fn alive(id: &ProcessRuntimeIdentity) -> bool {
     process(id.pid).is_some_and(|(c, _)| c == id.process_creation_time_100ns)
+}
+
+/// Resolve o processo filho real hospedado dentro de `ApplicationFrameHost.exe` (apps/jogos UWP/Xbox).
+fn resolve_uwp_child_pid(host_hwnd: HWND, host_pid: u32) -> Option<u32> {
+    struct Search {
+        host_pid: u32,
+        child_pid: u32,
+    }
+    unsafe extern "system" fn visit_child(h: HWND, data: LPARAM) -> BOOL {
+        let state = &mut *(data.0 as *mut Search);
+        let mut child_pid = 0u32;
+        GetWindowThreadProcessId(h, Some(&mut child_pid));
+        if child_pid != 0 && child_pid != state.host_pid {
+            state.child_pid = child_pid;
+            return false.into();
+        }
+        true.into()
+    }
+    let mut state = Search {
+        host_pid,
+        child_pid: 0,
+    };
+    unsafe {
+        let _ = EnumChildWindows(
+            host_hwnd,
+            Some(visit_child),
+            LPARAM(&mut state as *mut _ as isize),
+        );
+    }
+    (state.child_pid != 0).then_some(state.child_pid)
+}
+
+/// Sonda os módulos carregados do processo via ToolHelp para detectar DLLs gráficas
+/// (`d3d11.dll`, `d3d12.dll`, `vulkan-1.dll`, `opengl32.dll`), tratando `ERROR_ACCESS_DENIED`
+/// (ex.: anti-cheat) como sinal neutro e fazendo cache curto por `(pid, creation_time)`.
+fn probe_process_modules(pid: u32, created: u64) -> ModuleProbeStatus {
+    let now = Instant::now();
+    if let Ok(guard) = module_probe_cache().lock() {
+        if let Some((cached_pid, cached_created, cached_at, status)) = guard.as_ref() {
+            if *cached_pid == pid
+                && *cached_created == created
+                && now.duration_since(*cached_at) < MODULE_PROBE_CACHE_TTL
+            {
+                return status.clone();
+            }
+        }
+    }
+
+    let status = probe_process_modules_uncached(pid);
+
+    if let Ok(mut guard) = module_probe_cache().lock() {
+        *guard = Some((pid, created, now, status.clone()));
+    }
+    status
+}
+
+fn probe_process_modules_uncached(pid: u32) -> ModuleProbeStatus {
+    let hr_access_denied = HRESULT::from_win32(ERROR_ACCESS_DENIED.0);
+    let hr_partial_copy = HRESULT::from_win32(ERROR_PARTIAL_COPY.0);
+    let hr_bad_length = HRESULT::from_win32(ERROR_BAD_LENGTH.0);
+
+    let snap = {
+        let mut handle_res = None;
+        for _ in 0..3 {
+            match unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid) }
+            {
+                Ok(h) => {
+                    handle_res = Some(Ok(h));
+                    break;
+                }
+                Err(err) if err.code() == hr_bad_length => {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                }
+                Err(err) => {
+                    handle_res = Some(Err(err));
+                    break;
+                }
+            }
+        }
+        match handle_res {
+            Some(Ok(h)) => h,
+            Some(Err(err)) if err.code() == hr_access_denied => {
+                return ModuleProbeStatus::AccessDenied;
+            }
+            Some(Err(err)) if err.code() == hr_partial_copy => {
+                return ModuleProbeStatus::PartialSnapshot;
+            }
+            _ => return ModuleProbeStatus::Unavailable,
+        }
+    };
+
+    let mut loaded = Vec::new();
+    unsafe {
+        let mut entry = MODULEENTRY32W {
+            dwSize: std::mem::size_of::<MODULEENTRY32W>() as u32,
+            ..Default::default()
+        };
+        if Module32FirstW(snap, &mut entry).is_ok() {
+            loop {
+                let nul = entry
+                    .szModule
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(entry.szModule.len());
+                let module_name =
+                    String::from_utf16_lossy(&entry.szModule[..nul]).to_ascii_lowercase();
+                if GRAPHICS_DLL_NAMES.iter().any(|&dll| dll == module_name)
+                    && !loaded.iter().any(|existing| existing == &module_name)
+                {
+                    loaded.push(module_name);
+                }
+                entry.dwSize = std::mem::size_of::<MODULEENTRY32W>() as u32;
+                if Module32NextW(snap, &mut entry).is_err() {
+                    break;
+                }
+            }
+        }
+        let _ = CloseHandle(snap);
+    }
+
+    ModuleProbeStatus::Loaded(loaded)
+}
+
+/// Verifica se o PID possui uma sessão de áudio WASAPI ativa no endpoint de renderização padrão.
+/// Serve como evidência complementar quando `ToolHelp` retorna `AccessDenied` (ex.: anti-cheat).
+fn has_active_audio_session(pid: u32) -> bool {
+    unsafe {
+        let Ok(enumerator) =
+            CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL)
+        else {
+            return false;
+        };
+        let Ok(device) = enumerator.GetDefaultAudioEndpoint(eRender, eConsole) else {
+            return false;
+        };
+        let Ok(manager) = device.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) else {
+            return false;
+        };
+        let Ok(sessions) = manager.GetSessionEnumerator() else {
+            return false;
+        };
+        let Ok(count) = sessions.GetCount() else {
+            return false;
+        };
+        for idx in 0..count {
+            let Ok(ctrl) = sessions.GetSession(idx) else {
+                continue;
+            };
+            if ctrl.GetState().ok() != Some(AudioSessionStateActive) {
+                continue;
+            }
+            if let Ok(ctrl2) = ctrl.cast::<IAudioSessionControl2>() {
+                if ctrl2.GetProcessId().ok() == Some(pid) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
 }
 
 pub fn snapshot() -> Option<ForegroundWindowSnapshot> {
@@ -148,9 +333,22 @@ pub fn snapshot() -> Option<ForegroundWindowSnapshot> {
         if h.is_invalid() {
             return None;
         }
-        let mut pid = 0;
+        let mut pid = 0u32;
         GetWindowThreadProcessId(h, Some(&mut pid));
-        let (created, path) = process(pid)?;
+        if pid == 0 {
+            return None;
+        }
+        let (mut created, mut path) = process(pid)?;
+        let mut resolved_pid = pid;
+        if exe_basename(&normalize_exe_key(&path)) == "applicationframehost.exe" {
+            if let Some(child_pid) = resolve_uwp_child_pid(h, pid) {
+                if let Some((child_created, child_path)) = process(child_pid) {
+                    resolved_pid = child_pid;
+                    created = child_created;
+                    path = child_path;
+                }
+            }
+        }
         let name = std::path::Path::new(&path)
             .file_stem()?
             .to_string_lossy()
@@ -175,7 +373,7 @@ pub fn snapshot() -> Option<ForegroundWindowSnapshot> {
             GetWindowRect(h, &mut r).ok()?;
         }
         let mut cloaked = 0u32;
-        DwmGetWindowAttribute(h, DWMWA_CLOAKED, (&mut cloaked as *mut u32).cast(), 4).ok()?;
+        let _ = DwmGetWindowAttribute(h, DWMWA_CLOAKED, (&mut cloaked as *mut u32).cast(), 4);
         let mut info = MONITORINFO {
             cbSize: std::mem::size_of::<MONITORINFO>() as u32,
             ..Default::default()
@@ -186,10 +384,22 @@ pub fn snapshot() -> Option<ForegroundWindowSnapshot> {
         if GetForegroundWindow() != h {
             return None;
         }
+        let dpi = GetDpiForWindow(h);
+        let dpi_scale_percent = if dpi == 0 { 100 } else { dpi * 100 / 96 };
+        let module_probe = if resolved_pid == std::process::id() {
+            ModuleProbeStatus::Unavailable
+        } else {
+            probe_process_modules(resolved_pid, created)
+        };
+        let has_audio_activity = if resolved_pid == std::process::id() {
+            false
+        } else {
+            has_active_audio_session(resolved_pid)
+        };
         Some(ForegroundWindowSnapshot {
             runtime: ProcessRuntimeIdentity {
                 hwnd: h.0 as u64,
-                pid,
+                pid: resolved_pid,
                 process_creation_time_100ns: created,
             },
             persistent_identity: Some(GameIdentity::from_exe_path(path, name)),
@@ -197,21 +407,21 @@ pub fn snapshot() -> Option<ForegroundWindowSnapshot> {
             client_rect: rect(client),
             monitor: MonitorGeometry {
                 bounds: rect(info.rcMonitor),
-                dpi_scale_percent: GetDpiForWindow(h) * 100 / 96,
+                dpi_scale_percent,
             },
             style: WindowStyleFlags {
                 is_visible: IsWindowVisible(h).as_bool(),
                 is_minimized: IsIconic(h).as_bool(),
                 is_cloaked: cloaked != 0,
                 is_borderless: GetWindowLongW(h, GWL_STYLE) as u32 & WS_CAPTION.0 == 0,
-                is_own_process: pid == std::process::id(),
+                is_own_process: resolved_pid == std::process::id(),
                 is_desktop_or_shell: h == GetShellWindow() || h == GetDesktopWindow(),
                 window_class,
             },
             wgc_available: windows::Graphics::Capture::GraphicsCaptureSession::IsSupported()
                 .unwrap_or(false),
-            has_audio_activity: false,
-            module_probe: ModuleProbeStatus::Unavailable,
+            has_audio_activity,
+            module_probe,
             is_screen_locked: false,
             is_system_suspended: false,
         })

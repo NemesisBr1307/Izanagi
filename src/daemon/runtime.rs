@@ -1,8 +1,14 @@
 use super::recording::{Recording, Storage};
 use super::*;
 use crate::{
-    audio::AudioCaptureMode, ipc::protocol::execute_queued_export_job,
-    media::remux::MultiRunStrategy, store::*,
+    audio::AudioCaptureMode,
+    detect::{
+        classify_geometry, exe_basename, DetectionDecision, ForegroundWindowSnapshot,
+        ModuleProbeStatus, VetoReason,
+    },
+    ipc::protocol::{execute_queued_export_job, SuggestedGameInfo},
+    media::remux::MultiRunStrategy,
+    store::*,
 };
 use std::{fs, sync::atomic::Ordering, thread, time::Instant};
 use windows::Win32::System::WinRT::{RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED};
@@ -11,12 +17,14 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 pub(super) struct Boot {
     pub config: AppConfig,
+    pub home: PathBuf,
     pub db: PathBuf,
     pub root: ManagedBufferRoot,
     pub file: PathBuf,
     pub index: StoreIndex,
     pub lock: fs::File,
 }
+
 pub(super) fn boot(opts: &DaemonRunConfig) -> Result<Boot> {
     use std::os::windows::fs::OpenOptionsExt;
     let home = match opts.db_path.as_ref() {
@@ -52,15 +60,20 @@ pub(super) fn boot(opts: &DaemonRunConfig) -> Result<Boot> {
     let pointer = home.join("buffer-id");
     let root = if pointer.try_exists()? {
         let id = fs::read_to_string(&pointer)?;
-        if id.len() > 64 || id.is_empty() || !id.bytes().all(|v| v.is_ascii_hexdigit() || v == b'-')
+        let trimmed = id.trim();
+        if trimmed.len() > 64
+            || trimmed.is_empty()
+            || !trimmed
+                .bytes()
+                .all(|v| v.is_ascii_hexdigit() || v == b'-')
         {
             return Err("identificador de buffer inválido".into());
         }
-        let dir = config.buffer_root.join(BUFFER_SUBDIR).join(id.trim());
+        let dir = config.buffer_root.join(BUFFER_SUBDIR).join(trimmed);
         if dir.try_exists()? {
             ManagedBufferRoot::open_existing(&dir)?
         } else {
-            ManagedBufferRoot::initialize(&config.buffer_root, Some(id.trim()))?
+            ManagedBufferRoot::initialize(&config.buffer_root, Some(trimmed))?
         }
     } else {
         let root = ManagedBufferRoot::initialize(&config.buffer_root, None)?;
@@ -79,8 +92,19 @@ pub(super) fn boot(opts: &DaemonRunConfig) -> Result<Boot> {
             .with_export_root(config.export_root.clone()),
     )?;
     let index = StoreIndex::open(&db)?;
+    crate::logging::log(format!(
+        "Boot concluído: rev={} buffer_root={} export_root={} auto_record={} strict_mode={} allowlist={} blocklist={}",
+        config.revision,
+        config.buffer_root.display(),
+        config.export_root.display(),
+        config.auto_record_on_start,
+        config.strict_mode,
+        config.allowlist.len(),
+        config.blocklist.len()
+    ));
     Ok(Boot {
         config,
+        home,
         db,
         root,
         file,
@@ -89,9 +113,31 @@ pub(super) fn boot(opts: &DaemonRunConfig) -> Result<Boot> {
     })
 }
 
-pub(super) fn exports(mut index: StoreIndex, root: ManagedBufferRoot, router: Arc<IpcRouter>) {
+pub(super) fn exports(mut index: StoreIndex, mut root: ManagedBufferRoot, router: Arc<IpcRouter>) {
     let clock = SystemClock::new();
+    let mut storage_gen = router.storage_binding().map(|(g, _, _)| g).unwrap_or(0);
     while !router.allow_exit_flag().load(Ordering::Acquire) {
+        if let Some((gen, new_db, new_root)) = router.storage_binding() {
+            if gen != storage_gen {
+                let _ = index.checkpoint_passive();
+                match StoreIndex::open(&new_db) {
+                    Ok(new_index) => {
+                        index = new_index;
+                        root = new_root;
+                        storage_gen = gen;
+                        crate::logging::log(format!(
+                            "Worker de exportação alternado para buffer={} (gen={gen})",
+                            root.dir().display()
+                        ));
+                    }
+                    Err(err) => {
+                        crate::logging::log(format!(
+                            "Falha ao alternar índice no worker de exportação: {err}"
+                        ));
+                    }
+                }
+            }
+        }
         match router.claim_export() {
             Ok(Some((id, flag))) => {
                 let compact = index
@@ -119,13 +165,13 @@ pub(super) fn exports(mut index: StoreIndex, root: ManagedBufferRoot, router: Ar
                         clock.now_utc_ms(),
                         Some("remux_failed"),
                     );
-                    eprintln!("Exportação {id}: {e}");
+                    crate::logging::log(format!("Exportação {id} falhou: {e}"));
                 }
                 router.finish_export();
             }
             Ok(None) => thread::sleep(Duration::from_millis(100)),
             Err(e) => {
-                eprintln!("fila: {e}");
+                crate::logging::log(format!("Erro na fila de exportação: {e}"));
                 thread::sleep(Duration::from_secs(1));
             }
         }
@@ -137,6 +183,92 @@ impl Drop for Apartment {
     fn drop(&mut self) {
         unsafe { RoUninitialize() }
     }
+}
+
+fn format_probe_summary(probe: &ModuleProbeStatus) -> String {
+    match probe {
+        ModuleProbeStatus::Loaded(list) if list.is_empty() => "Loaded(nenhuma_dll_grafica)".into(),
+        ModuleProbeStatus::Loaded(list) => format!("Loaded({})", list.join(",")),
+        ModuleProbeStatus::AccessDenied => "AccessDenied".into(),
+        ModuleProbeStatus::PartialSnapshot => "PartialSnapshot".into(),
+        ModuleProbeStatus::Unavailable => "Unavailable".into(),
+    }
+}
+
+fn format_decision_tag(decision: &DetectionDecision) -> String {
+    match decision {
+        DetectionDecision::Authorized { source, .. } => format!("Authorized({source:?})"),
+        DetectionDecision::SuggestConfirmation {
+            has_graphics_dll,
+            has_audio_activity,
+            module_probe_neutral,
+            ..
+        } => format!(
+            "SuggestConfirmation(gfx={has_graphics_dll},audio={has_audio_activity},neutral={module_probe_neutral})"
+        ),
+        DetectionDecision::Rejected(reason) => format!("Rejected({reason:?})"),
+    }
+}
+
+fn format_ui_detection_status(
+    actor: &DaemonActor,
+    snapshot: Option<&ForegroundWindowSnapshot>,
+    decision: Option<&DetectionDecision>,
+) -> (Option<String>, String) {
+    let fg_exe = snapshot
+        .and_then(|s| s.persistent_identity.as_ref())
+        .map(|id| exe_basename(&id.exe_key).to_string())
+        .filter(|s| !s.is_empty());
+
+    if let Some(active) = actor.active_session() {
+        return (
+            fg_exe,
+            format!("Gravando: {}", active.identity.display_name),
+        );
+    }
+    if let Some(paused) = actor.paused_session() {
+        return (
+            fg_exe,
+            format!("Captura pausada: {}", paused.identity.display_name),
+        );
+    }
+    if let DaemonState::Candidate(cand) = actor.state() {
+        return (
+            fg_exe,
+            format!("Confirmando janela: {}", cand.identity.display_name),
+        );
+    }
+
+    let status = match decision {
+        Some(DetectionDecision::SuggestConfirmation { identity, .. }) => format!(
+            "Jogo detectado (aguardando confirmação): {}",
+            identity.display_name
+        ),
+        Some(DetectionDecision::Rejected(VetoReason::StrictModeOnlyAllowlist)) => {
+            if let Some(exe) = &fg_exe {
+                format!("Ignorado (fora da allowlist): {exe}")
+            } else {
+                "Ignorado (fora da allowlist)".into()
+            }
+        }
+        Some(DetectionDecision::Rejected(VetoReason::Blocklisted)) => {
+            if let Some(exe) = &fg_exe {
+                format!("Bloqueado pela blocklist: {exe}")
+            } else {
+                "Bloqueado pela blocklist".into()
+            }
+        }
+        Some(DetectionDecision::Rejected(VetoReason::InsufficientEvidence)) => {
+            if let Some(exe) = &fg_exe {
+                format!("Aguardando jogo (em foco: {exe})")
+            } else {
+                "Aguardando jogo".into()
+            }
+        }
+        _ => "Aguardando jogo".into(),
+    };
+
+    (fg_exe, status)
 }
 
 pub(super) fn record(
@@ -162,15 +294,27 @@ pub(super) fn record(
         clock: clock.clone(),
         router: router.clone(),
     };
+    let mut storage_gen = router.storage_binding().map(|(g, _, _)| g).unwrap_or(0);
     let mut actor = DaemonActor::new(clock.clone(), cfg)?;
     let mut rec: Option<Recording> = None;
     let mut next = Instant::now();
     let mut maintenance = Instant::now();
     let mut waits = std::collections::HashMap::new();
     let mut retry = Instant::now();
-    let mut previous = 0;
+    let mut previous = 0u64;
+    let mut last_logged_detection: Option<(u64, String, String)> = None;
+    let mut last_armed_logged: Option<bool> = None;
+
     while !router.allow_exit_flag().load(Ordering::Acquire) {
         let (armed, config, saves) = router.controls(actor.config().revision);
+        if last_armed_logged != Some(armed) {
+            last_armed_logged = Some(armed);
+            crate::logging::log(format!(
+                "Detecção: estado armado={armed} (rev={})",
+                actor.config().revision
+            ));
+        }
+
         for (secs, qpc) in saves {
             let mut effects = vec![];
             actor.handle_save_last_requested(
@@ -187,6 +331,7 @@ pub(super) fn record(
                 router.set_capture_diagnostic(Some("SaveLast sem sessão disponível".into()));
             }
         }
+
         if !armed || config.is_some() {
             if let Some(r) = rec.take() {
                 if let Err(e) = r.close(&mut db) {
@@ -197,17 +342,68 @@ pub(super) fn record(
                 actor.handle(DaemonEvent::Disarm);
                 router.set_active_session_info(None, Some("disarmed".into()));
             }
-        }
-        if let Some(mut c) = config {
-            if c.buffer_root != actor.config().buffer_root {
-                router.set_capture_diagnostic(Some(
-                    "Reinicie o daemon para mudar a pasta do buffer".into(),
-                ));
-                c.buffer_root = actor.config().buffer_root.clone();
+            if !armed {
+                router.set_detection_feedback(None, Some("Detecção desarmada".into()));
+                router.set_pending_suggested_game(None);
+                last_logged_detection = None;
             }
-            fs::create_dir_all(&c.export_root)?;
-            actor = DaemonActor::new(clock.clone(), c)?;
         }
+
+        if let Some(c) = config {
+            if let Some((gen, new_db, new_root)) = router.storage_binding() {
+                if gen != storage_gen {
+                    let _ = db.index.checkpoint_passive();
+                    match StoreIndex::open(&new_db) {
+                        Ok(new_index) => {
+                            db.index = new_index;
+                            db.root = new_root;
+                            storage_gen = gen;
+                            waits.clear();
+                            crate::logging::log(format!(
+                                "Worker de gravação alternado para novo buffer={} (gen={gen})",
+                                db.root.dir().display()
+                            ));
+                        }
+                        Err(err) => {
+                            let msg = format!(
+                                "Falha ao abrir índice no novo buffer ({}): {err}",
+                                new_db.display()
+                            );
+                            crate::logging::log(msg.clone());
+                            router.set_capture_diagnostic(Some(msg));
+                        }
+                    }
+                }
+            }
+            if let Err(err) = fs::create_dir_all(&c.export_root) {
+                let msg = format!(
+                    "Falha ao preparar pasta de exports ({}): {err}",
+                    c.export_root.display()
+                );
+                crate::logging::log(msg.clone());
+                router.set_capture_diagnostic(Some(msg));
+            }
+            crate::logging::log(format!(
+                "Worker de gravação recarregou configuração rev={} buffer_root={} allowlist={} blocklist={} strict_mode={}",
+                c.revision,
+                c.buffer_root.display(),
+                c.allowlist.len(),
+                c.blocklist.len(),
+                c.strict_mode
+            ));
+            actor = DaemonActor::new(clock.clone(), c)?;
+            last_logged_detection = None;
+            next = Instant::now();
+        }
+
+        for (exe_key, display_name) in router.take_pending_game_confirmations() {
+            let _ = actor.handle(DaemonEvent::ConfirmUnknownGame {
+                exe_key,
+                display_name,
+            });
+            next = Instant::now();
+        }
+
         if Instant::now() >= maintenance {
             maintenance = Instant::now() + Duration::from_secs(1);
             router.with_store(|i, p| p.purge_expired_plans(i))??;
@@ -218,14 +414,17 @@ pub(super) fn record(
                 router.set_capture_diagnostic(Some(e.to_string()));
             }
         }
+
         if !armed || Instant::now() < retry {
             thread::sleep(Duration::from_millis(35));
             continue;
         }
+
         if matches!(actor.state(), DaemonState::Disarmed) {
             actor.handle(DaemonEvent::Arm);
             next = Instant::now();
         }
+
         let result = (|| -> Result<()> {
             let hwnd = foreground::current();
             if foreground::changed() || hwnd != previous || Instant::now() >= next {
@@ -235,8 +434,37 @@ pub(super) fn record(
                     .map(|s| &s.runtime)
                     .or_else(|| actor.paused_session().map(|s| &s.runtime));
                 let alive = tracked.is_none_or(foreground::alive);
+                let snap = foreground::snapshot();
+                let eval_decision = snap.as_ref().map(|s| actor.rules().evaluate(s));
+
+                if let (Some(s), Some(decision)) = (snap.as_ref(), eval_decision.as_ref()) {
+                    let full_key = s
+                        .persistent_identity
+                        .as_ref()
+                        .map(|id| id.exe_key.clone())
+                        .unwrap_or_else(|| "<desconhecido>".into());
+                    let decision_tag = format_decision_tag(decision);
+                    let log_key = (s.runtime.hwnd, full_key.clone(), decision_tag.clone());
+                    if last_logged_detection.as_ref() != Some(&log_key) {
+                        let base = exe_basename(&full_key);
+                        let geom = classify_geometry(s.window_rect, s.monitor);
+                        let probe_str = format_probe_summary(&s.module_probe);
+                        crate::logging::log(format!(
+                            "Detecção: foco exe={base} path={full_key} geom={geom:?} probe={probe_str} audio={} -> {decision_tag}",
+                            s.has_audio_activity
+                        ));
+                        last_logged_detection = Some(log_key);
+                    }
+                } else if snap.is_none() {
+                    let log_key = (0u64, "<sem_foco>".to_string(), "None".to_string());
+                    if last_logged_detection.as_ref() != Some(&log_key) {
+                        crate::logging::log("Detecção: nenhuma janela elegível em foco");
+                        last_logged_detection = Some(log_key);
+                    }
+                }
+
                 let events = actor.handle(DaemonEvent::Reconcile {
-                    foreground: foreground::snapshot(),
+                    foreground: snap.clone(),
                     tracked_process_alive: alive,
                     readiness: CaptureReadiness::all_ready(),
                 });
@@ -254,15 +482,41 @@ pub(super) fn record(
                         }
                         ActorEffect::StartSession { .. } | ActorEffect::ResumeSession { .. } => {
                             let s = actor.active_session().ok_or("sessão ausente")?.clone();
+                            crate::logging::log(format!(
+                                "Captura iniciada/retomada: {} (exe={}, session={}, run={})",
+                                s.identity.display_name,
+                                s.identity.exe_key,
+                                s.session_id,
+                                s.run_no
+                            ));
                             let r = rec.get_or_insert_with(|| {
                                 Recording::new(s.clone(), actor.config().clone())
                             });
                             r.start(s, &mut db, mode.clone())?;
+                            router.set_pending_suggested_game(None);
                             router.set_capture_diagnostic(None);
+                        }
+                        ActorEffect::SuggestUnknownGame {
+                            identity,
+                            has_graphics_dll,
+                            has_audio_activity,
+                            ..
+                        } => {
+                            crate::logging::log(format!(
+                                "Detecção: jogo inédito em tela cheia sugerido para confirmação na UI: {} ({})",
+                                identity.display_name, identity.exe_key
+                            ));
+                            router.set_pending_suggested_game(Some(SuggestedGameInfo {
+                                exe_key: identity.exe_key,
+                                display_name: identity.display_name,
+                                has_graphics_dll,
+                                has_audio_activity,
+                            }));
                         }
                         _ => {}
                     }
                 }
+
                 let name = actor
                     .active_session()
                     .map(|s| s.identity.display_name.clone())
@@ -272,6 +526,10 @@ pub(super) fn record(
                             .map(|s| s.identity.display_name.clone())
                     });
                 router.set_active_session_info(name, Some(actor.state().label().into()));
+                let (fg_exe, det_status) =
+                    format_ui_detection_status(&actor, snap.as_ref(), eval_decision.as_ref());
+                router.set_detection_feedback(fg_exe, Some(det_status));
+
                 next = Instant::now()
                     + Duration::from_millis(
                         if matches!(
@@ -294,6 +552,7 @@ pub(super) fn record(
             Ok(())
         })();
         if let Err(e) = result {
+            crate::logging::log(format!("Erro no loop de captura/detecção: {e}"));
             router.set_capture_diagnostic(Some(e.to_string()));
             if let Some(r) = rec.take() {
                 let _ = r.close(&mut db);

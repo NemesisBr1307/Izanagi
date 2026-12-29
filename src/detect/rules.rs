@@ -89,7 +89,10 @@ pub fn is_ignored_shell_class(class_name: &str) -> bool {
 /// Normaliza uma chave persistente de executável ou pacote UWP (sem distinção de caixa,
 /// separadores padronizados e sem prefixo `\\?\`).
 pub fn normalize_exe_key(raw: &str) -> String {
-    let trimmed = raw.trim();
+    let trimmed = raw
+        .trim()
+        .trim_matches(|c| c == '"' || c == '\'')
+        .trim();
     if trimmed.is_empty() {
         return String::new();
     }

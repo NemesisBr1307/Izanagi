@@ -32,8 +32,8 @@ pub use shortcuts::{
     ShortcutModifiers, ShortcutRegistrationOutcome,
 };
 pub use tray::{
-    build_izanagi_tray_icon, SystemTrayHost, TrayAction, TrayError, TrayState,
-    DEFAULT_TRAY_SAVE_LAST_SECONDS,
+    build_izanagi_tray_icon, OpenUiDebouncer, SystemTrayHost, TrayAction, TrayError, TrayState,
+    DEFAULT_OPEN_UI_DEBOUNCE, DEFAULT_TRAY_SAVE_LAST_SECONDS,
 };
 
 use crate::ipc::pipe::{
@@ -42,9 +42,61 @@ use crate::ipc::pipe::{
 };
 use crate::ipc::protocol::IpcRouter;
 use crate::store::index::StoreIndex;
+#[cfg(windows)]
+use crate::store::retention::{OsVolumeSpaceProvider, VolumeSpaceProvider};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+/// Janela mínima entre spawns consecutivos do processo `--ui` para evitar corridas por clique rápido.
+pub const DEFAULT_UI_SPAWN_COOLDOWN: Duration = Duration::from_millis(750);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UiSpawnDecision {
+    SpawnNew,
+    ReuseExisting,
+    SkipDebounced,
+}
+
+/// Guarda de spawn único da janela `--ui`: impede abrir uma segunda instância enquanto
+/// um processo filho já estiver vivo ou dentro da janela curta de debounce.
+#[derive(Debug, Clone)]
+pub struct UiSpawnGuard {
+    cooldown: Duration,
+    last_spawn: Option<Instant>,
+}
+
+impl UiSpawnGuard {
+    pub fn new(cooldown: Duration) -> Self {
+        Self {
+            cooldown,
+            last_spawn: None,
+        }
+    }
+
+    pub fn decide(&mut self, child_alive: bool, now: Instant) -> UiSpawnDecision {
+        if child_alive {
+            return UiSpawnDecision::ReuseExisting;
+        }
+        if let Some(prev) = self.last_spawn {
+            if now.saturating_duration_since(prev) < self.cooldown {
+                return UiSpawnDecision::SkipDebounced;
+            }
+        }
+        self.last_spawn = Some(now);
+        UiSpawnDecision::SpawnNew
+    }
+
+    pub fn mark_exited(&mut self) {
+        self.last_spawn = None;
+    }
+}
+
+impl Default for UiSpawnGuard {
+    fn default() -> Self {
+        Self::new(DEFAULT_UI_SPAWN_COOLDOWN)
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct DaemonRunConfig {
@@ -84,6 +136,7 @@ pub fn run_daemon(_: DaemonRunConfig) -> Result<(), String> {
 pub fn run_daemon(config: DaemonRunConfig) -> Result<(), String> {
     let runtime::Boot {
         config: app,
+        home,
         db,
         root,
         file,
@@ -101,7 +154,10 @@ pub fn run_daemon(config: DaemonRunConfig) -> Result<(), String> {
 
     router.set_managed_root(Some(root.clone()));
     router.set_app_config(app.clone());
-    router.enable_runtime(file, config.bind_ui_pid);
+    router.configure_runtime_storage(file, home, db.clone(), config.db_path.clone(), config.bind_ui_pid);
+    if let Ok(free) = OsVolumeSpaceProvider.query_free_bytes(root.dir()) {
+        router.set_free_volume_bytes(free);
+    }
     router.set_recording_active(app.auto_record_on_start);
     tray_state.set_recording(app.auto_record_on_start);
     let caps = crate::capture::probe_capabilities();
@@ -166,37 +222,70 @@ pub fn run_daemon(config: DaemonRunConfig) -> Result<(), String> {
         std::thread::spawn(move || runtime::exports(export_index, root, router))
     };
     let mut observed_ui_requests = 0;
-    let mut active_ui_child = None;
+    let mut active_ui_child: Option<crate::ipc::pipe::SpawnedUiProcess> = None;
+    let mut ui_spawn_guard = UiSpawnGuard::default();
     let mut focus_pending = false;
 
-    let spawn_ui = |active_child: &mut Option<crate::ipc::pipe::SpawnedUiProcess>| {
-        if let Some(child) = active_child.as_ref() {
-            if let Ok(false) = child.wait(Duration::from_millis(0)) {
-                crate::logging::log(format!("Reutilizando UI pid={}", child.pid()));
-                return;
-            }
-        }
-        if let Ok(exe) = std::env::current_exe() {
-            let spawn_args = UiSpawnArgs {
-                executable: exe,
-                pipe_name: config.pipe_name.clone(),
-                auth_token: config.auth_token.clone(),
-                daemon_pid: router.daemon_pid(),
-                extra_args: Vec::new(),
+    let spawn_ui =
+        |active_child: &mut Option<crate::ipc::pipe::SpawnedUiProcess>,
+         guard: &mut UiSpawnGuard| {
+            let child_alive = if let Some(child) = active_child.as_ref() {
+                match child.wait(Duration::ZERO) {
+                    Ok(true) => {
+                        crate::logging::log(format!(
+                            "UI pid={} encerrada antes de novo pedido, código={:?}",
+                            child.pid(),
+                            child.exit_code()
+                        ));
+                        *active_child = None;
+                        guard.mark_exited();
+                        false
+                    }
+                    Ok(false) | Err(_) => true,
+                }
+            } else {
+                false
             };
-            match spawn_ui_process_isolated(&spawn_args) {
-                Ok(child) => {
-                    router.bind_ui(child.pid());
-                    crate::logging::log(format!("UI iniciada pid={}", child.pid()));
-                    let _ = allow_set_foreground_for_pid(child.pid());
-                    *active_child = Some(child);
+
+            match guard.decide(child_alive, Instant::now()) {
+                UiSpawnDecision::ReuseExisting => {
+                    if let Some(child) = active_child.as_ref() {
+                        let _ = allow_set_foreground_for_pid(child.pid());
+                        crate::logging::log(format!("Reutilizando UI pid={}", child.pid()));
+                    }
+                    return;
                 }
-                Err(err) => {
-                    crate::logging::log(format!("Falha ao iniciar processo --ui isolado: {err}"));
+                UiSpawnDecision::SkipDebounced => {
+                    crate::logging::log("Pedido duplicado de abrir UI ignorado (debounce)");
+                    return;
+                }
+                UiSpawnDecision::SpawnNew => {}
+            }
+
+            if let Ok(exe) = std::env::current_exe() {
+                let spawn_args = UiSpawnArgs {
+                    executable: exe,
+                    pipe_name: config.pipe_name.clone(),
+                    auth_token: config.auth_token.clone(),
+                    daemon_pid: router.daemon_pid(),
+                    extra_args: Vec::new(),
+                };
+                match spawn_ui_process_isolated(&spawn_args) {
+                    Ok(child) => {
+                        router.bind_ui(child.pid());
+                        crate::logging::log(format!("UI iniciada pid={}", child.pid()));
+                        let _ = allow_set_foreground_for_pid(child.pid());
+                        *active_child = Some(child);
+                    }
+                    Err(err) => {
+                        guard.mark_exited();
+                        crate::logging::log(format!(
+                            "Falha ao iniciar processo --ui isolado: {err}"
+                        ));
+                    }
                 }
             }
-        }
-    };
+        };
 
     let request_ui = || {
         if let Err(err) = router.request_ui() {
@@ -256,7 +345,7 @@ pub fn run_daemon(config: DaemonRunConfig) -> Result<(), String> {
         if current_ui_requests > observed_ui_requests {
             observed_ui_requests = current_ui_requests;
             focus_pending = true;
-            spawn_ui(&mut active_ui_child);
+            spawn_ui(&mut active_ui_child, &mut ui_spawn_guard);
         }
         if let Some(child) = active_ui_child.as_ref() {
             if matches!(child.wait(Duration::ZERO), Ok(true)) {
@@ -266,6 +355,7 @@ pub fn run_daemon(config: DaemonRunConfig) -> Result<(), String> {
                     child.exit_code()
                 ));
                 active_ui_child = None;
+                ui_spawn_guard.mark_exited();
                 focus_pending = false;
             } else if focus_pending && foreground::signal_ui(child.pid(), false) {
                 focus_pending = false;

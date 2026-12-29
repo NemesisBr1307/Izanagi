@@ -10,5 +10,6 @@ pub use protocol::{
     cancel_export_job, decode_frame, encode_frame, execute_queued_export_job,
     finalize_save_last_with_open_tail, DaemonStatusSnapshot, IpcCommand, IpcEnvelope, IpcError,
     IpcErrorCode, IpcResponse, IpcResponsePayload, IpcRouter, IpcSessionState, OptionalService,
-    PreviewBatchItem, ThumbnailDescriptor, MAX_IPC_FRAME_BYTES, MAX_PREVIEW_BATCH_BASE64_BYTES,
+    PreviewBatchItem, SuggestedGameAction, SuggestedGameInfo, ThumbnailDescriptor,
+    MAX_IPC_FRAME_BYTES, MAX_PREVIEW_BATCH_BASE64_BYTES,
 };

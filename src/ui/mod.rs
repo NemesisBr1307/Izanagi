@@ -1,8 +1,13 @@
+pub mod dialogs;
 pub mod export;
 pub mod preview;
 pub mod settings;
 pub mod timeline;
 
+pub use dialogs::{
+    enumerate_open_windows, DialogOutcome, DialogRequest, DialogTarget, NativeDialogController,
+    OpenWindowEntry,
+};
 pub use export::{
     format_ms_short, render_export_controls, render_exports_history_panel, ActiveExportPlan,
     ExportIpcDispatcher, ExportSplitAction, ExportUiAction, RouterExportDispatcher,
@@ -13,7 +18,9 @@ pub use preview::{
     NearestThumbnailMatch, PreviewTextureManager, ThumbnailCacheStats, ThumbnailLruCache,
     DEFAULT_DECODE_QUEUE_CAPACITY, DEFAULT_THUMBNAIL_LRU_CAPACITY,
 };
-pub use settings::{render_settings_panel, SettingsDraft, SettingsUiAction};
+pub use settings::{
+    dedup_exe_list_case_insensitive, render_settings_panel, SettingsDraft, SettingsUiAction,
+};
 pub use timeline::{
     analyze_selection_pauses, color32_from_rgb, render_timeline_panel, PauseCrossingAnalysis,
     TimelineState, TimelineUiEvent, DEFAULT_TIMELINE_PAGE_LIMIT, DEFAULT_ZOOM_MS_PER_PX,
@@ -21,7 +28,9 @@ pub use timeline::{
 };
 
 use crate::ipc::pipe::{NamedPipeClient, PipeError};
-use crate::ipc::protocol::{DaemonStatusSnapshot, IpcCommand, IpcResponsePayload};
+use crate::ipc::protocol::{
+    DaemonStatusSnapshot, IpcCommand, IpcResponsePayload, SuggestedGameAction,
+};
 use crate::logging::log;
 use crate::store::index::{ExportMode, ExportOutcomeRecord};
 use eframe::egui;
@@ -211,6 +220,7 @@ struct IzanagiUiApp {
     export_ctrl: SelectionExportController,
     exports_history: Vec<ExportOutcomeRecord>,
     settings: SettingsDraft,
+    dialogs: NativeDialogController,
     save_last_seconds: u32,
     export_seq_counter: u64,
     feedback: String,
@@ -265,7 +275,9 @@ pub fn request_window(mut client: NamedPipeClient) -> Result<(), String> {
             }
         }
     }
-    Err("Janela não confirmada. Consulte ui.log e daemon.log.".into())
+    // O daemon já aceitou OpenUi; evita abrir uma segunda janela desconectada em corrida.
+    log("OpenUi aceito pelo daemon (confirmação visual expirou); evitando segunda instância local.");
+    Ok(())
 }
 
 enum Connection {
@@ -288,7 +300,7 @@ impl IzanagiUiApp {
                     self.client = Some(client);
                     self.status = Some(status);
                     self.feedback = "Conectado ao daemon".into();
-                    self.refresh_config();
+                    self.refresh_config(false);
                     self.reload_timeline_window();
                     self.refresh_exports_list();
                     return;
@@ -298,7 +310,7 @@ impl IzanagiUiApp {
                     return;
                 }
                 Err(e) => {
-                    let msg = format!("Desconectado. Reconectando… {e}");
+                    let msg = format!("Desconectado. Reconectando... {e}");
                     if self.feedback != msg {
                         log(&msg);
                     }
@@ -363,6 +375,7 @@ impl IzanagiUiApp {
             export_ctrl: SelectionExportController::new(),
             exports_history: Vec::new(),
             settings: SettingsDraft::default(),
+            dialogs: NativeDialogController::new(),
             save_last_seconds,
             export_seq_counter: 1,
             feedback: "Conectando ao daemon local...".to_string(),
@@ -379,7 +392,7 @@ impl IzanagiUiApp {
 
     fn refresh_all(&mut self) {
         self.refresh_status();
-        self.refresh_config();
+        self.refresh_config(false);
         self.reload_timeline_window();
         self.refresh_exports_list();
     }
@@ -402,22 +415,112 @@ impl IzanagiUiApp {
         }
     }
 
-    fn refresh_config(&mut self) {
-        if let Ok(IpcResponsePayload::Config {
-            config,
-            shortcuts,
-            games,
-            managed_bytes,
-            free_volume_bytes,
-        }) = self.send_command(IpcCommand::GetConfig)
-        {
-            self.settings = SettingsDraft::from_config(
+    fn refresh_config(&mut self, force: bool) {
+        match self.send_command(IpcCommand::GetConfig) {
+            Ok(IpcResponsePayload::Config {
                 config,
                 shortcuts,
                 games,
                 managed_bytes,
                 free_volume_bytes,
-            );
+            }) => {
+                if force {
+                    self.settings = SettingsDraft::from_config(
+                        config,
+                        shortcuts,
+                        games,
+                        managed_bytes,
+                        free_volume_bytes,
+                    );
+                    self.settings
+                        .set_feedback("Configurações recarregadas do daemon.", false);
+                } else {
+                    self.settings.apply_remote_config_if_clean(
+                        config,
+                        shortcuts,
+                        games,
+                        managed_bytes,
+                        free_volume_bytes,
+                    );
+                }
+            }
+            Ok(IpcResponsePayload::Error(err)) if force => {
+                self.settings
+                    .set_feedback(format!("Erro ao recarregar: {err}"), true);
+            }
+            Err(err) if force => {
+                self.settings
+                    .set_feedback(format!("Erro IPC ao recarregar: {err}"), true);
+            }
+            _ => {}
+        }
+    }
+
+    fn pump_native_dialog(&mut self) {
+        let Some(outcome) = self.dialogs.poll() else {
+            return;
+        };
+        match outcome {
+            DialogOutcome::FolderPicked {
+                target: DialogTarget::BufferRoot,
+                path,
+            } => {
+                let display = path.display().to_string();
+                self.settings.set_buffer_root(path);
+                self.settings.set_feedback(
+                    format!("Pasta do buffer selecionada ({display}). Clique em Salvar configurações."),
+                    false,
+                );
+            }
+            DialogOutcome::FolderPicked {
+                target: DialogTarget::ExportRoot,
+                path,
+            } => {
+                let display = path.display().to_string();
+                self.settings.set_export_root(path);
+                self.settings.set_feedback(
+                    format!("Pasta de exports selecionada ({display}). Clique em Salvar configurações."),
+                    false,
+                );
+            }
+            DialogOutcome::FolderPicked { .. } => {}
+            DialogOutcome::ExecutablesPicked { target, paths } => {
+                let mut added = 0usize;
+                for path in paths {
+                    let raw = path.to_string_lossy().to_string();
+                    let ok = match target {
+                        DialogTarget::Allowlist => self.settings.add_allowlist_entry(&raw),
+                        DialogTarget::Blocklist => self.settings.add_blocklist_entry(&raw),
+                        _ => false,
+                    };
+                    if ok {
+                        added += 1;
+                    }
+                }
+                let list_name = match target {
+                    DialogTarget::Allowlist => "Allowlist",
+                    DialogTarget::Blocklist => "Blocklist",
+                    _ => "lista",
+                };
+                if added > 0 {
+                    self.settings.set_feedback(
+                        format!(
+                            "{added} executável(is) adicionado(s) à {list_name}. Clique em Salvar configurações."
+                        ),
+                        false,
+                    );
+                } else {
+                    self.settings.set_feedback(
+                        format!("Os executáveis selecionados já estavam na {list_name}."),
+                        false,
+                    );
+                }
+            }
+            DialogOutcome::Cancelled { .. } => {}
+            DialogOutcome::Error { message, .. } => {
+                log(format!("Erro no seletor nativo: {message}"));
+                self.settings.set_feedback(message, true);
+            }
         }
     }
 
@@ -631,6 +734,8 @@ impl eframe::App for IzanagiUiApp {
                 return;
             }
         }
+        self.pump_native_dialog();
+
         if self.last_poll.elapsed() >= Duration::from_millis(500) {
             self.last_poll = std::time::Instant::now();
             self.refresh_status();
@@ -738,22 +843,30 @@ impl eframe::App for IzanagiUiApp {
                     if let Some(status) = &self.status {
                         ui.small(format!("Daemon PID {}", status.daemon_pid));
                         ui.separator();
-                        let state_lbl = match status.active_session_state.as_deref() {
-                            Some("recording") => "Gravando",
-                            Some("candidate") => "Confirmando janela",
-                            Some("paused") => "Gravação pausada",
-                            Some("fault") => "Falha de captura",
-                            _ if status.recording_active => "Aguardando jogo",
-                            _ => "Captura desligada",
+                        let state_lbl = if let Some(det) = &status.detection_status {
+                            det.clone()
+                        } else {
+                            match status.active_session_state.as_deref() {
+                                Some("recording") => "Gravando".into(),
+                                Some("candidate") => "Confirmando janela".into(),
+                                Some("paused") => "Captura pausada".into(),
+                                Some("fault") => "Falha de captura".into(),
+                                _ if status.recording_active => "Aguardando jogo".into(),
+                                _ => "Detecção desarmada".into(),
+                            }
                         };
-                        ui.colored_label(
-                            if status.recording_active {
-                                egui::Color32::from_rgb(90, 215, 130)
-                            } else {
-                                egui::Color32::from_gray(180)
-                            },
-                            state_lbl,
-                        );
+                        let state_color = if !status.recording_active {
+                            egui::Color32::from_gray(180)
+                        } else if status.active_session_state.as_deref() == Some("fault") {
+                            egui::Color32::from_rgb(230, 85, 85)
+                        } else if status.pending_suggested_game.is_some()
+                            || status.active_session_state.as_deref() == Some("paused")
+                        {
+                            egui::Color32::from_rgb(235, 190, 65)
+                        } else {
+                            egui::Color32::from_rgb(90, 215, 130)
+                        };
+                        ui.colored_label(state_color, state_lbl);
                         if let Some(game) = &status.active_game_name {
                             ui.separator();
                             ui.small(format!("Jogo: {game}"));
@@ -765,11 +878,60 @@ impl eframe::App for IzanagiUiApp {
                     }
                 });
 
+                let mut suggested_resolution: Option<(String, String, SuggestedGameAction)> = None;
                 if let Some(status) = &self.status {
+                    if let Some(suggested) = &status.pending_suggested_game {
+                        ui.add_space(4.0);
+                        egui::Frame::group(ui.style())
+                            .fill(egui::Color32::from_rgba_unmultiplied(45, 135, 200, 32))
+                            .stroke(egui::Stroke::new(
+                                1.0_f32,
+                                egui::Color32::from_rgb(75, 165, 225),
+                            ))
+                            .show(ui, |ui| {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.colored_label(
+                                        egui::Color32::from_rgb(130, 210, 255),
+                                        format!(
+                                            "Jogo detectado em tela cheia: {} ({})",
+                                            suggested.display_name,
+                                            crate::detect::exe_basename(&suggested.exe_key)
+                                        ),
+                                    );
+                                    if ui
+                                        .add(
+                                            egui::Button::new("Autorizar e gravar")
+                                                .fill(egui::Color32::from_rgb(42, 145, 95)),
+                                        )
+                                        .clicked()
+                                    {
+                                        suggested_resolution = Some((
+                                            suggested.exe_key.clone(),
+                                            suggested.display_name.clone(),
+                                            SuggestedGameAction::AllowAndRecord,
+                                        ));
+                                    }
+                                    if ui.button("Bloquear").clicked() {
+                                        suggested_resolution = Some((
+                                            suggested.exe_key.clone(),
+                                            suggested.display_name.clone(),
+                                            SuggestedGameAction::Block,
+                                        ));
+                                    }
+                                    if ui.button("Ignorar").clicked() {
+                                        suggested_resolution = Some((
+                                            suggested.exe_key.clone(),
+                                            suggested.display_name.clone(),
+                                            SuggestedGameAction::Ignore,
+                                        ));
+                                    }
+                                });
+                            });
+                    }
                     if status.wgc_yellow_border_mandatory {
                         ui.colored_label(
                             egui::Color32::from_rgb(235, 190, 55),
-                            "⚠ Windows 10: a borda amarela do WGC é obrigatória na janela capturada.",
+                            "[!] Windows 10: a borda amarela do WGC é obrigatória na janela capturada.",
                         );
                     }
                     if status.process_loopback_reduced {
@@ -779,7 +941,7 @@ impl eframe::App for IzanagiUiApp {
                             .unwrap_or("Application Loopback por PID indisponível (requer Windows 11 / build >= 20348).");
                         ui.colored_label(
                             egui::Color32::from_rgb(235, 175, 55),
-                            format!("⚠ Modo reduzido (vídeo + microfone): {reason}"),
+                            format!("[!] Modo reduzido (vídeo + microfone): {reason}"),
                         );
                     }
                     if let Some(diagnostic) = &status.capture_diagnostic {
@@ -787,6 +949,44 @@ impl eframe::App for IzanagiUiApp {
                             egui::Color32::from_rgb(230, 85, 85),
                             format!("Diagnóstico de captura: {diagnostic}"),
                         );
+                    }
+                }
+                if let Some((exe_key, display_name, action)) = suggested_resolution {
+                    match self.send_command(IpcCommand::ResolveSuggestedGame {
+                        exe_key,
+                        display_name: display_name.clone(),
+                        action,
+                    }) {
+                        Ok(IpcResponsePayload::ConfigUpdated { config }) => {
+                            if !self.settings.dirty {
+                                let shortcuts = self.settings.shortcuts.clone();
+                                let games = self.settings.known_games.clone();
+                                let managed = self.settings.managed_bytes;
+                                let free = self.settings.free_volume_bytes;
+                                self.settings = SettingsDraft::from_config(
+                                    config, shortcuts, games, managed, free,
+                                );
+                            }
+                            self.feedback = match action {
+                                SuggestedGameAction::AllowAndRecord => {
+                                    format!("{display_name} autorizado na allowlist.")
+                                }
+                                SuggestedGameAction::Block => {
+                                    format!("{display_name} adicionado à blocklist.")
+                                }
+                                SuggestedGameAction::Ignore => {
+                                    format!("Sugestão de {display_name} ignorada.")
+                                }
+                            };
+                            self.refresh_status();
+                        }
+                        Ok(IpcResponsePayload::Error(err)) => {
+                            self.feedback = format!("Erro ao processar sugestão: {err}");
+                        }
+                        Err(err) => {
+                            self.feedback = format!("Erro IPC: {err}");
+                        }
+                        _ => {}
                     }
                 }
             });
@@ -991,11 +1191,13 @@ impl eframe::App for IzanagiUiApp {
                         .as_ref()
                         .is_some_and(|s| s.drive_compiled);
 
+                    let dialog_open = self.dialogs.is_open();
                     if let Some(set_action) = render_settings_panel(
                         ui,
                         &mut self.settings,
                         discord_compiled,
                         drive_compiled,
+                        dialog_open,
                     ) {
                         match set_action {
                             SettingsUiAction::SaveConfig {
@@ -1007,6 +1209,7 @@ impl eframe::App for IzanagiUiApp {
                                     patch,
                                 }) {
                                     Ok(IpcResponsePayload::ConfigUpdated { config }) => {
+                                        let new_rev = config.revision;
                                         let shortcuts = self.settings.shortcuts.clone();
                                         let games = self.settings.known_games.clone();
                                         let managed = self.settings.managed_bytes;
@@ -1014,30 +1217,91 @@ impl eframe::App for IzanagiUiApp {
                                         self.settings = SettingsDraft::from_config(
                                             config, shortcuts, games, managed, free,
                                         );
-                                        self.settings.status_message =
-                                            "Configurações salvas no daemon.".to_string();
+                                        self.settings.set_feedback(
+                                            format!("Configurações salvas no daemon (rev {new_rev})."),
+                                            false,
+                                        );
+                                        self.refresh_status();
+                                        self.refresh_config(false);
                                     }
                                     Ok(IpcResponsePayload::Error(err)) => {
-                                        self.settings.status_message = format!("Erro ao salvar: {err}");
+                                        self.settings.set_feedback(
+                                            format!("Erro ao salvar: {}", err.message),
+                                            true,
+                                        );
                                     }
                                     Err(err) => {
-                                        self.settings.status_message = format!("Erro IPC: {err}");
+                                        self.settings.set_feedback(
+                                            format!("Erro IPC ao salvar: {err}"),
+                                            true,
+                                        );
                                     }
-                                    _ => {}
+                                    Ok(other) => {
+                                        self.settings.set_feedback(
+                                            format!("Resposta inesperada ao salvar: {other:?}"),
+                                            true,
+                                        );
+                                    }
                                 }
                             }
-                            SettingsUiAction::ReloadConfig => self.refresh_config(),
+                            SettingsUiAction::ReloadConfig => self.refresh_config(true),
+                            SettingsUiAction::PickFolder(target) => {
+                                let (title, current_text) = match target {
+                                    DialogTarget::BufferRoot => (
+                                        "Selecionar pasta do buffer do Izanagi",
+                                        self.settings.buffer_root_text.trim(),
+                                    ),
+                                    DialogTarget::ExportRoot => (
+                                        "Selecionar pasta de exports do Izanagi",
+                                        self.settings.export_root_text.trim(),
+                                    ),
+                                    _ => ("Selecionar pasta", ""),
+                                };
+                                let initial_dir = (!current_text.is_empty())
+                                    .then(|| PathBuf::from(current_text));
+                                self.dialogs.launch(
+                                    DialogRequest::PickFolder {
+                                        target,
+                                        title: title.to_string(),
+                                        initial_dir,
+                                    },
+                                    ctx,
+                                );
+                            }
+                            SettingsUiAction::PickExecutables(target) => {
+                                let title = match target {
+                                    DialogTarget::Allowlist => {
+                                        "Adicionar executáveis (.exe) à Allowlist"
+                                    }
+                                    DialogTarget::Blocklist => {
+                                        "Adicionar executáveis (.exe) à Blocklist"
+                                    }
+                                    _ => "Selecionar executáveis (.exe)",
+                                };
+                                self.dialogs.launch(
+                                    DialogRequest::PickExecutables {
+                                        target,
+                                        title: title.to_string(),
+                                        initial_dir: None,
+                                    },
+                                    ctx,
+                                );
+                            }
                             SettingsUiAction::TestOptionalService(service) => {
                                 match self.send_command(IpcCommand::Connect { service }) {
                                     Ok(IpcResponsePayload::Error(err)) => {
-                                        self.settings.status_message =
-                                            format!("Fronteira IPC: {err}");
+                                        self.settings.set_feedback(
+                                            format!("Fronteira IPC: {}", err.message),
+                                            true,
+                                        );
                                     }
                                     Ok(other) => {
-                                        self.settings.status_message = format!("Resposta: {other:?}");
+                                        self.settings
+                                            .set_feedback(format!("Resposta: {other:?}"), false);
                                     }
                                     Err(err) => {
-                                        self.settings.status_message = format!("Erro IPC: {err}");
+                                        self.settings
+                                            .set_feedback(format!("Erro IPC: {err}"), true);
                                     }
                                 }
                             }
