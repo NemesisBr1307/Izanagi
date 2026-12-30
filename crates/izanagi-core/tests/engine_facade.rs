@@ -9,8 +9,7 @@ use izanagi_core::engine::facade::{
 };
 use izanagi_core::media::{
     default_synthetic_aac_asc, default_synthetic_h264_sps_pps, inspect_exported_mp4,
-    pts_90k_to_48k, MultiRunStrategy, SOURCE_MASK_MAX, TRACK_ID_DISCORD_AUDIO,
-    TRACK_ID_GAME_AUDIO, TRACK_ID_MIC_AUDIO, TRACK_ID_MIX_AUDIO, TRACK_ID_VIDEO,
+    pts_90k_to_48k, MultiRunStrategy, SOURCE_MASK_MAX,
 };
 use izanagi_core::platform::shortcuts::{ShortcutAction, ShortcutBinding, ShortcutModifiers};
 use izanagi_core::sources::{AudioFeedEvent, AudioFeedSource, VideoFrameSource, VideoSourceEvent};
@@ -700,24 +699,10 @@ fn simulated_lifecycle_media_reader_and_mixed_and_editing_remux_end_to_end() {
         .expect("miniatura presente");
     assert!(raw_jpeg.starts_with(&[0xFF, 0xD8]));
 
-    // Exportação em modo Mixed (2 trilhas: vídeo + mix) e modo Editing (5 trilhas).
+    // Exportação em modo Mixed (2 trilhas renumeradas: 1=vídeo, 2=mix) e modo Editing (5 trilhas: 1..=5).
     for (mode, filename, expected_tracks) in [
-        (
-            ExportMode::Mixed,
-            "clip_mixed.mp4",
-            vec![TRACK_ID_VIDEO, TRACK_ID_MIX_AUDIO],
-        ),
-        (
-            ExportMode::Editing,
-            "clip_editing.mp4",
-            vec![
-                TRACK_ID_VIDEO,
-                TRACK_ID_GAME_AUDIO,
-                TRACK_ID_DISCORD_AUDIO,
-                TRACK_ID_MIC_AUDIO,
-                TRACK_ID_MIX_AUDIO,
-            ],
-        ),
+        (ExportMode::Mixed, "clip_mixed.mp4", vec![1, 2]),
+        (ExportMode::Editing, "clip_editing.mp4", vec![1, 2, 3, 4, 5]),
     ] {
         let out_path = cfg.export_root.join(filename);
         let planned = match handle
