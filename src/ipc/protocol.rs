@@ -2099,13 +2099,22 @@ impl IpcRouter {
             }
         };
 
-        let (next, (norm_key, clean_name)) =
+        let (next, confirmed) =
             match apply_suggested_game_action(&guard.config, &exe_key, &display_name, action) {
                 Ok(res) => res,
                 Err(msg) => {
                     return IpcResponse::err(id, IpcError::new(IpcErrorCode::InvalidRequest, msg));
                 }
             };
+        let (norm_key, clean_name) = confirmed.unwrap_or_else(|| {
+            let key = exe_key.trim().to_ascii_lowercase();
+            let name = if display_name.trim().is_empty() {
+                key.clone()
+            } else {
+                display_name.trim().to_string()
+            };
+            (key, name)
+        });
 
         match action {
             SuggestedGameAction::Ignore => {
