@@ -102,6 +102,11 @@ impl TauriEventSink {
     fn next_seq(&self) -> String {
         self.seq.fetch_add(1, Ordering::Relaxed).to_string()
     }
+
+    /// Retorna o último número de sequência já emitido (0 se nenhum evento foi emitido ainda).
+    pub fn current_seq(&self) -> u64 {
+        self.seq.load(Ordering::Acquire).saturating_sub(1)
+    }
 }
 
 impl EventSink for TauriEventSink {

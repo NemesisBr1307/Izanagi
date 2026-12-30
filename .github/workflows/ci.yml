@@ -22,7 +22,7 @@ env:
 
 jobs:
   ubuntu-gate:
-    name: Ubuntu Gate (izanagi-core --no-default-features)
+    name: Ubuntu Gate (Frontend npm + izanagi-core)
     runs-on: ubuntu-latest
     timeout-minutes: 20
 
@@ -32,13 +32,34 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Rejeitar lockfiles proibidos versionados
+      - name: Validar lockfiles (rejeitar Cargo/Bun; exigir package.json e package-lock.json)
         run: |
           set -euo pipefail
           tracked="$(git ls-files Cargo.lock bun.lock bun.lockb)"
           if [ -n "$tracked" ]; then
             echo "Erro: lockfile proibido versionado no Git:" >&2
             echo "$tracked" >&2
+            exit 1
+          fi
+          git ls-files --error-unmatch package.json package-lock.json >/dev/null
+
+      - name: Configurar Node.js 22.x (>= 22.14.0)
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Frontend — npm ci, typecheck, testes Vitest e build Vite
+        run: |
+          set -euo pipefail
+          node -v
+          npm ci
+          npm run typecheck
+          npm test
+          npm run build
+          test -f dist/index.html
+          if find dist -iname '*aistudio*' -o -iname '*encoder_ddd30d2a*' -o -iname '*mf_h264_encoder*' | grep -q .; then
+            echo "Erro: arquivos de referencia de public/assets/aistudio vazaram em dist/!" >&2
             exit 1
           fi
 
@@ -61,7 +82,7 @@ jobs:
           cargo test --locked --manifest-path crates/izanagi-core/Cargo.toml -p izanagi-core --test projection
 
   check-and-test:
-    name: Windows MSVC (Workspace + Auditoria Core/Tauri + Harness)
+    name: Windows MSVC (Frontend Vite + Workspace + Auditoria Core/Tauri)
     needs: [ubuntu-gate]
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: [self-hosted, windows]
@@ -77,7 +98,7 @@ jobs:
           clean: false
           persist-credentials: false
 
-      - name: Rejeitar lockfiles proibidos e gerar Cargo.lock efêmero
+      - name: Validar lockfiles e gerar Cargo.lock efêmero
         run: |
           $ErrorActionPreference = 'Stop'
           $tracked = git ls-files Cargo.lock bun.lock bun.lockb
@@ -88,11 +109,35 @@ jobs:
             throw 'Cargo.lock, bun.lock e bun.lockb nunca devem ser versionados no Git'
           }
 
+          git ls-files --error-unmatch package.json package-lock.json | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw 'package.json e package-lock.json devem estar versionados no Git a partir do Lote 3' }
+
           if (Test-Path Cargo.lock) {
             Remove-Item -Force Cargo.lock
           }
           cargo generate-lockfile
           if ($LASTEXITCODE -ne 0) { throw 'Falha ao gerar Cargo.lock efemero' }
+
+      - name: Frontend — npm ci, typecheck, testes Vitest e build de producao (dist/)
+        run: |
+          $ErrorActionPreference = 'Stop'
+          node -v
+          if ($LASTEXITCODE -ne 0) { throw 'Node.js nao encontrado no runner Windows' }
+          npm ci
+          if ($LASTEXITCODE -ne 0) { throw 'Falha no npm ci' }
+          npm run typecheck
+          if ($LASTEXITCODE -ne 0) { throw 'Falha no npm run typecheck' }
+          npm test
+          if ($LASTEXITCODE -ne 0) { throw 'Falha no npm test (Vitest)' }
+          npm run build
+          if ($LASTEXITCODE -ne 0) { throw 'Falha no npm run build (Vite)' }
+          if (-not (Test-Path dist/index.html)) { throw 'dist/index.html nao foi gerado' }
+          $leaked = Get-ChildItem -Path dist -Recurse -ErrorAction SilentlyContinue | Where-Object {
+            $_.FullName -match 'aistudio|encoder_ddd30d2a|mf_h264_encoder'
+          }
+          if ($leaked) {
+            throw 'Arquivos de public/assets/aistudio vazaram para dist/'
+          }
 
       - name: Auditoria isolada do izanagi-core (--no-default-features)
         run: |
@@ -135,7 +180,7 @@ jobs:
           cargo test --locked --workspace --target $env:TARGET
           if ($LASTEXITCODE -ne 0) { throw 'Falha no cargo test do workspace' }
 
-      - name: Auditoria de fronteira offline do workspace e src-tauri (Lote 2)
+      - name: Auditoria de fronteira offline do workspace e src-tauri
         run: |
           $ErrorActionPreference = 'Stop'
           $wsTree = cargo tree --locked --workspace --target $env:TARGET --prefix none
@@ -172,11 +217,11 @@ jobs:
 
           Write-Host 'Auditoria de fronteira do workspace e src-tauri OK.'
 
-      - name: Build src-tauri com assets embutidos do harness e smoke CLI (--probe)
+      - name: Build src-tauri com assets Vite embutidos (../dist) e smoke CLI (--probe)
         run: |
           $ErrorActionPreference = 'Stop'
           cargo build --locked -p izanagi-tauri --features custom-protocol --target $env:TARGET
-          if ($LASTEXITCODE -ne 0) { throw 'Falha no build do izanagi-tauri com custom-protocol (harness)' }
+          if ($LASTEXITCODE -ne 0) { throw 'Falha no build do izanagi-tauri com custom-protocol (../dist)' }
 
           $exe = "target/$env:TARGET/debug/izanagi-tauri.exe"
           $ver = & $exe --version
@@ -186,7 +231,7 @@ jobs:
           $probeJson = (& $exe --probe) -join "`n"
           if ($LASTEXITCODE -ne 0) { throw 'Falha na execucao de izanagi-tauri --probe' }
           $null = $probeJson | ConvertFrom-Json
-          Write-Host 'Build src-tauri + CLI pre-Tauri (--version / --probe JSON) OK.'
+          Write-Host 'Build src-tauri (../dist embutido) + CLI pre-Tauri (--version / --probe JSON) OK.'
 
       - name: Features opcionais (discord-rpc / drive) apenas em izanagi-core
         run: |

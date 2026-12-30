@@ -492,6 +492,7 @@ fn dispatch_engine_shutdown_and_exit(app: &tauri::AppHandle, state: &AppState) {
 #[serde(rename_all = "camelCase")]
 pub struct SnapshotDto {
     pub protocol_version: u32,
+    pub event_seq: String,
     pub config_revision: String,
     pub recording_active: bool,
     pub active_plan_count: usize,
@@ -513,10 +514,19 @@ pub struct SnapshotDto {
     pub export_root: String,
 }
 
+impl SnapshotDto {
+    pub fn from_snapshot_with_seq(s: Snapshot, event_seq: u64) -> Self {
+        let mut dto = Self::from(s);
+        dto.event_seq = event_seq.to_string();
+        dto
+    }
+}
+
 impl From<Snapshot> for SnapshotDto {
     fn from(s: Snapshot) -> Self {
         Self {
             protocol_version: s.protocol_version,
+            event_seq: "0".to_string(),
             config_revision: s.config_revision.to_string(),
             recording_active: s.recording_active,
             active_plan_count: s.active_plan_count,
@@ -725,6 +735,8 @@ pub struct PlaybackRunInfoDto {
     pub last_seq: u32,
     pub start_ms: String,
     pub end_ms: String,
+    pub break_reason: String,
+    pub metadata_version: i32,
     /// `priming_do_run` consolidado do primeiro segmento do run com `audio_trim_json.mix.start_samples`.
     pub priming_samples: u32,
 }
@@ -735,12 +747,16 @@ pub struct PlaybackSegmentDto {
     pub segment_id: String,
     pub seq: u32,
     pub run_no: u32,
+    pub break_reason: String,
     pub start_ms: String,
     pub end_ms: String,
     pub start_utc_ms: String,
     pub end_utc_ms: String,
     pub size_bytes: String,
     pub source_mask: u8,
+    pub audio_trim_start_samples: u32,
+    pub audio_trim_end_samples: u32,
+    pub metadata_version: i32,
     pub video_url: String,
     pub audio_url: String,
 }
@@ -750,6 +766,8 @@ pub struct PlaybackSegmentDto {
 pub struct PlaybackManifestDto {
     pub storage_generation: String,
     pub session_id: String,
+    pub session_state: String,
+    pub config_hash: String,
     pub width: u32,
     pub height: u32,
     pub video_codec: String,
@@ -810,48 +828,57 @@ pub fn build_playback_manifest(
 
     // Consolida `priming_do_run` por `run_no` a partir do primeiro segmento do run com
     // `audio_trim_json.mix.start_samples > 0`, sem sobrescrever com zeros posteriores.
-    let mut runs_map: BTreeMap<u32, (u32, u32, u64, u64, u32)> = BTreeMap::new();
+    struct RunAcc {
+        first_seq: u32,
+        last_seq: u32,
+        start_ms: u64,
+        end_ms: u64,
+        break_reason: String,
+        metadata_version: i32,
+        priming_samples: u32,
+    }
+    let mut runs_map: BTreeMap<u32, RunAcc> = BTreeMap::new();
     for seg in &ready_segments {
-        let mix_start_samples = seg
+        let mix_trim = seg
             .audio_trim_json
             .as_deref()
             .and_then(|raw| serde_json::from_str::<AudioTrimMap>(raw).ok())
-            .map(|trim| trim.mix.start_samples)
-            .unwrap_or(0);
+            .map(|trim| trim.mix);
+        let mix_start_samples = mix_trim.map(|t| t.start_samples).unwrap_or(0);
 
         runs_map
             .entry(seg.run_no)
             .and_modify(|entry| {
-                entry.1 = entry.1.max(seg.seq);
-                entry.2 = entry.2.min(seg.start_ms);
-                entry.3 = entry.3.max(seg.end_ms);
-                if entry.4 == 0 && mix_start_samples > 0 {
-                    entry.4 = mix_start_samples;
+                entry.last_seq = entry.last_seq.max(seg.seq);
+                entry.start_ms = entry.start_ms.min(seg.start_ms);
+                entry.end_ms = entry.end_ms.max(seg.end_ms);
+                if entry.priming_samples == 0 && mix_start_samples > 0 {
+                    entry.priming_samples = mix_start_samples;
                 }
             })
-            .or_insert((
-                seg.seq,
-                seg.seq,
-                seg.start_ms,
-                seg.end_ms,
-                mix_start_samples,
-            ));
+            .or_insert(RunAcc {
+                first_seq: seg.seq,
+                last_seq: seg.seq,
+                start_ms: seg.start_ms,
+                end_ms: seg.end_ms,
+                break_reason: seg.break_reason.clone(),
+                metadata_version: seg.metadata_version,
+                priming_samples: mix_start_samples,
+            });
     }
 
     let runs: Vec<PlaybackRunInfoDto> = runs_map
         .into_iter()
-        .map(
-            |(run_no, (first_seq, last_seq, start_ms, end_ms, priming_samples))| {
-                PlaybackRunInfoDto {
-                    run_no,
-                    first_seq,
-                    last_seq,
-                    start_ms: start_ms.to_string(),
-                    end_ms: end_ms.to_string(),
-                    priming_samples,
-                }
-            },
-        )
+        .map(|(run_no, acc)| PlaybackRunInfoDto {
+            run_no,
+            first_seq: acc.first_seq,
+            last_seq: acc.last_seq,
+            start_ms: acc.start_ms.to_string(),
+            end_ms: acc.end_ms.to_string(),
+            break_reason: acc.break_reason,
+            metadata_version: acc.metadata_version,
+            priming_samples: acc.priming_samples,
+        })
         .collect();
 
     let eff_max_segments = max_segments.clamp(1, PLAYBACK_MANIFEST_MAX_SEGMENTS);
@@ -860,6 +887,8 @@ pub fn build_playback_manifest(
     let mut manifest = PlaybackManifestDto {
         storage_generation: storage_generation.to_string(),
         session_id: session_id.to_string(),
+        session_state: session.state.as_str().to_string(),
+        config_hash: session.config_hash.clone(),
         width: codecs.width.max(session.width),
         height: codecs.height.max(session.height),
         video_codec: codecs.video_codec,
@@ -889,16 +918,25 @@ pub fn build_playback_manifest(
             manifest.has_more = true;
             break;
         }
+        let mix_trim = seg
+            .audio_trim_json
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<AudioTrimMap>(raw).ok())
+            .map(|trim| trim.mix);
         let dto = PlaybackSegmentDto {
             segment_id: seg.segment_id.to_string(),
             seq: seg.seq,
             run_no: seg.run_no,
+            break_reason: seg.break_reason,
             start_ms: seg.start_ms.to_string(),
             end_ms: seg.end_ms.to_string(),
             start_utc_ms: seg.start_utc_ms.to_string(),
             end_utc_ms: seg.end_utc_ms.to_string(),
             size_bytes: seg.size_bytes.to_string(),
             source_mask: seg.source_mask,
+            audio_trim_start_samples: mix_trim.map(|t| t.start_samples).unwrap_or(0),
+            audio_trim_end_samples: mix_trim.map(|t| t.end_samples).unwrap_or(0),
+            metadata_version: seg.metadata_version,
             video_url: format!(
                 "/v1/{storage_generation}/{session_id}/video/{}.m4s",
                 seg.segment_id
@@ -1082,8 +1120,9 @@ fn vu_band_str(band: VuBand) -> &'static str {
 #[tauri::command]
 pub fn get_snapshot(window: WebviewWindow, state: State<'_, AppState>) -> Result<SnapshotDto, String> {
     let _ = ensure_main_caller(&window, &state)?;
+    let event_seq = state.event_sink.current_seq();
     let snap = state.handle.snapshot().map_err(|e| e.to_string())?;
-    Ok(SnapshotDto::from(snap))
+    Ok(SnapshotDto::from_snapshot_with_seq(snap, event_seq))
 }
 
 #[tauri::command]
@@ -1150,7 +1189,10 @@ pub fn resolve_suggested_game(
         )
         .map_err(|e| e.to_string())?
     {
-        CommandReply::Snapshot(snap) => Ok(SnapshotDto::from(snap)),
+        CommandReply::Snapshot(snap) => Ok(SnapshotDto::from_snapshot_with_seq(
+            snap,
+            state.event_sink.current_seq(),
+        )),
         _ => Err("resposta inesperada do núcleo em resolve_suggested_game".to_string()),
     }
 }

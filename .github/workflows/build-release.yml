@@ -29,7 +29,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Rejeitar lockfiles proibidos e gerar Cargo.lock efêmero
+      - name: Validar lockfiles e gerar Cargo.lock efêmero
         run: |
           $ErrorActionPreference = 'Stop'
           $tracked = git ls-files Cargo.lock bun.lock bun.lockb
@@ -37,11 +37,28 @@ jobs:
           if (-not [string]::IsNullOrWhiteSpace(($tracked -join ''))) {
             throw 'Cargo.lock, bun.lock e bun.lockb nunca devem ser versionados no Git'
           }
+          git ls-files --error-unmatch package.json package-lock.json | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw 'package.json e package-lock.json devem estar versionados no Git' }
           if (Test-Path Cargo.lock) {
             Remove-Item -Force Cargo.lock
           }
           cargo generate-lockfile
           if ($LASTEXITCODE -ne 0) { throw 'Falha ao gerar Cargo.lock efemero' }
+
+      - name: Frontend — npm ci, typecheck, testes Vitest e build Vite (dist/)
+        run: |
+          $ErrorActionPreference = 'Stop'
+          node -v
+          if ($LASTEXITCODE -ne 0) { throw 'Node.js nao encontrado no runner Windows' }
+          npm ci
+          if ($LASTEXITCODE -ne 0) { throw 'Falha no npm ci' }
+          npm run typecheck
+          if ($LASTEXITCODE -ne 0) { throw 'Falha no npm run typecheck' }
+          npm test
+          if ($LASTEXITCODE -ne 0) { throw 'Falha no npm test' }
+          npm run build
+          if ($LASTEXITCODE -ne 0) { throw 'Falha no npm run build' }
+          if (-not (Test-Path dist/index.html)) { throw 'dist/index.html nao foi gerado' }
 
       - name: Auditar fronteira offline e isolamento do izanagi-core
         run: |
@@ -72,11 +89,13 @@ jobs:
           cargo test --locked --workspace --target $env:TARGET -- --ignored --test-threads=1
           if ($LASTEXITCODE -ne 0) { throw 'Falha nos testes de hardware' }
 
-      - name: Compilar release
+      - name: Compilar release (pacote legado + verificacao casca Tauri com ../dist)
         run: |
           $ErrorActionPreference = 'Stop'
+          cargo build --locked --release -p izanagi-tauri --features custom-protocol --target $env:TARGET
+          if ($LASTEXITCODE -ne 0) { throw 'Falha ao compilar izanagi-tauri release com ../dist' }
           cargo build --locked --release --target $env:TARGET
-          if ($LASTEXITCODE -ne 0) { throw 'Falha ao compilar release' }
+          if ($LASTEXITCODE -ne 0) { throw 'Falha ao compilar release legado' }
 
       - name: Montar pacote
         run: |
