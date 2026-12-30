@@ -97,12 +97,39 @@ jobs:
 
           $exe = "target/$env:TARGET/release/izanagi.exe"
           if (-not (Test-Path $exe)) { throw "Binario esperado nao encontrado: $exe" }
-          $ver = & $exe --version
-          if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace(($ver -join ''))) {
-            throw 'Falha na execucao de izanagi --version'
+
+          # O release usa o subsistema GUI do Windows. Capture os pipes e aguarde o processo explicitamente.
+          function Invoke-IzanagiSmoke([string]$flag) {
+            $process = [System.Diagnostics.Process]::new()
+            try {
+              $process.StartInfo.FileName = (Resolve-Path -LiteralPath $exe).Path
+              $process.StartInfo.Arguments = $flag
+              $process.StartInfo.UseShellExecute = $false
+              $process.StartInfo.RedirectStandardOutput = $true
+              $process.StartInfo.RedirectStandardError = $true
+              $process.StartInfo.StandardOutputEncoding = [System.Text.Encoding]::UTF8
+              $process.StartInfo.StandardErrorEncoding = [System.Text.Encoding]::UTF8
+              $null = $process.Start()
+              $stdout = $process.StandardOutput.ReadToEndAsync()
+              $stderr = $process.StandardError.ReadToEndAsync()
+              $process.WaitForExit()
+              $output = $stdout.GetAwaiter().GetResult()
+              $diagnostic = $stderr.GetAwaiter().GetResult()
+              if ($process.ExitCode -ne 0) {
+                throw ('izanagi {0} saiu com codigo 0x{1:X8}. stderr: {2}' -f $flag, $process.ExitCode, $diagnostic)
+              }
+              if ([string]::IsNullOrWhiteSpace($output)) {
+                throw "izanagi $flag terminou sem stdout. stderr: $diagnostic"
+              }
+              return $output
+            } finally {
+              $process.Dispose()
+            }
           }
-          $probeJson = (& $exe --probe) -join "`n"
-          if ($LASTEXITCODE -ne 0) { throw 'Falha na execucao de izanagi --probe' }
+
+          $ver = Invoke-IzanagiSmoke '--version'
+          Write-Host $ver.Trim()
+          $probeJson = Invoke-IzanagiSmoke '--probe'
           $null = $probeJson | ConvertFrom-Json
 
       - name: Montar pacote portátil limpo (sem perfil, buffer ou credenciais)
