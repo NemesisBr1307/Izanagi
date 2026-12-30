@@ -8,6 +8,16 @@ on:
     branches:
       - main
   workflow_dispatch:
+    inputs:
+      target:
+        description: 'Escolha os jobs a executar: Ubuntu, Windows (self-hosted) ou ambos'
+        type: choice
+        required: true
+        default: 'ubuntu'
+        options:
+          - ubuntu
+          - windows
+          - both
 
 permissions:
   contents: read
@@ -23,6 +33,7 @@ env:
 jobs:
   ubuntu-gate:
     name: Ubuntu Gate (Frontend npm + izanagi-core + Auditoria Legado)
+    if: github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && (inputs.target == 'ubuntu' || inputs.target == 'both'))
     runs-on: ubuntu-latest
     timeout-minutes: 20
 
@@ -90,8 +101,7 @@ jobs:
 
   check-and-test:
     name: Windows MSVC (Frontend Vite + Workspace Virtual + Build Release v2)
-    needs: [ubuntu-gate]
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    if: github.repository == 'NemesisBr1307/Izanagi' && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && (inputs.target == 'windows' || inputs.target == 'both')))
     runs-on: [self-hosted, windows]
     timeout-minutes: 45
     defaults:
