@@ -699,10 +699,10 @@ fn simulated_lifecycle_media_reader_and_mixed_and_editing_remux_end_to_end() {
         .expect("miniatura presente");
     assert!(raw_jpeg.starts_with(&[0xFF, 0xD8]));
 
-    // Exportação em modo Mixed (2 trilhas renumeradas: 1=vídeo, 2=mix) e modo Editing (5 trilhas: 1..=5).
+    // Exportação em modo Mixed (2 trilhas: vídeo + mix -> 1..=2) e modo Editing (4 trilhas: vídeo + jogo + discord + mic -> 1..=4).
     for (mode, filename, expected_tracks) in [
         (ExportMode::Mixed, "clip_mixed.mp4", vec![1, 2]),
-        (ExportMode::Editing, "clip_editing.mp4", vec![1, 2, 3, 4, 5]),
+        (ExportMode::Editing, "clip_editing.mp4", vec![1, 2, 3, 4]),
     ] {
         let out_path = cfg.export_root.join(filename);
         let planned = match handle
