@@ -494,17 +494,20 @@ pub fn run_shutdown_with_watchdog<FShutdown, FExit>(
     }
 
     // Worker dedicado para drenar e desligar o motor fora da UI/Tauri main thread.
+    let worker_done = Arc::clone(&done);
+    let worker_exit_fired = Arc::clone(&exit_fired);
+    let worker_on_exit = Arc::clone(&on_exit);
     let spawn_res = thread::Builder::new()
         .name("izanagi-shutdown-worker".to_string())
         .spawn(move || {
             shutdown_fn();
-            let (lock, cvar) = &*done;
+            let (lock, cvar) = &*worker_done;
             if let Ok(mut finished) = lock.lock() {
                 *finished = true;
                 cvar.notify_all();
             }
-            if !exit_fired.swap(true, Ordering::AcqRel) {
-                if let Ok(mut cb) = on_exit.lock() {
+            if !worker_exit_fired.swap(true, Ordering::AcqRel) {
+                if let Ok(mut cb) = worker_on_exit.lock() {
                     if let Some(f) = cb.take() {
                         f(0);
                     }
@@ -512,10 +515,17 @@ pub fn run_shutdown_with_watchdog<FShutdown, FExit>(
             }
         });
 
-    if spawn_res.is_err() && !exit_fired.swap(true, Ordering::AcqRel) {
-        if let Ok(mut cb) = on_exit.lock() {
-            if let Some(f) = cb.take() {
-                f(1);
+    if spawn_res.is_err() {
+        let (lock, cvar) = &*done;
+        if let Ok(mut finished) = lock.lock() {
+            *finished = true;
+            cvar.notify_all();
+        }
+        if !exit_fired.swap(true, Ordering::AcqRel) {
+            if let Ok(mut cb) = on_exit.lock() {
+                if let Some(f) = cb.take() {
+                    f(1);
+                }
             }
         }
     }
