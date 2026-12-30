@@ -196,7 +196,7 @@ fn optional_discord_and_drive_commands_return_deterministic_unsupported_without_
         NamedPipeClient::connect_and_authenticate(&pipe_name, &token, Duration::from_secs(2))
             .expect("autenticar cliente");
 
-    if !cfg!(feature = "discord-rpc") {
+    if !izanagi::DISCORD_RPC_COMPILED {
         let discord_cmds = vec![
             IpcCommand::Voice {
                 action: "join".to_string(),
@@ -220,7 +220,7 @@ fn optional_discord_and_drive_commands_return_deterministic_unsupported_without_
         }
     }
 
-    if !cfg!(feature = "drive") {
+    if !izanagi::DRIVE_COMPILED {
         let drive_cmds = vec![
             IpcCommand::Connect {
                 service: OptionalService::GoogleDrive,

@@ -13,6 +13,10 @@ on:
 permissions:
   contents: read
 
+env:
+  TARGET: x86_64-pc-windows-msvc
+  CARGO_TERM_COLOR: always
+
 jobs:
   release:
     runs-on: [self-hosted, windows]
@@ -24,26 +28,63 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Auditar dependências padrão
+
+      - name: Rejeitar lockfiles proibidos e gerar Cargo.lock efêmero
         run: |
-          $tree = cargo tree --target x86_64-pc-windows-msvc --prefix none
-          if ($LASTEXITCODE -ne 0) { throw 'cargo tree falhou' }
-          if ($tree -match '^(tokio|reqwest)\s+v') { throw 'Dependencia fora da fronteira offline' }
+          $ErrorActionPreference = 'Stop'
+          $tracked = git ls-files Cargo.lock bun.lock bun.lockb
+          if ($LASTEXITCODE -ne 0) { throw 'Falha ao consultar git ls-files' }
+          if (-not [string]::IsNullOrWhiteSpace(($tracked -join ''))) {
+            throw 'Cargo.lock, bun.lock e bun.lockb nunca devem ser versionados no Git'
+          }
+          if (Test-Path Cargo.lock) {
+            Remove-Item -Force Cargo.lock
+          }
+          cargo generate-lockfile
+          if ($LASTEXITCODE -ne 0) { throw 'Falha ao gerar Cargo.lock efemero' }
+
+      - name: Auditar fronteira offline e isolamento do izanagi-core
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $coreTree = cargo tree --locked --manifest-path crates/izanagi-core/Cargo.toml -p izanagi-core --no-default-features --target $env:TARGET --prefix none
+          if ($LASTEXITCODE -ne 0) { throw 'cargo tree no izanagi-core falhou' }
+          if ($coreTree -match '^(tauri|wry|webview2|eframe|egui|wgpu|tray-icon|base64|ffmpeg|tokio|reqwest)[\w-]*\s+v') {
+            throw 'Dependencia proibida encontrada no izanagi-core'
+          }
+
+          $wsTree = cargo tree --locked --workspace --target $env:TARGET --prefix none
+          if ($LASTEXITCODE -ne 0) { throw 'cargo tree no workspace falhou' }
+          if ($wsTree -match '^(tokio|reqwest|tauri|wry|webview2|ffmpeg)[\w-]*\s+v') {
+            throw 'Dependencia fora da fronteira offline no workspace'
+          }
+
       - name: Homologação em hardware
         if: ${{ inputs.run_hw_tests }}
-        run: cargo test --workspace --target x86_64-pc-windows-msvc -- --ignored --test-threads=1
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cargo test --locked --workspace --target $env:TARGET -- --ignored --test-threads=1
+          if ($LASTEXITCODE -ne 0) { throw 'Falha nos testes de hardware' }
+
       - name: Compilar release
-        run: cargo build --release --target x86_64-pc-windows-msvc
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cargo build --locked --release --target $env:TARGET
+          if ($LASTEXITCODE -ne 0) { throw 'Falha ao compilar release' }
+
       - name: Montar pacote
         run: |
           $ErrorActionPreference = 'Stop'
-          New-Item -ItemType Directory -Path portable
-          Copy-Item -LiteralPath target/x86_64-pc-windows-msvc/release/izanagi.exe, README.md -Destination portable
+          if (Test-Path portable) {
+            Remove-Item -Recurse -Force portable
+          }
+          New-Item -ItemType Directory -Path portable | Out-Null
+          Copy-Item -LiteralPath "target/$env:TARGET/release/izanagi.exe", README.md -Destination portable
           $lines = foreach ($name in 'izanagi.exe','README.md') {
             $hash = (Get-FileHash -LiteralPath (Join-Path portable $name) -Algorithm SHA256).Hash.ToLowerInvariant()
             "$hash  $name"
           }
           Set-Content -Path portable/SHA256SUMS.txt -Value $lines -Encoding ascii
+
       - uses: actions/upload-artifact@v4
         with:
           name: izanagi-windows-x64-${{ github.sha }}

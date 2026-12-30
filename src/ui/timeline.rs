@@ -1063,15 +1063,16 @@ pub fn render_timeline_panel(
         timeline.scroll_start_ms = timeline.scroll_start_ms.min(max_scroll_visual);
     }
 
+    let scroll_start_ms = timeline.scroll_start_ms;
+    let zoom_ms_per_px = timeline.zoom_ms_per_px;
     let vis_to_x = |vis_ms: u64| -> f32 {
-        let rel = vis_ms as f64 - timeline.scroll_start_ms as f64;
-        rect.left() + (rel / timeline.zoom_ms_per_px) as f32
+        let rel = vis_ms as f64 - scroll_start_ms as f64;
+        rect.left() + (rel / zoom_ms_per_px) as f32
     };
     let x_to_vis = |x: f32| -> u64 {
         let rel_px = (x - rect.left()).max(0.0_f32) as f64;
-        timeline
-            .scroll_start_ms
-            .saturating_add((rel_px * timeline.zoom_ms_per_px).round() as u64)
+        scroll_start_ms
+            .saturating_add((rel_px * zoom_ms_per_px).round() as u64)
             .min(total_visual_ms)
     };
     let media_to_x = |media_ms: u64| -> f32 { vis_to_x(visual_map.media_to_visual_ms(media_ms)) };

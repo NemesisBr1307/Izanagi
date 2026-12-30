@@ -1,36 +1,22 @@
-pub mod actor;
-pub mod clock;
-pub mod config;
-#[cfg(windows)]
-mod foreground;
-#[cfg(windows)]
-mod recording;
-#[cfg(windows)]
-mod runtime;
-pub mod shortcuts;
-pub mod tray;
-
-pub use actor::{
-    ActiveSession, ActorEffect, BreakReason, CandidateTarget, CaptureReadiness, DaemonActor,
-    DaemonEvent, DaemonState, MediaFaultKind, PauseReason, PausedSession, SessionEndReason,
-};
-pub use clock::{
-    detect_utc_jump_ms, hns_to_audio_48khz, hns_to_ms_floor, hns_to_video_90khz,
-    qpc_ticks_to_100ns, relative_100ns_from_qpc, Clock, ClockError, FakeClock, SessionClock,
-    SystemClock, TimestampCheck, AUDIO_TIMESCALE_HZ, DEFAULT_FAKE_QPC_FREQUENCY, HNS_PER_MS,
+pub use izanagi_core::engine::{
+    actor, clock, config, export_ops, facade, ActiveSession, ActorEffect, AppConfig,
+    AudioMixConfig, BreakReason, CandidateTarget, CaptureDiagnosticAutoClear, CaptureReadiness,
+    Clock, ClockError, ConfigError, ConfigPatch, DaemonActor, DaemonEvent, DaemonState, FakeClock,
+    MediaFaultKind, PauseReason, PausedSession, SessionClock, SessionEndReason, StorageEstimate,
+    SystemClock, TimestampCheck, AUDIO_TIMESCALE_HZ, DEFAULT_AAC_BITRATE_BPS,
+    DEFAULT_AAC_STREAM_COUNT, DEFAULT_DIAGNOSTIC_CLEAR_AFTER, DEFAULT_ESTIMATED_JPEG_BYTES,
+    DEFAULT_FAKE_QPC_FREQUENCY, DEFAULT_FPS, DEFAULT_MAX_BUFFER_BYTES, DEFAULT_MAX_HEIGHT,
+    DEFAULT_MAX_WIDTH, DEFAULT_MIN_FREE_RESERVE_BYTES, DEFAULT_PAUSE_RESOURCE_RELEASE_MS,
+    DEFAULT_RECONCILE_INTERVAL_MS, DEFAULT_RETENTION_SECS, DEFAULT_STABILITY_MS,
+    DEFAULT_THUMBNAIL_INTERVAL_SECS, DEFAULT_VIDEO_BITRATE_BPS, GB_DECIMAL, HNS_PER_MS,
     HNS_PER_SECOND, UTC_JUMP_THRESHOLD_MS, VIDEO_TIMESCALE_HZ,
 };
-pub use config::{
-    AppConfig, AudioMixConfig, ConfigError, ConfigPatch, StorageEstimate, DEFAULT_AAC_BITRATE_BPS,
-    DEFAULT_AAC_STREAM_COUNT, DEFAULT_ESTIMATED_JPEG_BYTES, DEFAULT_FPS, DEFAULT_MAX_BUFFER_BYTES,
-    DEFAULT_MAX_HEIGHT, DEFAULT_MAX_WIDTH, DEFAULT_MIN_FREE_RESERVE_BYTES,
-    DEFAULT_PAUSE_RESOURCE_RELEASE_MS, DEFAULT_RECONCILE_INTERVAL_MS, DEFAULT_RETENTION_SECS,
-    DEFAULT_STABILITY_MS, DEFAULT_THUMBNAIL_INTERVAL_SECS, DEFAULT_VIDEO_BITRATE_BPS, GB_DECIMAL,
+pub use izanagi_core::platform::shortcuts::{
+    self, GlobalShortcutManager, ShortcutAction, ShortcutBinding, ShortcutConflictDetail,
+    ShortcutError, ShortcutEvent, ShortcutModifiers, ShortcutRegistrationOutcome,
 };
-pub use shortcuts::{
-    GlobalShortcutManager, ShortcutAction, ShortcutBinding, ShortcutError, ShortcutEvent,
-    ShortcutModifiers, ShortcutRegistrationOutcome,
-};
+pub mod tray;
+
 pub use tray::{
     build_izanagi_tray_icon, OpenUiDebouncer, SystemTrayHost, TrayAction, TrayError, TrayState,
     DEFAULT_OPEN_UI_DEBOUNCE, DEFAULT_TRAY_SAVE_LAST_SECONDS,
@@ -44,6 +30,11 @@ use crate::ipc::protocol::IpcRouter;
 use crate::store::index::StoreIndex;
 #[cfg(windows)]
 use crate::store::retention::{OsVolumeSpaceProvider, VolumeSpaceProvider};
+#[cfg(windows)]
+use izanagi_core::engine::{
+    foreground,
+    runtime::{self, RuntimeBootOptions, RuntimeControlBridge},
+};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -98,55 +89,6 @@ impl Default for UiSpawnGuard {
     }
 }
 
-/// Duração mínima de captura saudável contínua para limpar automaticamente um `capture_diagnostic`
-/// transitório anterior (por exemplo, `atraso de áudio > 2 s` após recuperação automática).
-pub const DEFAULT_DIAGNOSTIC_CLEAR_AFTER: Duration = Duration::from_secs(5);
-
-/// Controla a limpeza automática de diagnósticos transitórios de captura assim que o pipeline
-/// volta a gravar sem falhas por um período contínuo (`>= 5 s`).
-#[derive(Debug, Clone)]
-pub struct CaptureDiagnosticAutoClear {
-    clear_after: Duration,
-    healthy_since: Option<Instant>,
-}
-
-impl CaptureDiagnosticAutoClear {
-    pub fn new(clear_after: Duration) -> Self {
-        Self {
-            clear_after,
-            healthy_since: None,
-        }
-    }
-
-    pub fn observe_healthy_tick(
-        &mut self,
-        has_diagnostic: bool,
-        capture_active: bool,
-        now: Instant,
-    ) -> bool {
-        if !has_diagnostic || !capture_active {
-            self.healthy_since = None;
-            return false;
-        }
-        let since = *self.healthy_since.get_or_insert(now);
-        if now.saturating_duration_since(since) >= self.clear_after {
-            self.healthy_since = None;
-            return true;
-        }
-        false
-    }
-
-    pub fn reset(&mut self) {
-        self.healthy_since = None;
-    }
-}
-
-impl Default for CaptureDiagnosticAutoClear {
-    fn default() -> Self {
-        Self::new(DEFAULT_DIAGNOSTIC_CLEAR_AFTER)
-    }
-}
-
 #[derive(Debug, Clone)]
 pub struct DaemonRunConfig {
     pub pipe_name: String,
@@ -181,8 +123,12 @@ impl DaemonRunConfig {
 pub fn run_daemon(_: DaemonRunConfig) -> Result<(), String> {
     Err("Windows necessário".into())
 }
+
 #[cfg(windows)]
 pub fn run_daemon(config: DaemonRunConfig) -> Result<(), String> {
+    let boot_opts = RuntimeBootOptions {
+        db_path: config.db_path.clone(),
+    };
     let runtime::Boot {
         config: app,
         home,
@@ -191,7 +137,7 @@ pub fn run_daemon(config: DaemonRunConfig) -> Result<(), String> {
         file,
         index,
         lock: _lock,
-    } = runtime::boot(&config).map_err(|e| e.to_string())?;
+    } = runtime::boot(&boot_opts).map_err(|e| e.to_string())?;
     let store = Some(index);
     let tray_state = TrayState::new(config.save_last_seconds);
     let allow_exit = tray_state.allow_exit_flag();
@@ -203,7 +149,13 @@ pub fn run_daemon(config: DaemonRunConfig) -> Result<(), String> {
 
     router.set_managed_root(Some(root.clone()));
     router.set_app_config(app.clone());
-    router.configure_runtime_storage(file, home, db.clone(), config.db_path.clone(), config.bind_ui_pid);
+    router.configure_runtime_storage(
+        file,
+        home,
+        db.clone(),
+        config.db_path.clone(),
+        config.bind_ui_pid,
+    );
     if let Ok(free) = OsVolumeSpaceProvider.query_free_bytes(root.dir()) {
         router.set_free_volume_bytes(free);
     }
@@ -260,15 +212,15 @@ pub fn run_daemon(config: DaemonRunConfig) -> Result<(), String> {
     let capture_index = StoreIndex::open(&db).map_err(|e| e.to_string())?;
     let export_index = StoreIndex::open(&db).map_err(|e| e.to_string())?;
     let capture = {
-        let router = router.clone();
+        let bridge: Arc<dyn RuntimeControlBridge> = router.clone();
         let root = root.clone();
         std::thread::spawn(move || {
-            runtime::record(capture_index, root, router, app, mode).map_err(|e| e.to_string())
+            runtime::record(capture_index, root, bridge, app, mode).map_err(|e| e.to_string())
         })
     };
     let exports = {
-        let router = router.clone();
-        std::thread::spawn(move || runtime::exports(export_index, root, router))
+        let bridge: Arc<dyn RuntimeControlBridge> = router.clone();
+        std::thread::spawn(move || runtime::exports(export_index, root, bridge))
     };
     let mut observed_ui_requests = 0;
     let mut active_ui_child: Option<crate::ipc::pipe::SpawnedUiProcess> = None;

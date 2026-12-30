@@ -566,7 +566,7 @@ impl AsyncVideoPreviewPlayer {
                 guard.layout = Some(layout);
                 guard.layout_gen = new_layout_gen;
                 cvar.notify_all();
-            }
+            };
         }
 
         if session_changed || self.texture_session_id != Some(sid) {
@@ -600,7 +600,7 @@ impl AsyncVideoPreviewPlayer {
                     play_cfg.started_at = Instant::now();
                 }
                 cvar.notify_all();
-            }
+            };
         }
     }
 
@@ -634,7 +634,7 @@ impl AsyncVideoPreviewPlayer {
                 guard.pending_seek = None;
                 guard.playing = Some(cfg);
                 cvar.notify_all();
-            }
+            };
         }
     }
 

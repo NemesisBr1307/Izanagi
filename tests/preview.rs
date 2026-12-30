@@ -1037,7 +1037,7 @@ fn selection_export_state_machine_idr_snap_pauses_release_plan_and_split_button(
         }
 
         // F) Fronteira `Unsupported` no Split Button (Drive) sem quebrar estado da UI.
-        if !cfg!(feature = "drive") {
+        if !izanagi::DRIVE_COMPILED {
             let drive_res = ctrl
                 .dispatch_split_button(
                     &mut dispatcher,
@@ -1099,7 +1099,7 @@ fn selection_export_state_machine_idr_snap_pauses_release_plan_and_split_button(
             2_500,
             22_000,
         );
-        if !cfg!(feature = "drive") {
+        if !izanagi::DRIVE_COMPILED {
             let drive_res = ctrl
                 .dispatch_split_button(
                     &mut dispatcher,

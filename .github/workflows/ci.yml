@@ -1,4 +1,4 @@
-name: CI (Windows Self-Hosted)
+name: CI (Ubuntu Gate + Windows Self-Hosted)
 
 on:
   push:
@@ -21,9 +21,50 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  ubuntu-gate:
+    name: Ubuntu Gate (izanagi-core --no-default-features)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Rejeitar lockfiles proibidos versionados
+        run: |
+          set -euo pipefail
+          tracked="$(git ls-files Cargo.lock bun.lock bun.lockb)"
+          if [ -n "$tracked" ]; then
+            echo "Erro: lockfile proibido versionado no Git:" >&2
+            echo "$tracked" >&2
+            exit 1
+          fi
+
+      - name: Gerar Cargo.lock efêmero do workspace
+        run: |
+          set -euo pipefail
+          rm -f Cargo.lock
+          cargo generate-lockfile
+
+      - name: Check izanagi-core em Linux (--lib --no-default-features)
+        run: |
+          set -euo pipefail
+          cargo check --locked --manifest-path crates/izanagi-core/Cargo.toml -p izanagi-core --lib --no-default-features
+
+      - name: Testes unitários e fachada do izanagi-core em Linux
+        run: |
+          set -euo pipefail
+          cargo test --locked --manifest-path crates/izanagi-core/Cargo.toml -p izanagi-core --lib
+          cargo test --locked --manifest-path crates/izanagi-core/Cargo.toml -p izanagi-core --test engine_facade
+
   check-and-test:
-    name: MVP Offline + Auditoria + All-Features
+    name: Windows MSVC (Workspace + Auditoria Core + All-Features)
+    needs: [ubuntu-gate]
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: [self-hosted, windows]
+    timeout-minutes: 45
     defaults:
       run:
         shell: powershell
@@ -33,54 +74,83 @@ jobs:
         uses: actions/checkout@v4
         with:
           clean: false
+          persist-credentials: false
 
-      - name: Garantir Cargo.lock sincronizado
+      - name: Rejeitar lockfiles proibidos e gerar Cargo.lock efêmero
         run: |
           $ErrorActionPreference = 'Stop'
-          $tracked = git ls-files Cargo.lock
+          $tracked = git ls-files Cargo.lock bun.lock bun.lockb
           if ($LASTEXITCODE -ne 0) { throw 'Falha ao consultar git ls-files' }
-          $isTracked = -not [string]::IsNullOrWhiteSpace(($tracked -join ''))
-
-          if ($isTracked) {
-            Write-Host 'Cargo.lock versionado no Git: validacao estrita com --locked.'
-          } else {
-            Write-Host 'Cargo.lock ainda nao versionado no Git: gerando lockfile no runner...'
-            if (Test-Path Cargo.lock) {
-              Remove-Item -Force Cargo.lock
-            }
-            cargo generate-lockfile
-            if ($LASTEXITCODE -ne 0) { throw 'Falha ao gerar Cargo.lock' }
+          if (-not [string]::IsNullOrWhiteSpace(($tracked -join ''))) {
+            Write-Host 'Lockfile proibido versionado no Git:' -ForegroundColor Red
+            $tracked | ForEach-Object { Write-Host "  $_" -ForegroundColor Red }
+            throw 'Cargo.lock, bun.lock e bun.lockb nunca devem ser versionados no Git'
           }
 
-      - name: Nucleo padrao - cargo check
+          if (Test-Path Cargo.lock) {
+            Remove-Item -Force Cargo.lock
+          }
+          cargo generate-lockfile
+          if ($LASTEXITCODE -ne 0) { throw 'Falha ao gerar Cargo.lock efemero' }
+
+      - name: Auditoria isolada do izanagi-core (--no-default-features)
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cargo check --locked --manifest-path crates/izanagi-core/Cargo.toml -p izanagi-core --no-default-features --target $env:TARGET
+          if ($LASTEXITCODE -ne 0) { throw 'Falha no cargo check isolado do izanagi-core' }
+
+          $coreTree = cargo tree --locked --manifest-path crates/izanagi-core/Cargo.toml -p izanagi-core --no-default-features --target $env:TARGET --prefix none
+          if ($LASTEXITCODE -ne 0) { throw 'Falha ao executar cargo tree no izanagi-core' }
+
+          $forbiddenCore = $coreTree | Where-Object {
+            $_ -match '^(tauri|wry|webview2|eframe|egui|wgpu|tray-icon|base64|ffmpeg|tokio|reqwest)[\w-]*\s+v'
+          }
+          if ($forbiddenCore) {
+            Write-Host 'Dependencias proibidas encontradas no izanagi-core:' -ForegroundColor Red
+            $forbiddenCore | ForEach-Object { Write-Host "  $_" -ForegroundColor Red }
+            throw 'Auditoria do izanagi-core falhou: crate de UI/WebView/FFmpeg/rede presente no perfil padrao'
+          }
+
+          $featureEdges = cargo tree --locked --manifest-path crates/izanagi-core/Cargo.toml -p izanagi-core --target $env:TARGET --edges features --depth 1
+          if ($LASTEXITCODE -ne 0) { throw 'Falha ao auditar features padrao do izanagi-core' }
+          $badFeatures = $featureEdges | Where-Object { $_ -match '(discord-rpc|drive|tokio|reqwest)' }
+          if ($badFeatures) {
+            Write-Host 'Features opcionais habilitadas indevidamente por default:' -ForegroundColor Red
+            $badFeatures | ForEach-Object { Write-Host "  $_" -ForegroundColor Red }
+            throw 'default features do izanagi-core devem permanecer vazias'
+          }
+
+          Write-Host 'Auditoria isolada do izanagi-core OK.'
+
+      - name: Workspace padrao - cargo check (--all-targets)
         run: |
           $ErrorActionPreference = 'Stop'
           cargo check --locked --workspace --all-targets --target $env:TARGET
-          if ($LASTEXITCODE -ne 0) { throw 'Falha no cargo check do nucleo padrao' }
+          if ($LASTEXITCODE -ne 0) { throw 'Falha no cargo check do workspace' }
 
-      - name: Nucleo padrao - cargo test
+      - name: Workspace padrao - cargo test
         run: |
           $ErrorActionPreference = 'Stop'
           cargo test --locked --workspace --target $env:TARGET
-          if ($LASTEXITCODE -ne 0) { throw 'Falha no cargo test do nucleo padrao' }
+          if ($LASTEXITCODE -ne 0) { throw 'Falha no cargo test do workspace' }
 
-      - name: Auditoria de fronteira (sem tokio/reqwest no perfil padrao)
+      - name: Auditoria de fronteira offline do workspace (sem tokio/reqwest/tauri/ffmpeg)
         run: |
           $ErrorActionPreference = 'Stop'
-          $tree = cargo tree --locked --target $env:TARGET --prefix none
-          if ($LASTEXITCODE -ne 0) { throw 'Falha ao executar cargo tree' }
+          $tree = cargo tree --locked --workspace --target $env:TARGET --prefix none
+          if ($LASTEXITCODE -ne 0) { throw 'Falha ao executar cargo tree no workspace' }
 
-          $forbidden = $tree | Where-Object { $_ -match '^(tokio|reqwest)\s+v' }
+          $forbidden = $tree | Where-Object { $_ -match '^(tokio|reqwest|tauri|wry|webview2|ffmpeg)[\w-]*\s+v' }
           if ($forbidden) {
-            Write-Host 'Dependencias proibidas encontradas na arvore padrao:' -ForegroundColor Red
+            Write-Host 'Dependencias proibidas encontradas na arvore padrao do workspace:' -ForegroundColor Red
             $forbidden | ForEach-Object { Write-Host "  $_" -ForegroundColor Red }
-            throw 'Auditoria de fronteira falhou: tokio ou reqwest presentes no perfil padrao'
+            throw 'Auditoria de fronteira falhou no workspace padrao'
           }
 
-          Write-Host 'Auditoria OK: nenhuma dependencia tokio/reqwest na arvore padrao.'
+          Write-Host 'Auditoria de fronteira do workspace OK.'
 
-      - name: Features opcionais (discord-rpc / drive) - cargo check
+      - name: Features opcionais (discord-rpc / drive) apenas em izanagi-core
         run: |
           $ErrorActionPreference = 'Stop'
-          cargo check --locked --target $env:TARGET --all-features
-          if ($LASTEXITCODE -ne 0) { throw 'Falha no cargo check com --all-features' }
+          cargo check --locked --manifest-path crates/izanagi-core/Cargo.toml -p izanagi-core --all-features --target $env:TARGET
+          if ($LASTEXITCODE -ne 0) { throw 'Falha no cargo check com --all-features no izanagi-core' }
