@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/izanagi-core"]
+members = ["crates/izanagi-core", "src-tauri"]
 
 [package]
 name = "izanagi"

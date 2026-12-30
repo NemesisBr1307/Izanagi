@@ -1,3 +1,4 @@
+use crate::audio::microphone::ActiveMicTelemetry;
 use crate::engine::actor::{BreakReason, PauseReason};
 use crate::engine::clock::{Clock, SystemClock};
 use crate::engine::config::{AppConfig, ConfigError, ConfigPatch, GB_DECIMAL};
@@ -626,6 +627,14 @@ impl MediaReader {
             .and_then(|b| b.managed_root.clone())
     }
 
+    /// Retorna `(storage_generation, db_path, managed_root)` para pools externos de leitura SQLite.
+    pub fn binding_snapshot(
+        &self,
+    ) -> Result<(u64, Option<PathBuf>, Option<ManagedBufferRoot>), CoreError> {
+        let b = self.snapshot_binding()?;
+        Ok((b.storage_generation, b.db_path, b.managed_root))
+    }
+
     fn snapshot_binding(&self) -> Result<MediaReaderBinding, CoreError> {
         self.binding
             .read()
@@ -855,6 +864,14 @@ impl MediaReader {
         let eff_limit = if limit == 0 { 50 } else { limit };
         Ok(index.list_recent_exports(eff_limit)?)
     }
+
+    pub fn get_export_outcome(
+        &self,
+        export_id: i64,
+    ) -> Result<Option<ExportOutcomeRecord>, CoreError> {
+        let (index, _, _) = self.open_ro_index()?;
+        Ok(index.get_export_outcome(export_id)?)
+    }
 }
 
 struct EngineEnvelope {
@@ -869,6 +886,7 @@ pub struct CoreHandle {
     shutdown_flag: Arc<AtomicBool>,
     snapshot_cache: Arc<RwLock<Snapshot>>,
     media_reader: MediaReader,
+    active_mic_telemetry: Arc<ActiveMicTelemetry>,
 }
 
 impl CoreHandle {
@@ -903,6 +921,10 @@ impl CoreHandle {
 
     pub fn media_reader(&self) -> MediaReader {
         self.media_reader.clone()
+    }
+
+    pub fn active_mic_telemetry(&self) -> Arc<ActiveMicTelemetry> {
+        Arc::clone(&self.active_mic_telemetry)
     }
 
     pub fn is_shutting_down(&self) -> bool {
@@ -2589,6 +2611,7 @@ impl IzanagiEngine {
                 message: format!("falha ao iniciar thread do motor: {e}"),
             })?;
 
+        let active_mic_telemetry = Arc::new(ActiveMicTelemetry::new());
         let handle = CoreHandle {
             cmd_tx,
             shutdown_flag: Arc::clone(&shutdown_flag),
@@ -2596,6 +2619,7 @@ impl IzanagiEngine {
             media_reader: MediaReader {
                 binding: reader_binding,
             },
+            active_mic_telemetry,
         };
 
         Ok(Self {

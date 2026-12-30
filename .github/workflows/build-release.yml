@@ -54,8 +54,15 @@ jobs:
 
           $wsTree = cargo tree --locked --workspace --target $env:TARGET --prefix none
           if ($LASTEXITCODE -ne 0) { throw 'cargo tree no workspace falhou' }
-          if ($wsTree -match '^(tokio|reqwest|tauri|wry|webview2|ffmpeg)[\w-]*\s+v') {
+          if ($wsTree -match '^(reqwest|ffmpeg)[\w-]*\s+v') {
             throw 'Dependencia fora da fronteira offline no workspace'
+          }
+
+          $tauriTree = cargo tree --locked -p izanagi-tauri --target $env:TARGET --prefix none
+          if ($LASTEXITCODE -ne 0) { throw 'cargo tree em izanagi-tauri falhou' }
+          if ($tauriTree -match '^(eframe|egui|wgpu|reqwest|ffmpeg)[\w-]*\s+v' -or
+              $tauriTree -match '^tauri-plugin-(?!single-instance)[\w-]*\s+v') {
+            throw 'Dependencia proibida encontrada em izanagi-tauri'
           }
 
       - name: Homologação em hardware

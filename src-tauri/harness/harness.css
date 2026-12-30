@@ -1,0 +1,61 @@
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  padding: 16px;
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+  background: #111318;
+  color: #e6e8ee;
+}
+
+main {
+  max-width: 960px;
+  margin: 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+h1 {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 600;
+}
+
+.controls,
+.probe {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+
+button,
+input {
+  font: inherit;
+  padding: 6px 10px;
+  border: 1px solid #2b303c;
+  background: #1a1e27;
+  color: #e6e8ee;
+}
+
+button {
+  cursor: pointer;
+}
+
+input {
+  min-width: 280px;
+}
+
+pre {
+  margin: 0;
+  padding: 12px;
+  border: 1px solid #2b303c;
+  background: #0b0d12;
+  overflow: auto;
+  max-height: 460px;
+  white-space: pre-wrap;
+  word-break: break-word;
+}

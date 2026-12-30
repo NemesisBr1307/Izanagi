@@ -1,5 +1,6 @@
 pub mod fragment;
 pub mod init;
+pub mod projection;
 pub mod remux;
 pub mod samples;
 
@@ -165,6 +166,13 @@ pub use fragment::{
 pub use init::{
     build_init_segment, default_synthetic_aac_asc, default_synthetic_h264_sps_pps,
     validate_init_segment, InitSegmentConfig, ParsedInitInfo,
+};
+pub use projection::{
+    extract_init_codecs_info, inspect_projected_fragment, inspect_projected_init,
+    project_fragment_single_track_bytes, project_fragment_single_track_from_reader,
+    project_init_segment_single_track, FragmentProjectionOutcome, FragmentValidationContext,
+    InitCodecsInfo, ProjectedFragmentSummary, ProjectedInitSummary, ProjectedSampleSlice,
+    ProjectedTrackKind, MAX_INIT_SEGMENT_BYTES,
 };
 pub use remux::{
     build_unique_export_path, compute_co64_and_mdat_layout, derive_split_part_path,

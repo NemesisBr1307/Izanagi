@@ -228,6 +228,134 @@ impl ManagedBufferRoot {
         ensure_not_reparse_or_symlink(&abs)?;
         Ok(abs)
     }
+
+    /// Abre um arquivo relativo em modo somente leitura validando `ensure_online`, resolução segura,
+    /// ausência de symlinks/junctions/reparse points e ancestralidade/volume pelo **mesmo handle**
+    /// aberto (sem reabrir por caminho após validar — Spec §5.1).
+    pub fn open_verified_read_handle(&self, rel_path: &str) -> Result<(fs::File, u64), StoreError> {
+        self.ensure_online()?;
+        let abs = self.resolve_safe_rel_path(rel_path)?;
+
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+            use std::os::windows::io::AsRawHandle;
+            use windows::Win32::Foundation::HANDLE;
+            use windows::Win32::Storage::FileSystem::{
+                GetFinalPathNameByHandleW, FILE_NAME_NORMALIZED,
+            };
+
+            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+            const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+            const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+
+            fn final_path_of_handle(file: &fs::File) -> Result<String, StoreError> {
+                let handle = HANDLE(file.as_raw_handle() as *mut std::ffi::c_void);
+                let mut buf = vec![0u16; 1024];
+                loop {
+                    let len = unsafe {
+                        GetFinalPathNameByHandleW(handle, &mut buf, FILE_NAME_NORMALIZED)
+                    };
+                    if len == 0 {
+                        return Err(map_io_or_offline(std::io::Error::last_os_error()));
+                    }
+                    let needed = len as usize;
+                    if needed < buf.len() {
+                        return Ok(String::from_utf16_lossy(&buf[..needed]));
+                    }
+                    buf.resize(needed + 1, 0);
+                }
+            }
+
+            let file = OpenOptions::new()
+                .read(true)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(&abs)
+                .map_err(|err| {
+                    if err.kind() == std::io::ErrorKind::NotFound {
+                        StoreError::NotFound("arquivo de mídia ausente no buffer".to_string())
+                    } else {
+                        map_io_or_offline(err)
+                    }
+                })?;
+
+            let meta = file.metadata().map_err(map_io_or_offline)?;
+            if meta.is_dir() || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+                return Err(StoreError::UnsafePath(
+                    "handle aponta para diretório, symlink ou reparse point proibido".to_string(),
+                ));
+            }
+
+            let root_handle = OpenOptions::new()
+                .read(true)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(&self.dir)
+                .map_err(map_io_or_offline)?;
+            let root_meta = root_handle.metadata().map_err(map_io_or_offline)?;
+            if (root_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+                return Err(StoreError::UnsafePath(
+                    "raiz do buffer é um reparse point proibido".to_string(),
+                ));
+            }
+
+            let root_final = final_path_of_handle(&root_handle)?.to_ascii_lowercase();
+            let file_final = final_path_of_handle(&file)?.to_ascii_lowercase();
+            let root_prefix = if root_final.ends_with('\\') {
+                root_final
+            } else {
+                format!("{root_final}\\")
+            };
+            if !file_final.starts_with(&root_prefix) {
+                return Err(StoreError::UnsafePath(
+                    "destino final do handle escapou da raiz ou volume do buffer".to_string(),
+                ));
+            }
+
+            Ok((file, meta.len()))
+        }
+
+        #[cfg(not(windows))]
+        {
+            let link_meta = fs::symlink_metadata(&abs).map_err(|err| {
+                if err.kind() == std::io::ErrorKind::NotFound {
+                    StoreError::NotFound("arquivo de mídia ausente no buffer".to_string())
+                } else {
+                    map_io_or_offline(err)
+                }
+            })?;
+            if is_reparse_or_symlink_meta(&link_meta) || link_meta.is_dir() {
+                return Err(StoreError::UnsafePath(
+                    "alvo aponta para symlink ou diretório proibido".to_string(),
+                ));
+            }
+
+            let root_canon = fs::canonicalize(&self.dir).map_err(map_io_or_offline)?;
+            let file_canon = fs::canonicalize(&abs).map_err(map_io_or_offline)?;
+            if !file_canon.starts_with(&root_canon) {
+                return Err(StoreError::UnsafePath(
+                    "caminho canônico escapou da raiz do buffer".to_string(),
+                ));
+            }
+
+            let file = OpenOptions::new()
+                .read(true)
+                .open(&abs)
+                .map_err(|err| {
+                    if err.kind() == std::io::ErrorKind::NotFound {
+                        StoreError::NotFound("arquivo de mídia ausente no buffer".to_string())
+                    } else {
+                        map_io_or_offline(err)
+                    }
+                })?;
+            let meta = file.metadata().map_err(map_io_or_offline)?;
+            if meta.is_dir() {
+                return Err(StoreError::UnsafePath(
+                    "handle aponta para diretório proibido".to_string(),
+                ));
+            }
+            Ok((file, meta.len()))
+        }
+    }
 }
 
 /// Resultado da gravação atômica de `init.mp4` de uma sessão.

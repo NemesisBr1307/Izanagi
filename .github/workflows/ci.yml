@@ -53,14 +53,15 @@ jobs:
           set -euo pipefail
           cargo check --locked --manifest-path crates/izanagi-core/Cargo.toml -p izanagi-core --lib --no-default-features
 
-      - name: Testes unitários e fachada do izanagi-core em Linux
+      - name: Testes unitários, fachada e projeção fMP4 do izanagi-core em Linux
         run: |
           set -euo pipefail
           cargo test --locked --manifest-path crates/izanagi-core/Cargo.toml -p izanagi-core --lib
           cargo test --locked --manifest-path crates/izanagi-core/Cargo.toml -p izanagi-core --test engine_facade
+          cargo test --locked --manifest-path crates/izanagi-core/Cargo.toml -p izanagi-core --test projection
 
   check-and-test:
-    name: Windows MSVC (Workspace + Auditoria Core + All-Features)
+    name: Windows MSVC (Workspace + Auditoria Core/Tauri + Harness)
     needs: [ubuntu-gate]
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: [self-hosted, windows]
@@ -134,20 +135,58 @@ jobs:
           cargo test --locked --workspace --target $env:TARGET
           if ($LASTEXITCODE -ne 0) { throw 'Falha no cargo test do workspace' }
 
-      - name: Auditoria de fronteira offline do workspace (sem tokio/reqwest/tauri/ffmpeg)
+      - name: Auditoria de fronteira offline do workspace e src-tauri (Lote 2)
         run: |
           $ErrorActionPreference = 'Stop'
-          $tree = cargo tree --locked --workspace --target $env:TARGET --prefix none
+          $wsTree = cargo tree --locked --workspace --target $env:TARGET --prefix none
           if ($LASTEXITCODE -ne 0) { throw 'Falha ao executar cargo tree no workspace' }
 
-          $forbidden = $tree | Where-Object { $_ -match '^(tokio|reqwest|tauri|wry|webview2|ffmpeg)[\w-]*\s+v' }
-          if ($forbidden) {
+          $forbiddenWs = $wsTree | Where-Object { $_ -match '^(reqwest|ffmpeg)[\w-]*\s+v' }
+          if ($forbiddenWs) {
             Write-Host 'Dependencias proibidas encontradas na arvore padrao do workspace:' -ForegroundColor Red
-            $forbidden | ForEach-Object { Write-Host "  $_" -ForegroundColor Red }
+            $forbiddenWs | ForEach-Object { Write-Host "  $_" -ForegroundColor Red }
             throw 'Auditoria de fronteira falhou no workspace padrao'
           }
 
-          Write-Host 'Auditoria de fronteira do workspace OK.'
+          $tauriTree = cargo tree --locked -p izanagi-tauri --target $env:TARGET --prefix none
+          if ($LASTEXITCODE -ne 0) { throw 'Falha ao executar cargo tree em izanagi-tauri' }
+
+          $forbiddenTauri = $tauriTree | Where-Object {
+            $_ -match '^(eframe|egui|wgpu|reqwest|ffmpeg)[\w-]*\s+v' -or
+            $_ -match '^tauri-plugin-(?!single-instance)[\w-]*\s+v'
+          }
+          if ($forbiddenTauri) {
+            Write-Host 'Dependencias proibidas encontradas em izanagi-tauri:' -ForegroundColor Red
+            $forbiddenTauri | ForEach-Object { Write-Host "  $_" -ForegroundColor Red }
+            throw 'Auditoria da casca izanagi-tauri falhou'
+          }
+
+          $tauriFeatures = cargo tree --locked -p izanagi-tauri --target $env:TARGET --edges features --depth 1
+          if ($LASTEXITCODE -ne 0) { throw 'Falha ao auditar features de izanagi-tauri' }
+          $mirroredFeatures = $tauriFeatures | Where-Object { $_ -match '(discord-rpc|drive)' }
+          if ($mirroredFeatures) {
+            Write-Host 'Features opcionais espelhadas indevidamente em izanagi-tauri:' -ForegroundColor Red
+            $mirroredFeatures | ForEach-Object { Write-Host "  $_" -ForegroundColor Red }
+            throw 'src-tauri nao pode espelhar discord-rpc nem drive'
+          }
+
+          Write-Host 'Auditoria de fronteira do workspace e src-tauri OK.'
+
+      - name: Build src-tauri com assets embutidos do harness e smoke CLI (--probe)
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cargo build --locked -p izanagi-tauri --features custom-protocol --target $env:TARGET
+          if ($LASTEXITCODE -ne 0) { throw 'Falha no build do izanagi-tauri com custom-protocol (harness)' }
+
+          $exe = "target/$env:TARGET/debug/izanagi-tauri.exe"
+          $ver = & $exe --version
+          if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace(($ver -join ''))) {
+            throw 'Falha na execucao de izanagi-tauri --version'
+          }
+          $probeJson = (& $exe --probe) -join "`n"
+          if ($LASTEXITCODE -ne 0) { throw 'Falha na execucao de izanagi-tauri --probe' }
+          $null = $probeJson | ConvertFrom-Json
+          Write-Host 'Build src-tauri + CLI pre-Tauri (--version / --probe JSON) OK.'
 
       - name: Features opcionais (discord-rpc / drive) apenas em izanagi-core
         run: |
