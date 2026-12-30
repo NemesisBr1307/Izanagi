@@ -2548,7 +2548,7 @@ impl IzanagiEngine {
                             while *paused && !worker_shutdown.load(Ordering::Acquire) {
                                 let (next, _) = cvar
                                     .wait_timeout(paused, Duration::from_millis(10))
-                                    .unwrap_or_else(|e| (e.into_inner().0, e.into_inner().1));
+                                    .unwrap_or_else(|e| e.into_inner());
                                 paused = next;
                             }
                         }
