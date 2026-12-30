@@ -509,9 +509,11 @@ fn reveal_export_validates_real_disk_presence_for_single_and_multipart_without_i
         "mensagem inesperada: {missing_err}"
     );
 
-    // Sem `output_paths` persistido, falha mesmo se `local_path` existir em disco (nunca inventa caminho).
-    let no_paths = make_outcome(ExportDbState::LocalReady, Vec::new());
-    assert!(resolve_reveal_export_target(&no_paths, None).is_err());
+    // Exportações antigas sem `output_paths` usam `local_path` enquanto o arquivo existir.
+    let legacy = make_outcome(ExportDbState::LocalReady, Vec::new());
+    assert_eq!(resolve_reveal_export_target(&legacy, None).unwrap(), part1);
+    fs::remove_file(&part1).unwrap();
+    assert!(resolve_reveal_export_target(&legacy, None).is_err());
 
     let _ = fs::remove_dir_all(&tmp);
 }
