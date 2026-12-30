@@ -208,11 +208,9 @@ fn shutdown_order_waits_for_destroyed_and_independent_watchdog_enforces_timeout(
         Duration::from_millis(120),
         move || {
             let (lock, cvar) = &*unblock_worker;
-            let mut done = lock.lock().unwrap();
-            while !*done {
-                let (g, _) = cvar.wait_timeout(done, Duration::from_secs(5)).unwrap();
-                done = g;
-                break;
+            let done = lock.lock().unwrap();
+            if !*done {
+                let _ = cvar.wait_timeout(done, Duration::from_secs(5)).unwrap();
             }
         },
         move |code| {
@@ -276,7 +274,7 @@ fn queue_saturation_reconciliation_and_window_close_preserves_confirmed_exports(
             end_ms: 5_000,
             start_utc_ms: 1_750_000_000_000,
             end_utc_ms: 1_750_000_005_000,
-            break_reason: BreakReason::Normal,
+            break_reason: BreakReason::Initial,
             source_mask: 7,
             audio_trims: AudioTrimMap::default(),
             config_hash_sha256: init_cfg.compute_config_hash_bytes(),
@@ -290,7 +288,7 @@ fn queue_saturation_reconciliation_and_window_close_preserves_confirmed_exports(
             session_id: session.session_id,
             seq: 1,
             run_no: 1,
-            break_reason: BreakReason::Normal,
+            break_reason: BreakReason::Initial,
             provisional_start_ms: 0,
             provisional_end_ms: 5_000,
             provisional_start_utc_ms: 1_750_000_000_000,
@@ -306,7 +304,7 @@ fn queue_saturation_reconciliation_and_window_close_preserves_confirmed_exports(
         start_utc_ms: 1_750_000_000_000,
         end_utc_ms: 1_750_000_005_000,
         size_bytes: built.bytes.len() as u64,
-        checksum: built.checksum_sha256_hex.clone(),
+        checksum: built.file_sha256_hex.clone(),
         source_mask: 7,
         audio_trims: AudioTrimMap::default(),
     })
@@ -444,7 +442,7 @@ fn queue_saturation_reconciliation_and_window_close_preserves_confirmed_exports(
         ));
     }
 
-    let report = engine.shutdown();
+    let report = engine.shutdown().expect("shutdown");
     assert_eq!(report.released_plans, 0);
     let _ = fs::remove_dir_all(&tmp);
 }

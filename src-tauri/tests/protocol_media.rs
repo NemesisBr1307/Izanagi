@@ -300,7 +300,7 @@ fn serves_projected_media_thumbs_missing_mix_204_non_ready_truncated_and_fifo_ra
             end_ms: 5_000,
             start_utc_ms: 1_750_000_000_000,
             end_utc_ms: 1_750_000_005_000,
-            break_reason: BreakReason::Normal,
+            break_reason: BreakReason::Initial,
             source_mask: 7,
             audio_trims: AudioTrimMap {
                 mix: TrackAudioTrim {
@@ -324,7 +324,7 @@ fn serves_projected_media_thumbs_missing_mix_204_non_ready_truncated_and_fifo_ra
             session_id: session.session_id,
             seq: 1,
             run_no: 1,
-            break_reason: BreakReason::Normal,
+            break_reason: BreakReason::Initial,
             provisional_start_ms: 0,
             provisional_end_ms: 5_000,
             provisional_start_utc_ms: 1_750_000_000_000,
@@ -341,7 +341,7 @@ fn serves_projected_media_thumbs_missing_mix_204_non_ready_truncated_and_fifo_ra
             start_utc_ms: 1_750_000_000_000,
             end_utc_ms: 1_750_000_005_000,
             size_bytes: built_full.bytes.len() as u64,
-            checksum: built_full.checksum_sha256_hex.clone(),
+            checksum: built_full.file_sha256_hex.clone(),
             source_mask: 7,
             audio_trims: AudioTrimMap {
                 mix: TrackAudioTrim {
@@ -385,7 +385,7 @@ fn serves_projected_media_thumbs_missing_mix_204_non_ready_truncated_and_fifo_ra
             end_ms: 10_000,
             start_utc_ms: 1_750_000_005_000,
             end_utc_ms: 1_750_000_010_000,
-            break_reason: BreakReason::Normal,
+            break_reason: BreakReason::Initial,
             source_mask: 0,
             audio_trims: AudioTrimMap::default(),
             config_hash_sha256: config_hash_bytes,
@@ -399,7 +399,7 @@ fn serves_projected_media_thumbs_missing_mix_204_non_ready_truncated_and_fifo_ra
             session_id: session.session_id,
             seq: 2,
             run_no: 1,
-            break_reason: BreakReason::Normal,
+            break_reason: BreakReason::Initial,
             provisional_start_ms: 5_000,
             provisional_end_ms: 10_000,
             provisional_start_utc_ms: 1_750_000_005_000,
@@ -416,7 +416,7 @@ fn serves_projected_media_thumbs_missing_mix_204_non_ready_truncated_and_fifo_ra
             start_utc_ms: 1_750_000_005_000,
             end_utc_ms: 1_750_000_010_000,
             size_bytes: built_no_mix.bytes.len() as u64,
-            checksum: built_no_mix.checksum_sha256_hex.clone(),
+            checksum: built_no_mix.file_sha256_hex.clone(),
             source_mask: 0,
             audio_trims: AudioTrimMap::default(),
         })
@@ -469,7 +469,7 @@ fn serves_projected_media_thumbs_missing_mix_204_non_ready_truncated_and_fifo_ra
             session_id: session.session_id,
             seq: 4,
             run_no: 2,
-            break_reason: BreakReason::Normal,
+            break_reason: BreakReason::Initial,
             provisional_start_ms: 15_000,
             provisional_end_ms: 20_000,
             provisional_start_utc_ms: 1_750_000_015_000,
