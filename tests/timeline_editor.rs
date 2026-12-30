@@ -18,7 +18,7 @@ use izanagi::media::{
 };
 use izanagi::store::{
     ExportMode, ManagedBufferRoot, NewSessionParams, PublishFragmentRequest, SegmentDbState,
-    SegmentRecord, SegmentWriter, StoreIndex, TimelineSegmentEntry,
+    SegmentRecord, SegmentWriter, SessionDbState, StoreIndex, TimelineSegmentEntry,
 };
 use izanagi::ui::{
     apply_trim_in_drag, apply_trim_out_drag, apply_trim_range_shift, compute_trim_handle_hitboxes,
@@ -559,9 +559,12 @@ fn steam_clip_creation_non_overlapping_hitboxes_cursor_zoom_and_local_estimate()
                 state: SegmentDbState::Ready,
             },
             game_id: 1,
-            game_exe_key: "game.exe".to_string(),
+            exe_key: "game.exe".to_string(),
             game_display_name: "Game".to_string(),
             game_color_rgb: 0x33AAFF,
+            session_state: SessionDbState::Closed,
+            width: 1920,
+            height: 1080,
         });
     }
     // Seleção [2_500, 12_500) cobre 50% do seg1 + 100% do seg2 + 50% do seg3 = 20_000_000 bytes.
