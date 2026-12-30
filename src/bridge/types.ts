@@ -1,7 +1,10 @@
+export type SuggestedGameAction = "allow_and_record" | "block" | "ignore";
+
 export interface SuggestedGameInfo {
   exe_key: string;
   display_name: string;
-  window_title: string;
+  has_graphics_dll?: boolean;
+  has_audio_activity?: boolean;
 }
 
 export interface SnapshotDto {
@@ -188,6 +191,11 @@ export interface ExportClipResponseDto {
   requiresMultiRunConfirmation: boolean;
 }
 
+export interface ExportOutputFileDto {
+  path: string;
+  exists: boolean;
+}
+
 export interface ExportItemDto {
   exportId: string;
   requestKey: string;
@@ -198,18 +206,39 @@ export interface ExportItemDto {
   actualInMs: string | null;
   actualOutMs: string | null;
   mode: string;
+  strategy?: string;
   state: string;
   localPath: string;
   outputPaths: string[];
+  outputFiles?: ExportOutputFileDto[];
   localSizeBytes: string | null;
   errorCode: string | null;
+  uploadState?: string;
+  createdUtcMs?: string;
+  updatedUtcMs?: string;
+}
+
+export interface CancelExportDto {
+  exportId: string;
+  deletedPlanningRow: boolean;
+  tailSnapshotRemoved: boolean;
+}
+
+export type ShortcutActionName = "save_last" | "toggle_recording" | "open_ui";
+
+export interface ShortcutModifiersDto {
+  ctrl: boolean;
+  alt: boolean;
+  shift: boolean;
+  win: boolean;
 }
 
 export interface ShortcutBindingDto {
-  action: string;
-  modifiers: number;
-  virtual_key: number;
-  display: string;
+  id: number;
+  action: ShortcutActionName;
+  modifiers: ShortcutModifiersDto;
+  vk: number;
+  label: string;
 }
 
 export interface GameRecordDto {
@@ -219,41 +248,120 @@ export interface GameRecordDto {
   color_rgb: number;
 }
 
-export interface AppConfigSummary {
-  revision?: number;
+export interface CatalogGameRuleDto {
+  exe_key: string;
+  display_name: string;
+}
+
+export interface AudioMixConfigDto {
+  game_gain: number;
+  discord_gain: number;
+  mic_gain: number;
+  game_muted: boolean;
+  discord_muted: boolean;
+  mic_muted: boolean;
+  microphone_enabled: boolean;
+  [extraKey: string]: unknown;
+}
+
+export interface AppConfigDto {
+  revision: number;
+  buffer_root: string;
+  export_root: string;
+  max_width: number;
+  max_height: number;
+  fps: number;
+  video_bitrate_bps: number;
+  aac_bitrate_bps: number;
+  retention_secs: number;
+  max_buffer_bytes: number;
+  min_free_reserve_bytes: number;
+  pause_resource_release_ms: number;
+  stability_ms: number;
+  reconcile_interval_ms: number;
+  strict_mode: boolean;
+  auto_record_on_start: boolean;
+  pause_when_minimized: boolean;
+  pause_on_focus_loss: boolean;
+  allow_software_h264: boolean;
+  ultrawide_16_9_crop: boolean;
+  audio: AudioMixConfigDto;
+  allowlist: string[];
+  blocklist: string[];
+  known_catalog: CatalogGameRuleDto[];
+  [extraKey: string]: unknown;
+}
+
+export interface ConfigPatchDto {
   buffer_root?: string;
   export_root?: string;
-  retention_secs?: number;
-  max_buffer_bytes?: number;
-  min_free_reserve_bytes?: number;
   max_width?: number;
   max_height?: number;
   fps?: number;
   video_bitrate_bps?: number;
   aac_bitrate_bps?: number;
-  ultrawide_16_9_crop?: boolean;
-  allow_software_h264?: boolean;
+  retention_secs?: number;
+  max_buffer_bytes?: number;
+  min_free_reserve_bytes?: number;
+  pause_resource_release_ms?: number;
+  stability_ms?: number;
+  strict_mode?: boolean;
   auto_record_on_start?: boolean;
   pause_when_minimized?: boolean;
   pause_on_focus_loss?: boolean;
-  strict_mode?: boolean;
-  audio?: {
-    microphone_enabled?: boolean;
-    game_gain?: number;
-    discord_gain?: number;
-    mic_gain?: number;
-    game_muted?: boolean;
-    discord_muted?: boolean;
-    mic_muted?: boolean;
-  };
+  allow_software_h264?: boolean;
+  ultrawide_16_9_crop?: boolean;
+  audio?: AudioMixConfigDto;
+  allowlist?: string[];
+  blocklist?: string[];
+  known_catalog?: CatalogGameRuleDto[];
+}
+
+export interface AutostartStatusDto {
+  enabled: boolean;
+  registered_command: string | null;
+  current_exe_command: string | null;
+  path_matches_current_exe: boolean;
 }
 
 export interface ConfigStateDto {
-  config: AppConfigSummary;
+  config: AppConfigDto;
   shortcuts: ShortcutBindingDto[];
   games: GameRecordDto[];
   managedBytes: string;
   freeVolumeBytes: string;
+  autostart: AutostartStatusDto | null;
+}
+
+export interface ConfigUpdatedDto {
+  config: AppConfigDto;
+  storageGeneration: string;
+}
+
+export interface OpenWindowDto {
+  title: string;
+  exeName: string;
+  exePath: string;
+}
+
+export type VuBandName = "silence" | "green" | "yellow" | "red";
+
+export interface MicLevelDto {
+  testId: string;
+  dbfs: number | null;
+  peakHoldDbfs: number | null;
+  normalizedLevel: number;
+  normalizedPeakHold: number;
+  band: VuBandName;
+  clipping: boolean;
+  readout: string;
+  deviceName: string | null;
+  usingActiveCapture: boolean;
+  error: string | null;
+}
+
+export interface StartMicTestDto {
+  testId: string;
 }
 
 export interface CaptureChangedPayload {

@@ -10,6 +10,7 @@ export function App() {
   const [activeTab, setActiveTab] = useState<AppTab>("timeline");
   const {
     state,
+    refreshSnapshot,
     refreshExports,
     toggleRecording,
     triggerSaveLast30s,
@@ -50,10 +51,18 @@ export function App() {
           exportsList={state.recentExports}
           exportRoot={state.snapshot?.exportRoot ?? ""}
           onRefresh={() => void refreshExports()}
+          onNotify={notifyFeedback}
         />
       )}
 
-      {activeTab === "settings" && <SettingsTab />}
+      {activeTab === "settings" && (
+        <SettingsTab
+          snapshot={state.snapshot}
+          configChangedVersion={state.configChangedVersion}
+          onRefreshSnapshot={refreshSnapshot}
+          onNotify={notifyFeedback}
+        />
+      )}
     </div>
   );
 }

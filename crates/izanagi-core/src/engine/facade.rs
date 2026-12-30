@@ -319,6 +319,9 @@ pub struct EngineOptions {
     pub initial_free_volume_bytes: Option<u64>,
     /// Porta de pausa opcional para testes determinísticos de saturação de fila e shutdown.
     pub test_pause_gate: Option<Arc<(Mutex<bool>, Condvar)>>,
+    /// Habilita o loop nativo de detecção/captura Windows (WGC + WASAPI + MFT) na casca de produção.
+    /// Permanece `false` por padrão em testes unitários/simulados para manter determinismo total.
+    pub enable_native_capture: bool,
 }
 
 impl Default for EngineOptions {
@@ -334,6 +337,7 @@ impl Default for EngineOptions {
             shortcuts: ShortcutBinding::default_mvp_bindings(),
             initial_free_volume_bytes: None,
             test_pause_gate: None,
+            enable_native_capture: false,
         }
     }
 }
@@ -977,6 +981,13 @@ impl EventDispatcher {
         self.dropped.load(Ordering::Relaxed)
     }
 
+    #[cfg(windows)]
+    fn clone_sender(&self) -> Option<(SyncSender<CoreEvent>, Arc<AtomicU64>)> {
+        self.tx
+            .as_ref()
+            .map(|tx| (tx.clone(), Arc::clone(&self.dropped)))
+    }
+
     fn shutdown(&mut self) {
         self.tx.take();
         if let Some(h) = self.handle.take() {
@@ -1023,6 +1034,181 @@ struct EngineRuntimeState {
     events: EventDispatcher,
     snapshot_cache: Arc<RwLock<Snapshot>>,
     reader_binding: Arc<RwLock<MediaReaderBinding>>,
+    #[cfg(windows)]
+    native_shared: Option<Arc<NativeRuntimeShared>>,
+}
+
+#[cfg(windows)]
+struct NativeControls {
+    recording_active: bool,
+    config: AppConfig,
+    pending_saves: Vec<(u32, i64)>,
+    pending_confirmations: Vec<(String, String)>,
+}
+
+#[cfg(windows)]
+#[derive(Default)]
+struct NativeFeedback {
+    diagnostic: Option<String>,
+    active_game_name: Option<String>,
+    active_session_state: Option<String>,
+    pending_suggested_game: Option<SuggestedGameInfo>,
+    free_volume_bytes: Option<u64>,
+}
+
+#[cfg(windows)]
+struct NativeRuntimeShared {
+    shutdown_flag: Arc<AtomicBool>,
+    reader_binding: Arc<RwLock<MediaReaderBinding>>,
+    snapshot_cache: Arc<RwLock<Snapshot>>,
+    active_mic_telemetry: Arc<ActiveMicTelemetry>,
+    event_tx: Option<(SyncSender<CoreEvent>, Arc<AtomicU64>)>,
+    controls: Mutex<NativeControls>,
+    feedback: Mutex<NativeFeedback>,
+}
+
+#[cfg(windows)]
+impl NativeRuntimeShared {
+    fn try_emit(&self, event: CoreEvent) {
+        if let Some((tx, dropped)) = self.event_tx.as_ref() {
+            if tx.try_send(event).is_err() {
+                dropped.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+struct NativeRuntimeBridge(Arc<NativeRuntimeShared>);
+
+#[cfg(windows)]
+impl crate::engine::runtime::RuntimeControlBridge for NativeRuntimeBridge {
+    fn allow_exit_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.0.shutdown_flag)
+    }
+
+    fn storage_binding(&self) -> Option<(u64, PathBuf, ManagedBufferRoot)> {
+        let guard = self.0.reader_binding.read().ok()?;
+        Some((
+            guard.storage_generation,
+            guard.db_path.clone()?,
+            guard.managed_root.clone()?,
+        ))
+    }
+
+    fn controls(&self, revision: u64) -> (bool, Option<AppConfig>, Vec<(u32, i64)>) {
+        let Ok(mut guard) = self.0.controls.lock() else {
+            return (false, None, Vec::new());
+        };
+        let cfg = (guard.config.revision != revision).then(|| guard.config.clone());
+        let saves = std::mem::take(&mut guard.pending_saves);
+        (guard.recording_active, cfg, saves)
+    }
+
+    fn take_pending_game_confirmations(&self) -> Vec<(String, String)> {
+        self.0
+            .controls
+            .lock()
+            .map(|mut g| std::mem::take(&mut g.pending_confirmations))
+            .unwrap_or_default()
+    }
+
+    fn expire_idle_mic_test(&self) {}
+
+    fn purge_expired_plans(&self) -> Result<usize, Box<dyn std::error::Error>> {
+        Ok(0)
+    }
+
+    fn set_capture_diagnostic(&self, diagnostic: Option<String>) {
+        if let Ok(mut fb) = self.0.feedback.lock() {
+            fb.diagnostic = diagnostic.clone();
+        }
+        if let Ok(mut snap) = self.0.snapshot_cache.write() {
+            snap.capture_diagnostic = diagnostic.clone();
+        }
+        if let Some(message) = diagnostic {
+            self.0.try_emit(CoreEvent::Diagnostic { message });
+        }
+    }
+
+    fn capture_diagnostic(&self) -> Option<String> {
+        self.0
+            .feedback
+            .lock()
+            .ok()
+            .and_then(|fb| fb.diagnostic.clone())
+    }
+
+    fn set_active_session_info(&self, game_name: Option<String>, state: Option<String>) {
+        if let Ok(mut fb) = self.0.feedback.lock() {
+            fb.active_game_name = game_name.clone();
+            fb.active_session_state = state.clone();
+        }
+        let (recording_active, storage_generation) =
+            if let Ok(mut snap) = self.0.snapshot_cache.write() {
+                snap.active_game_name = game_name.clone();
+                snap.active_session_state = state.clone();
+                (snap.recording_active, snap.storage_generation)
+            } else {
+                (false, 0)
+            };
+        self.0.try_emit(CoreEvent::StatusChanged {
+            recording_active,
+            session_state: state,
+            active_game_name: game_name,
+            storage_generation,
+        });
+    }
+
+    fn set_detection_feedback(
+        &self,
+        _foreground_exe: Option<String>,
+        _detection_status: Option<String>,
+    ) {
+    }
+
+    fn set_pending_suggested_game(&self, suggestion: Option<SuggestedGameInfo>) {
+        if let Ok(mut fb) = self.0.feedback.lock() {
+            fb.pending_suggested_game = suggestion.clone();
+        }
+        let (recording_active, session_state, active_game_name, storage_generation) =
+            if let Ok(mut snap) = self.0.snapshot_cache.write() {
+                snap.pending_suggested_game = suggestion;
+                (
+                    snap.recording_active,
+                    snap.active_session_state.clone(),
+                    snap.active_game_name.clone(),
+                    snap.storage_generation,
+                )
+            } else {
+                (false, None, None, 0)
+            };
+        self.0.try_emit(CoreEvent::StatusChanged {
+            recording_active,
+            session_state,
+            active_game_name,
+            storage_generation,
+        });
+    }
+
+    fn set_free_volume_bytes(&self, bytes: u64) {
+        if let Ok(mut fb) = self.0.feedback.lock() {
+            fb.free_volume_bytes = Some(bytes);
+        }
+        if let Ok(mut snap) = self.0.snapshot_cache.write() {
+            snap.free_volume_bytes = bytes;
+        }
+    }
+
+    fn active_mic_telemetry(&self) -> Arc<ActiveMicTelemetry> {
+        Arc::clone(&self.0.active_mic_telemetry)
+    }
+
+    fn claim_export(&self) -> Result<Option<(i64, Arc<AtomicBool>)>, StoreError> {
+        Ok(None)
+    }
+
+    fn finish_export(&self) {}
 }
 
 impl EngineRuntimeState {
@@ -1065,7 +1251,7 @@ impl EngineRuntimeState {
                 )
             };
 
-        Snapshot {
+        let mut snapshot = Snapshot {
             protocol_version: PROTOCOL_VERSION,
             config_revision: self.config.revision,
             recording_active: self.recording_active,
@@ -1086,13 +1272,101 @@ impl EngineRuntimeState {
             storage_generation: self.storage_generation,
             buffer_root: self.config.buffer_root.clone(),
             export_root: self.config.export_root.clone(),
+        };
+
+        #[cfg(windows)]
+        if let Some(shared) = self.native_shared.as_ref() {
+            if let Ok(fb) = shared.feedback.lock() {
+                if fb.diagnostic.is_some() {
+                    snapshot.capture_diagnostic = fb.diagnostic.clone();
+                }
+                if fb.active_game_name.is_some() {
+                    snapshot.active_game_name = fb.active_game_name.clone();
+                }
+                if fb.active_session_state.is_some() {
+                    snapshot.active_session_state = fb.active_session_state.clone();
+                }
+                if fb.pending_suggested_game.is_some() {
+                    snapshot.pending_suggested_game = fb.pending_suggested_game.clone();
+                }
+                if let Some(free) = fb.free_volume_bytes {
+                    snapshot.free_volume_bytes = free;
+                }
+            }
         }
+
+        snapshot
     }
 
     fn sync_snapshot(&self) {
+        #[cfg(windows)]
+        if let Some(shared) = self.native_shared.as_ref() {
+            if let Ok(mut ctrl) = shared.controls.lock() {
+                ctrl.recording_active = self.recording_active;
+                if ctrl.config.revision != self.config.revision {
+                    ctrl.config = self.config.clone();
+                }
+            }
+        }
         let snap = self.build_snapshot();
         if let Ok(mut guard) = self.snapshot_cache.write() {
             *guard = snap;
+        }
+    }
+
+    #[cfg(windows)]
+    fn poll_native_queued_exports(&mut self) {
+        if self.native_shared.is_none() || self.running_export_id.is_some() {
+            return;
+        }
+        let Some(root) = self.managed_root.clone() else {
+            return;
+        };
+        let Some(idx) = self.index.as_mut() else {
+            return;
+        };
+        let Ok(Some(export_id)) = idx.next_queued_export_id() else {
+            return;
+        };
+        let split_explicit = idx
+            .get_export(export_id)
+            .ok()
+            .flatten()
+            .and_then(|e| e.plan_id)
+            .is_some_and(|p| p.starts_with("split-"));
+        let strategy = if split_explicit {
+            MultiRunStrategy::SplitByRunNo
+        } else {
+            MultiRunStrategy::CompactWithElst
+        };
+        let now_utc = self.clock.now_utc_ms();
+        self.running_export_id = Some(export_id);
+        self.events.try_emit(CoreEvent::ExportUpdated {
+            export_id,
+            state: "remuxing".to_string(),
+        });
+        let res = execute_queued_export_job(idx, &root, export_id, strategy, None, now_utc);
+        self.running_export_id = None;
+        match res {
+            Ok(_) => {
+                self.events.try_emit(CoreEvent::ExportUpdated {
+                    export_id,
+                    state: "local_ready".to_string(),
+                });
+            }
+            Err(err) => {
+                let _ = idx.transition_export_state(
+                    export_id,
+                    crate::store::index::ExportDbState::Failed,
+                    self.clock.now_utc_ms(),
+                    Some("remux_failed"),
+                );
+                crate::logging::log(format!("Exportação em fila {export_id} falhou: {err}"));
+                self.events.try_emit(CoreEvent::ExportUpdated {
+                    export_id,
+                    state: "failed".to_string(),
+                });
+            }
         }
     }
 
@@ -1181,6 +1455,18 @@ impl EngineRuntimeState {
                     self.config = next.clone();
                 }
                 self.pending_suggested_game = None;
+                #[cfg(windows)]
+                if let Some(shared) = self.native_shared.as_ref() {
+                    if let Ok(mut fb) = shared.feedback.lock() {
+                        fb.pending_suggested_game = None;
+                    }
+                    if action == SuggestedGameAction::AllowAndRecord {
+                        if let Ok(mut ctrl) = shared.controls.lock() {
+                            ctrl.pending_confirmations
+                                .push((exe_key.clone(), display_name.clone()));
+                        }
+                    }
+                }
                 self.events.try_emit(CoreEvent::ConfigUpdated {
                     revision: self.config.revision,
                     storage_generation: self.storage_generation,
@@ -1492,6 +1778,12 @@ impl EngineRuntimeState {
                     });
                 }
                 self.last_save_last_seconds = Some(seconds);
+                #[cfg(windows)]
+                if let Some(shared) = self.native_shared.as_ref() {
+                    if let Ok(mut ctrl) = shared.controls.lock() {
+                        ctrl.pending_saves.push((seconds, self.clock.now_qpc()));
+                    }
+                }
                 Ok(CommandReply::SaveLastAccepted { seconds, upload })
             }
             Command::ExecuteExport {
@@ -2437,6 +2729,8 @@ pub struct IzanagiEngine {
     shutdown_flag: Arc<AtomicBool>,
     test_pause_gate: Option<Arc<(Mutex<bool>, Condvar)>>,
     worker: Option<JoinHandle<ShutdownReport>>,
+    #[cfg(windows)]
+    capture_worker: Option<JoinHandle<()>>,
 }
 
 impl IzanagiEngine {
@@ -2534,6 +2828,59 @@ impl IzanagiEngine {
         let pause_gate = options.test_pause_gate.clone();
         let worker_pause_gate = options.test_pause_gate;
 
+        let active_mic_telemetry = Arc::new(ActiveMicTelemetry::new());
+
+        #[cfg(windows)]
+        let (native_shared, capture_worker) = if options.enable_native_capture {
+            if let (Some(db_ref), Some(root_ref)) = (db_path.as_ref(), managed_root.as_ref()) {
+                let shared = Arc::new(NativeRuntimeShared {
+                    shutdown_flag: Arc::clone(&shutdown_flag),
+                    reader_binding: Arc::clone(&reader_binding),
+                    snapshot_cache: Arc::clone(&snapshot_cache),
+                    active_mic_telemetry: Arc::clone(&active_mic_telemetry),
+                    event_tx: events.clone_sender(),
+                    controls: Mutex::new(NativeControls {
+                        recording_active: config.auto_record_on_start,
+                        config: config.clone(),
+                        pending_saves: Vec::new(),
+                        pending_confirmations: Vec::new(),
+                    }),
+                    feedback: Mutex::new(NativeFeedback::default()),
+                });
+                let capture_index = StoreIndex::open(db_ref)?;
+                let capture_root = root_ref.clone();
+                let capture_cfg = config.clone();
+                let caps = crate::capture::probe_capabilities();
+                let audio_mode = crate::audio::resolve_audio_capture_mode(&caps);
+                let bridge: Arc<dyn crate::engine::runtime::RuntimeControlBridge> =
+                    Arc::new(NativeRuntimeBridge(Arc::clone(&shared)));
+                let cw = thread::Builder::new()
+                    .name("izanagi-native-capture".to_string())
+                    .spawn(move || {
+                        let _foreground_hook = crate::engine::foreground::Hook::install();
+                        if let Err(err) = crate::engine::runtime::record(
+                            capture_index,
+                            capture_root,
+                            bridge,
+                            capture_cfg,
+                            audio_mode,
+                        ) {
+                            crate::logging::log(format!(
+                                "Loop nativo de captura encerrado com erro: {err}"
+                            ));
+                        }
+                    })
+                    .map_err(|e| CoreError::Internal {
+                        message: format!("falha ao iniciar thread de captura nativa: {e}"),
+                    })?;
+                (Some(shared), Some(cw))
+            } else {
+                (None, None)
+            }
+        } else {
+            (None, None)
+        };
+
         let mut runtime = EngineRuntimeState {
             retention: RetentionEngine::new(Arc::clone(&clock), Arc::clone(&volume_provider)),
             clock,
@@ -2558,6 +2905,8 @@ impl IzanagiEngine {
             events,
             snapshot_cache: Arc::clone(&snapshot_cache),
             reader_binding: Arc::clone(&reader_binding),
+            #[cfg(windows)]
+            native_shared,
         };
         runtime.sync_snapshot();
 
@@ -2565,6 +2914,8 @@ impl IzanagiEngine {
             .name("izanagi-core-engine".to_string())
             .spawn(move || {
                 let mut last_poll = Instant::now();
+                #[cfg(windows)]
+                let mut last_native_poll = Instant::now();
                 loop {
                     if worker_shutdown.load(Ordering::Acquire) {
                         break;
@@ -2601,6 +2952,14 @@ impl IzanagiEngine {
                                 runtime.sync_snapshot();
                                 last_poll = Instant::now();
                             }
+                            #[cfg(windows)]
+                            if runtime.native_shared.is_some()
+                                && last_native_poll.elapsed() >= Duration::from_millis(100)
+                            {
+                                runtime.poll_native_queued_exports();
+                                runtime.sync_snapshot();
+                                last_native_poll = Instant::now();
+                            }
                         }
                         Err(RecvTimeoutError::Disconnected) => break,
                     }
@@ -2611,7 +2970,6 @@ impl IzanagiEngine {
                 message: format!("falha ao iniciar thread do motor: {e}"),
             })?;
 
-        let active_mic_telemetry = Arc::new(ActiveMicTelemetry::new());
         let handle = CoreHandle {
             cmd_tx,
             shutdown_flag: Arc::clone(&shutdown_flag),
@@ -2627,6 +2985,8 @@ impl IzanagiEngine {
             shutdown_flag,
             test_pause_gate: pause_gate,
             worker: Some(worker),
+            #[cfg(windows)]
+            capture_worker,
         })
     }
 
@@ -2637,6 +2997,10 @@ impl IzanagiEngine {
     /// Encerra o motor por sinalização fora de banda (nunca bloqueia nem sofre deadlock sob fila cheia).
     pub fn shutdown(mut self) -> Result<ShutdownReport, CoreError> {
         self.signal_shutdown();
+        #[cfg(windows)]
+        if let Some(cw) = self.capture_worker.take() {
+            let _ = cw.join();
+        }
         match self.worker.take() {
             Some(handle) => handle.join().map_err(|_| CoreError::Internal {
                 message: "thread principal do motor encerrou em pânico".to_string(),
@@ -2666,6 +3030,10 @@ impl IzanagiEngine {
 impl Drop for IzanagiEngine {
     fn drop(&mut self) {
         self.signal_shutdown();
+        #[cfg(windows)]
+        if let Some(cw) = self.capture_worker.take() {
+            let _ = cw.join();
+        }
         if let Some(handle) = self.worker.take() {
             let _ = handle.join();
         }

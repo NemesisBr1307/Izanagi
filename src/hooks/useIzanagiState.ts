@@ -31,6 +31,7 @@ export interface CoreSyncState {
   needsReconcile: boolean;
   reconcileVersion: number;
   storageGenerationVersion: number;
+  configChangedVersion: number;
   lastSealedSegment: SegmentSealedPayload | null;
   recentExports: ExportItemDto[];
   exportNoticeById: Record<string, string>;
@@ -65,6 +66,7 @@ export function createInitialCoreSyncState(runtimeAvailable: boolean): CoreSyncS
     needsReconcile: false,
     reconcileVersion: 0,
     storageGenerationVersion: 0,
+    configChangedVersion: 0,
     lastSealedSegment: null,
     recentExports: [],
     exportNoticeById: {},
@@ -93,6 +95,7 @@ export function applyCoreEventToState(
 
   let nextSnapshot = state.snapshot;
   let storageGenerationVersion = state.storageGenerationVersion;
+  let configChangedVersion = state.configChangedVersion;
   let needsReconcile = state.needsReconcile || hasSeqGap;
   let lastSealedSegment = state.lastSealedSegment;
   let exportNoticeById = state.exportNoticeById;
@@ -203,6 +206,7 @@ export function applyCoreEventToState(
     }
 
     case "config-changed": {
+      configChangedVersion += 1;
       if (nextSnapshot) {
         const genChanged =
           event.payload.storageGeneration !== nextSnapshot.storageGeneration;
@@ -239,6 +243,7 @@ export function applyCoreEventToState(
     lastAppliedSeq: evSeq,
     needsReconcile,
     storageGenerationVersion,
+    configChangedVersion,
     lastSealedSegment,
     exportNoticeById,
     feedback,

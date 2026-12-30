@@ -13,7 +13,7 @@ use izanagi_core::{
     Command, CommandReply, CoreError, EngineOptions, IzanagiEngine, NoopEventSink,
     COMMAND_QUEUE_CAPACITY,
 };
-use izanagi_tauri_lib::lifecycle::{
+use izanagi_app_lib::lifecycle::{
     parse_pre_tauri_args, run_shutdown_with_watchdog, should_open_main_from_second_instance,
     CloseDecision, CreationCompleteDecision, DestroyedDecision, ExitDecision, MainWindowState,
     MainWindowStateMachine, NativeCloseDecision, OpenDecision, PreTauriCliAction,
@@ -148,11 +148,11 @@ fn pre_tauri_cli_and_single_instance_tray_rules() {
 
     // Segunda instância com `--tray` não abre `main`; execução normal abre/foca `main`.
     assert!(!should_open_main_from_second_instance(&[
-        "izanagi-tauri.exe".to_string(),
+        "izanagi.exe".to_string(),
         "--tray".to_string(),
     ]));
     assert!(should_open_main_from_second_instance(&[
-        "izanagi-tauri.exe".to_string(),
+        "izanagi.exe".to_string(),
     ]));
 }
 
@@ -446,3 +446,110 @@ fn queue_saturation_reconciliation_and_window_close_preserves_confirmed_exports(
     assert_eq!(report.released_plans, 0);
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn reveal_export_validates_real_disk_presence_for_single_and_multipart_without_inventing_paths() {
+    use izanagi_app_lib::commands::resolve_reveal_export_target;
+    use izanagi_core::store::index::{ExportOutcomeRecord, ExportRecord};
+
+    let tmp = unique_dir("reveal-export");
+    let part1 = tmp.join("clipe_part01.mp4");
+    let part2 = tmp.join("clipe_part02.mp4");
+    fs::write(&part1, b"mp4-part-1").unwrap();
+    fs::write(&part2, b"mp4-part-2").unwrap();
+
+    let make_outcome = |state: ExportDbState, output_paths: Vec<String>| ExportOutcomeRecord {
+        export: ExportRecord {
+            export_id: 7,
+            request_key: "reveal-7".to_string(),
+            session_id: Some(1),
+            game_name: "RevealGame".to_string(),
+            in_ms: 0,
+            out_ms: 10_000,
+            mode: "mixed".to_string(),
+            local_path: part1.to_string_lossy().into_owned(),
+            state,
+            plan_id: Some("split-7".to_string()),
+            expires_utc_ms: None,
+            tail_snapshot_path: None,
+        },
+        actual_in_ms: Some(0),
+        actual_out_ms: Some(10_000),
+        local_size_bytes: Some(20),
+        local_checksum: Some("0".repeat(64)),
+        error_code: None,
+        output_paths,
+        upload_state: "off".to_string(),
+        created_utc_ms: 1_700_000_000_000,
+        updated_utc_ms: 1_700_000_001_000,
+    };
+
+    let paths = vec![
+        part1.to_string_lossy().into_owned(),
+        part2.to_string_lossy().into_owned(),
+    ];
+    let ready = make_outcome(ExportDbState::LocalReady, paths.clone());
+
+    // Parte 0 e Parte 1 existem no disco.
+    assert_eq!(resolve_reveal_export_target(&ready, None).unwrap(), part1);
+    assert_eq!(resolve_reveal_export_target(&ready, Some(1)).unwrap(), part2);
+
+    // Índice fora do intervalo retorna erro claro.
+    assert!(resolve_reveal_export_target(&ready, Some(2)).is_err());
+
+    // Estado não `local_ready` é recusado.
+    let queued = make_outcome(ExportDbState::Queued, paths.clone());
+    assert!(resolve_reveal_export_target(&queued, Some(0)).is_err());
+
+    // Se a parte 2 for removida externamente do disco, falha sem inventar caminho nem cair para parte 1.
+    fs::remove_file(&part2).unwrap();
+    let missing_err = resolve_reveal_export_target(&ready, Some(1)).unwrap_err();
+    assert!(
+        missing_err.contains("removido") || missing_err.contains("existe"),
+        "mensagem inesperada: {missing_err}"
+    );
+
+    // Sem `output_paths` persistido, falha mesmo se `local_path` existir em disco (nunca inventa caminho).
+    let no_paths = make_outcome(ExportDbState::LocalReady, Vec::new());
+    assert!(resolve_reveal_export_target(&no_paths, None).is_err());
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn mic_test_controller_enforces_single_session_idempotent_stop_and_generation_cleanup() {
+    use izanagi_app_lib::commands::MicTestController;
+
+    let ctrl = MicTestController::new();
+    assert!(!ctrl.is_active());
+    assert_eq!(ctrl.active_generation(), None);
+
+    // Inicia sessão 1 na geração 1.
+    let (id1, flag1) = ctrl.start_new(1);
+    assert!(ctrl.is_active());
+    assert_eq!(ctrl.active_generation(), Some(1));
+    assert!(!flag1.load(Ordering::Acquire));
+
+    // Iniciar sessão 2 cancela imediatamente a sessão 1.
+    let (id2, flag2) = ctrl.start_new(1);
+    assert_ne!(id1, id2);
+    assert!(flag1.load(Ordering::Acquire));
+    assert!(!flag2.load(Ordering::Acquire));
+
+    // Parar com ID obsoleto NÃO derruba a sessão atual.
+    assert!(!ctrl.stop(Some(id1)));
+    assert!(ctrl.is_active());
+
+    // Destruição da janela de outra geração não derruba a geração 1; geração 1 derruba e sinaliza stop_flag.
+    ctrl.stop_for_generation(99);
+    assert!(ctrl.is_active());
+    ctrl.stop_for_generation(1);
+    assert!(!ctrl.is_active());
+    assert!(flag2.load(Ordering::Acquire));
+
+    // Stop idempotente quando já parado retorna false sem pânico.
+    assert!(!ctrl.stop(None));
+    ctrl.stop_all();
+    assert!(!ctrl.is_active());
+}
+

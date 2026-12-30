@@ -11,8 +11,8 @@ use izanagi_core::store::index::{
 };
 use izanagi_core::store::{FakeVolumeSpaceProvider, ManagedBufferRoot};
 use izanagi_core::{Command, CommandReply, EngineOptions, IzanagiEngine, NoopEventSink};
-use izanagi_tauri_lib::commands::build_playback_manifest;
-use izanagi_tauri_lib::media::{
+use izanagi_app_lib::commands::build_playback_manifest;
+use izanagi_app_lib::media::{
     MediaHttpRequest, MediaReadPool, DEV_WEBVIEW_ORIGIN, PROD_WEBVIEW_ORIGIN,
 };
 use sha2::{Digest, Sha256};

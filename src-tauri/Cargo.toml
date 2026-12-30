@@ -1,16 +1,17 @@
 [package]
-name = "izanagi-tauri"
+name = "izanagi"
 version = "0.1.0"
 edition = "2021"
 license = "GPL-3.0-only"
-description = "Casca Tauri v2 fina do Izanagi para Windows 10/11"
+description = "Gravador e clipador nativo de jogos para Windows 10/11 (Tauri v2 + React)"
+readme = "../README.md"
 
 [lib]
-name = "izanagi_tauri_lib"
+name = "izanagi_app_lib"
 path = "src/lib.rs"
 
 [[bin]]
-name = "izanagi-tauri"
+name = "izanagi"
 path = "src/main.rs"
 
 [features]

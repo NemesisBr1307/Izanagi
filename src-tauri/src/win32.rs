@@ -488,9 +488,7 @@ pub fn enumerate_open_windows() -> Vec<OpenWindowDto> {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| exe_basename(&norm).to_string());
-        if exe_name.eq_ignore_ascii_case("izanagi.exe")
-            || exe_name.eq_ignore_ascii_case("izanagi-tauri.exe")
-        {
+        if exe_name.eq_ignore_ascii_case("izanagi.exe") {
             return true.into();
         }
 

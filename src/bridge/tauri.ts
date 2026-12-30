@@ -1,23 +1,32 @@
-import { invoke, isTauri } from "@tauri-apps/api/core";
+import { Channel, invoke, isTauri } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type {
+  AutostartStatusDto,
+  CancelExportDto,
   CaptureChangedPayload,
   ConfigChangedPayload,
+  ConfigPatchDto,
   ConfigStateDto,
+  ConfigUpdatedDto,
   DiagnosticPayload,
   ExportClipRequest,
   ExportClipResponseDto,
   ExportItemDto,
   ExportUpdatedPayload,
   ListThumbnailsRequest,
+  MicLevelDto,
+  OpenWindowDto,
   PlaybackManifestDto,
   PlaybackManifestRequest,
   QueryTimelineRequest,
   RecordingStateDto,
   SaveLastDto,
   SegmentSealedPayload,
+  ShortcutBindingDto,
   SnapshotDto,
+  StartMicTestDto,
   StorageChangedPayload,
+  SuggestedGameAction,
   ThumbnailsPageDto,
   TimelinePageDto,
 } from "./types";
@@ -52,6 +61,18 @@ export async function saveLast(seconds: number, upload = false): Promise<SaveLas
   return invoke<SaveLastDto>("save_last", { seconds, upload });
 }
 
+export async function resolveSuggestedGame(
+  exeKey: string,
+  displayName: string,
+  action: SuggestedGameAction
+): Promise<SnapshotDto> {
+  return invoke<SnapshotDto>("resolve_suggested_game", {
+    exeKey,
+    displayName,
+    action,
+  });
+}
+
 export async function queryTimeline(query: QueryTimelineRequest): Promise<TimelinePageDto> {
   return invoke<TimelinePageDto>("query_timeline", { query });
 }
@@ -70,16 +91,90 @@ export async function exportClip(request: ExportClipRequest): Promise<ExportClip
   return invoke<ExportClipResponseDto>("export_clip", { request });
 }
 
-export async function listExports(limit = 30): Promise<ExportItemDto[]> {
+export async function listExports(limit = 50): Promise<ExportItemDto[]> {
   return invoke<ExportItemDto[]>("list_exports", { limit });
 }
 
-export async function cancelExport(exportId: string): Promise<{ exportId: string }> {
-  return invoke<{ exportId: string }>("cancel_export", { exportId });
+export async function cancelExport(exportId: string): Promise<CancelExportDto> {
+  return invoke<CancelExportDto>("cancel_export", { exportId });
+}
+
+export async function revealExport(exportId: string, partIndex?: number): Promise<void> {
+  return invoke<void>("reveal_export", {
+    exportId,
+    partIndex: partIndex ?? null,
+  });
 }
 
 export async function getConfig(): Promise<ConfigStateDto> {
   return invoke<ConfigStateDto>("get_config");
+}
+
+export async function setConfig(
+  expectedRevision: string,
+  patch: ConfigPatchDto
+): Promise<ConfigUpdatedDto> {
+  return invoke<ConfigUpdatedDto>("set_config", { expectedRevision, patch });
+}
+
+export async function chooseFolder(options?: {
+  target?: "buffer_root" | "export_root";
+  title?: string;
+  initialDir?: string;
+}): Promise<string | null> {
+  return invoke<string | null>("choose_folder", {
+    target: options?.target ?? null,
+    title: options?.title ?? null,
+    initialDir: options?.initialDir ?? null,
+  });
+}
+
+export async function chooseGame(options?: {
+  title?: string;
+  initialDir?: string;
+}): Promise<string[]> {
+  return invoke<string[]>("choose_game", {
+    title: options?.title ?? null,
+    initialDir: options?.initialDir ?? null,
+  });
+}
+
+export async function listWindows(): Promise<OpenWindowDto[]> {
+  return invoke<OpenWindowDto[]>("list_windows");
+}
+
+export async function setShortcuts(bindings: ShortcutBindingDto[]): Promise<ShortcutBindingDto[]> {
+  return invoke<ShortcutBindingDto[]>("set_shortcuts", { bindings });
+}
+
+export async function setAutostart(enabled: boolean): Promise<AutostartStatusDto> {
+  return invoke<AutostartStatusDto>("set_autostart", { enabled });
+}
+
+/**
+ * Cria o canal `tauri::ipc::Channel<MicLevelDto>` EXCLUSIVAMENTE sob demanda quando o usuário
+ * inicia o teste de microfone (Spec §6.5).
+ */
+export async function startMicTest(options: {
+  draftGain: number;
+  draftMuted: boolean;
+  onLevel: (level: MicLevelDto) => void;
+}): Promise<StartMicTestDto> {
+  const channel = new Channel<MicLevelDto>();
+  channel.onmessage = (msg) => {
+    options.onLevel(msg);
+  };
+  return invoke<StartMicTestDto>("start_mic_test", {
+    draftGain: options.draftGain,
+    draftMuted: options.draftMuted,
+    onLevel: channel,
+  });
+}
+
+export async function stopMicTest(testId?: string | null): Promise<boolean> {
+  return invoke<boolean>("stop_mic_test", {
+    testId: testId ?? null,
+  });
 }
 
 export async function sendToTray(): Promise<void> {

@@ -99,6 +99,7 @@ pub fn run_app(start_in_tray: bool) -> Result<(), String> {
     let mut engine_opts = EngineOptions::default();
     engine_opts.home_dir = Some(home.clone());
     engine_opts.config_path = Some(home.join("config.json"));
+    engine_opts.enable_native_capture = true;
 
     let engine = IzanagiEngine::start(engine_opts, Arc::clone(&event_sink) as Arc<dyn izanagi_core::EventSink>)
         .map_err(|e| format!("falha ao iniciar IzanagiEngine: {e}"))?;
@@ -191,7 +192,9 @@ pub fn run_app(start_in_tray: bool) -> Result<(), String> {
 
             // Atalhos globais Win32 (RegisterHotKey) em thread dedicada.
             let initial_bindings = ShortcutBinding::default_mvp_bindings();
-            install_global_shortcuts(&app_handle, &state, initial_bindings);
+            if let Err(err) = install_global_shortcuts(&app_handle, &state, initial_bindings) {
+                izanagi_core::logging::log(format!("Aviso ao registrar atalhos globais iniciais: {err}"));
+            }
 
             // Abre `main` somente quando não iniciado com `--tray`.
             if !start_in_tray {

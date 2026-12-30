@@ -117,6 +117,17 @@ impl MicTestController {
     pub fn stop_all(&self) {
         let _ = self.stop(None);
     }
+
+    pub fn is_active(&self) -> bool {
+        self.active.lock().map(|g| g.is_some()).unwrap_or(false)
+    }
+
+    pub fn active_generation(&self) -> Option<u64> {
+        self.active
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|a| a.generation))
+    }
 }
 
 /// Estado gerenciado pelo Tauri durante todo o ciclo residente do processo.
@@ -997,6 +1008,13 @@ pub struct ExportClipResponseDto {
     pub requires_multi_run_confirmation: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportOutputFileDto {
+    pub path: String,
+    pub exists: bool,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExportItemDto {
@@ -1009,16 +1027,39 @@ pub struct ExportItemDto {
     pub actual_in_ms: Option<String>,
     pub actual_out_ms: Option<String>,
     pub mode: String,
+    pub strategy: String,
     pub state: String,
     pub local_path: String,
     pub output_paths: Vec<String>,
+    pub output_files: Vec<ExportOutputFileDto>,
     pub local_size_bytes: Option<String>,
     pub error_code: Option<String>,
+    pub upload_state: String,
+    pub created_utc_ms: String,
+    pub updated_utc_ms: String,
 }
 
 impl From<ExportOutcomeRecord> for ExportItemDto {
     fn from(r: ExportOutcomeRecord) -> Self {
         let output_paths = r.resolved_output_paths();
+        let output_files = output_paths
+            .iter()
+            .map(|p| ExportOutputFileDto {
+                path: p.clone(),
+                exists: std::path::Path::new(p).is_file(),
+            })
+            .collect();
+        let is_split = r
+            .export
+            .plan_id
+            .as_deref()
+            .is_some_and(|p| p.starts_with("split-"))
+            || output_paths.len() > 1;
+        let strategy = if is_split {
+            "split_by_run_no".to_string()
+        } else {
+            "compact".to_string()
+        };
         Self {
             export_id: r.export.export_id.to_string(),
             request_key: r.export.request_key,
@@ -1029,13 +1070,55 @@ impl From<ExportOutcomeRecord> for ExportItemDto {
             actual_in_ms: r.actual_in_ms.map(|v| v.to_string()),
             actual_out_ms: r.actual_out_ms.map(|v| v.to_string()),
             mode: r.export.mode,
+            strategy,
             state: r.export.state.as_str().to_string(),
             local_path: r.export.local_path,
             output_paths,
+            output_files,
             local_size_bytes: r.local_size_bytes.map(|v| v.to_string()),
             error_code: r.error_code,
+            upload_state: r.upload_state,
+            created_utc_ms: r.created_utc_ms.to_string(),
+            updated_utc_ms: r.updated_utc_ms.to_string(),
         }
     }
+}
+
+/// Resolve e valida a existência real em disco do arquivo alvo de `reveal_export`
+/// para um `ExportOutcomeRecord` e índice de parte opcional (Spec §3.2 e §6.4).
+pub fn resolve_reveal_export_target(
+    outcome: &ExportOutcomeRecord,
+    part_index: Option<usize>,
+) -> Result<PathBuf, String> {
+    if outcome.export.state != ExportDbState::LocalReady {
+        return Err("exportação ainda não possui arquivo local pronto".to_string());
+    }
+    let resolved = outcome.resolved_output_paths();
+    if resolved.is_empty() {
+        return Err("nenhum arquivo de saída registrado para esta exportação".to_string());
+    }
+    if let Some(idx) = part_index {
+        let Some(raw) = resolved.get(idx) else {
+            return Err(format!(
+                "parte #{idx} fora do intervalo ({} arquivo(s) registrado(s))",
+                resolved.len()
+            ));
+        };
+        let path = PathBuf::from(raw);
+        if !path.is_file() {
+            return Err(format!(
+                "o arquivo da parte {} foi removido ou movido externamente do disco",
+                idx + 1
+            ));
+        }
+        return Ok(path);
+    }
+
+    resolved
+        .into_iter()
+        .map(PathBuf::from)
+        .find(|p| p.is_file())
+        .ok_or_else(|| "arquivo exportado não foi encontrado em disco (removido externamente)".to_string())
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1054,6 +1137,7 @@ pub struct ConfigStateDto {
     pub games: Vec<GameRecord>,
     pub managed_bytes: String,
     pub free_volume_bytes: String,
+    pub autostart: Option<AutostartStatus>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1193,6 +1277,13 @@ pub fn resolve_suggested_game(
             snap,
             state.event_sink.current_seq(),
         )),
+        CommandReply::ConfigUpdated { .. } => {
+            let snap = state.handle.snapshot().map_err(|e| e.to_string())?;
+            Ok(SnapshotDto::from_snapshot_with_seq(
+                snap,
+                state.event_sink.current_seq(),
+            ))
+        }
         _ => Err("resposta inesperada do núcleo em resolve_suggested_game".to_string()),
     }
 }
@@ -1457,6 +1548,7 @@ pub async fn reveal_export(
     window: WebviewWindow,
     state: State<'_, AppState>,
     export_id: String,
+    part_index: Option<usize>,
 ) -> Result<(), String> {
     let _ = ensure_main_caller(&window, &state)?;
     let id = parse_i64_str(&export_id, "exportId")?;
@@ -1467,15 +1559,7 @@ pub async fn reveal_export(
             .get_export_outcome(id)
             .map_err(|e| e.to_string())?
             .ok_or_else(|| "exportação não encontrada".to_string())?;
-        if outcome.export.state != ExportDbState::LocalReady {
-            return Err("exportação ainda não possui arquivo local pronto".to_string());
-        }
-        let target_path = outcome
-            .resolved_output_paths()
-            .into_iter()
-            .map(PathBuf::from)
-            .find(|p| p.exists())
-            .ok_or_else(|| "arquivo exportado não foi encontrado em disco".to_string())?;
+        let target_path = resolve_reveal_export_target(&outcome, part_index)?;
         reveal_file_in_explorer(&target_path)
     })
     .await
@@ -1488,6 +1572,8 @@ pub fn get_config(
     state: State<'_, AppState>,
 ) -> Result<ConfigStateDto, String> {
     let _ = ensure_main_caller(&window, &state)?;
+    let current_exe = std::env::current_exe().ok();
+    let autostart = izanagi_core::query_autostart_status(current_exe.as_deref()).ok();
     match state
         .handle
         .call(Command::GetConfig, CORE_CALL_TIMEOUT)
@@ -1505,6 +1591,7 @@ pub fn get_config(
             games,
             managed_bytes: managed_bytes.to_string(),
             free_volume_bytes: free_volume_bytes.to_string(),
+            autostart,
         }),
         _ => Err("resposta inesperada do núcleo em get_config".to_string()),
     }
@@ -1643,44 +1730,70 @@ pub async fn list_windows(
 }
 
 /// Reinicia o `GlobalShortcutManager` e a thread de despacho com a lista validada de atalhos.
+/// Retorna eventuais conflitos/falhas de registro no Windows para permitir rollback atômico.
 pub fn install_global_shortcuts(
     app: &tauri::AppHandle,
     state: &AppState,
     bindings: Vec<ShortcutBinding>,
-) {
+) -> Result<(), String> {
     // Derruba o gerenciador anterior antes de registrar novos atalhos globais no Windows.
     if let Ok(mut guard) = state.shortcuts_manager.lock() {
         guard.take();
     }
 
-    if let Ok(mgr) = GlobalShortcutManager::start(bindings) {
-        let rx = mgr.events().clone();
-        if let Ok(mut guard) = state.shortcuts_manager.lock() {
-            *guard = Some(mgr);
-        }
-        let app_for_keys = app.clone();
-        let handle_for_keys = state.handle.clone();
-        let _ = std::thread::Builder::new()
-            .name("izanagi-hotkey-dispatch".to_string())
-            .spawn(move || {
-                while let Ok(ev) = rx.recv() {
-                    match ev.action {
-                        izanagi_core::ShortcutAction::OpenUi => {
-                            let st = app_for_keys.state::<AppState>();
-                            open_or_focus_main(&app_for_keys, &st);
-                        }
-                        izanagi_core::ShortcutAction::ToggleRecording => {
-                            let _ = handle_for_keys.submit(Command::ToggleRecording);
-                        }
-                        izanagi_core::ShortcutAction::SaveLast => {
-                            let _ = handle_for_keys.submit(Command::SaveLast {
-                                seconds: crate::lifecycle::DEFAULT_SAVE_LAST_SECONDS,
-                                upload: false,
-                            });
-                        }
+    match GlobalShortcutManager::start(bindings) {
+        Ok(mgr) => {
+            let mut conflicts = Vec::new();
+            for outcome in mgr.registration_report() {
+                match outcome {
+                    izanagi_core::ShortcutRegistrationOutcome::Registered { .. } => {}
+                    izanagi_core::ShortcutRegistrationOutcome::Conflict { binding, reason } => {
+                        conflicts.push(format!("{} ({})", binding.label, reason));
+                    }
+                    izanagi_core::ShortcutRegistrationOutcome::Failed { binding, reason } => {
+                        conflicts.push(format!("{} ({})", binding.label, reason));
                     }
                 }
-            });
+            }
+            if !conflicts.is_empty() {
+                drop(mgr);
+                return Err(format!(
+                    "Conflito ao registrar atalhos globais: {}",
+                    conflicts.join("; ")
+                ));
+            }
+
+            let rx = mgr.events().clone();
+            if let Ok(mut guard) = state.shortcuts_manager.lock() {
+                *guard = Some(mgr);
+            }
+            let app_for_keys = app.clone();
+            let handle_for_keys = state.handle.clone();
+            let _ = std::thread::Builder::new()
+                .name("izanagi-hotkey-dispatch".to_string())
+                .spawn(move || {
+                    while let Ok(ev) = rx.recv() {
+                        match ev.action {
+                            izanagi_core::ShortcutAction::OpenUi => {
+                                let st = app_for_keys.state::<AppState>();
+                                open_or_focus_main(&app_for_keys, &st);
+                            }
+                            izanagi_core::ShortcutAction::ToggleRecording => {
+                                let _ = handle_for_keys.submit(Command::ToggleRecording);
+                            }
+                            izanagi_core::ShortcutAction::SaveLast => {
+                                let _ = handle_for_keys.submit(Command::SaveLast {
+                                    seconds: crate::lifecycle::DEFAULT_SAVE_LAST_SECONDS,
+                                    upload: false,
+                                });
+                            }
+                        }
+                    }
+                });
+            Ok(())
+        }
+        Err(izanagi_core::ShortcutError::UnsupportedPlatform) => Ok(()),
+        Err(err) => Err(err.to_string()),
     }
 }
 
@@ -1692,6 +1805,17 @@ pub fn set_shortcuts(
     bindings: Vec<ShortcutBinding>,
 ) -> Result<Vec<ShortcutBinding>, String> {
     let _ = ensure_main_caller(&window, &state)?;
+
+    // Guarda bindings anteriores para restauração imediata caso o Windows reporte conflito.
+    let previous_bindings = match state
+        .handle
+        .call(Command::GetConfig, CORE_CALL_TIMEOUT)
+        .map_err(|e| e.to_string())?
+    {
+        CommandReply::Config { shortcuts, .. } => shortcuts,
+        _ => Vec::new(),
+    };
+
     let updated = match state
         .handle
         .call(Command::UpdateShortcuts { bindings }, CORE_CALL_TIMEOUT)
@@ -1701,7 +1825,18 @@ pub fn set_shortcuts(
         _ => return Err("resposta inesperada do núcleo em set_shortcuts".to_string()),
     };
 
-    install_global_shortcuts(&app, &state, updated.clone());
+    if let Err(err) = install_global_shortcuts(&app, &state, updated.clone()) {
+        if !previous_bindings.is_empty() {
+            let _ = state.handle.call(
+                Command::UpdateShortcuts {
+                    bindings: previous_bindings.clone(),
+                },
+                CORE_CALL_TIMEOUT,
+            );
+            let _ = install_global_shortcuts(&app, &state, previous_bindings);
+        }
+        return Err(err);
+    }
 
     Ok(updated)
 }

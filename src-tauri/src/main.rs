@@ -3,8 +3,8 @@
     windows_subsystem = "windows"
 )]
 
-use izanagi_tauri_lib::lifecycle::{parse_pre_tauri_args, PreTauriCliAction};
-use izanagi_tauri_lib::win32::attach_parent_console_if_needed;
+use izanagi_app_lib::lifecycle::{parse_pre_tauri_args, PreTauriCliAction};
+use izanagi_app_lib::win32::attach_parent_console_if_needed;
 use std::io::Write;
 use std::process::ExitCode;
 
@@ -52,7 +52,7 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         PreTauriCliAction::RunApp { start_in_tray } => {
-            match izanagi_tauri_lib::run_app(start_in_tray) {
+            match izanagi_app_lib::run_app(start_in_tray) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(err) => {
                     izanagi_core::logging::log(format!("Encerramento com erro: {err}"));

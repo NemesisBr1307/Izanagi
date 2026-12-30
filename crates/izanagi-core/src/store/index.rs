@@ -339,7 +339,7 @@ pub struct ExportRecord {
     pub tail_snapshot_path: Option<String>,
 }
 
-/// Detalhes completos do resultado/metadados de um job de exportação (B8).
+/// Detalhes completos do resultado/metadados de um job de exportação (B8 / Lote 4).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExportOutcomeRecord {
     pub export: ExportRecord,
@@ -351,6 +351,17 @@ pub struct ExportOutcomeRecord {
     /// Caminhos reais gravados em disco (1 arquivo ou `_part01`/`_part02` quando dividido).
     #[serde(default)]
     pub output_paths: Vec<String>,
+    /// Estado remoto separado do resultado local (`off`, `pending`, `uploading`, etc.).
+    #[serde(default = "default_upload_state_off")]
+    pub upload_state: String,
+    #[serde(default)]
+    pub created_utc_ms: i64,
+    #[serde(default)]
+    pub updated_utc_ms: i64,
+}
+
+fn default_upload_state_off() -> String {
+    "off".to_string()
 }
 
 impl ExportOutcomeRecord {
@@ -1332,6 +1343,71 @@ impl StoreIndex {
         Ok(())
     }
 
+    /// Finaliza um job em `local_ready` e persiste `output_paths_json` atomicamente na mesma
+    /// transação `BEGIN IMMEDIATE`, sem jamais engolir erro de persistência (Spec §6.4).
+    pub fn mark_export_local_ready_with_paths(
+        &mut self,
+        export_id: i64,
+        actual_in_ms: u64,
+        actual_out_ms: u64,
+        local_size_bytes: u64,
+        local_checksum: &str,
+        output_paths: &[String],
+        now_utc_ms: i64,
+    ) -> Result<(), StoreError> {
+        if output_paths.is_empty() || output_paths.iter().any(|p| p.trim().is_empty()) {
+            return Err(StoreError::InvalidState(
+                "output_paths não pode ser vazio ao finalizar exportação".to_string(),
+            ));
+        }
+        let json = serde_json::to_string(output_paths)
+            .map_err(|e| StoreError::InvalidState(format!("serialização output_paths: {e}")))?;
+
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let current_str: String = tx
+            .query_row(
+                "SELECT state FROM exports WHERE export_id = ?1",
+                params![export_id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .ok_or_else(|| StoreError::NotFound(format!("export {export_id}")))?;
+        let current = ExportDbState::from_str(&current_str)?;
+        if current.is_terminal() {
+            return Err(StoreError::InvalidState(format!(
+                "proibido finalizar job já terminal ({current_str})"
+            )));
+        }
+
+        let updated = tx.execute(
+            "UPDATE exports
+             SET state = 'local_ready',
+                 actual_in_ms = ?1,
+                 actual_out_ms = ?2,
+                 local_size_bytes = ?3,
+                 local_checksum = ?4,
+                 output_paths_json = ?5,
+                 updated_utc_ms = ?6
+             WHERE export_id = ?7",
+            params![
+                actual_in_ms as i64,
+                actual_out_ms as i64,
+                local_size_bytes as i64,
+                local_checksum,
+                json,
+                now_utc_ms,
+                export_id,
+            ],
+        )?;
+        if updated == 0 {
+            return Err(StoreError::NotFound(format!("export {export_id}")));
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Registra os caminhos reais gravados em disco para a exportação (1 arquivo ou partes `_part01`/`_part02`).
     pub fn set_export_output_paths(
         &mut self,
@@ -1493,8 +1569,12 @@ impl StoreIndex {
             Option<String>,
             Option<String>,
             Option<String>,
+            String,
+            i64,
+            i64,
         ) = self.conn.query_row(
-            "SELECT actual_in_ms, actual_out_ms, local_size_bytes, local_checksum, error_code, output_paths_json
+            "SELECT actual_in_ms, actual_out_ms, local_size_bytes, local_checksum, error_code,
+                    output_paths_json, upload_state, created_utc_ms, updated_utc_ms
              FROM exports WHERE export_id = ?1",
             params![export_id],
             |r| {
@@ -1505,6 +1585,9 @@ impl StoreIndex {
                     r.get(3)?,
                     r.get(4)?,
                     r.get(5)?,
+                    r.get(6)?,
+                    r.get(7)?,
+                    r.get(8)?,
                 ))
             },
         )?;
@@ -1524,6 +1607,9 @@ impl StoreIndex {
             local_checksum: extra.3,
             error_code: extra.4,
             output_paths,
+            upload_state: extra.6,
+            created_utc_ms: extra.7,
+            updated_utc_ms: extra.8,
         }))
     }
 
@@ -2138,6 +2224,19 @@ impl StoreIndex {
             }
         }
         Ok(out)
+    }
+
+    /// Retorna o `export_id` mais antigo em estado `queued` aguardando remux.
+    pub fn next_queued_export_id(&self) -> Result<Option<i64>, StoreError> {
+        let id = self
+            .conn
+            .query_row(
+                "SELECT export_id FROM exports WHERE state = 'queued' ORDER BY created_utc_ms ASC, export_id ASC LIMIT 1",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()?;
+        Ok(id)
     }
 
     /// Lista todos os jogos conhecidos no índice SQLite com suas cores determinísticas.

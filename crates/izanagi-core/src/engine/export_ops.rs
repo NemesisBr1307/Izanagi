@@ -600,17 +600,24 @@ pub fn execute_queued_export_job(
                 .map(|a| a.sha256_hex.as_str())
                 .unwrap_or("");
             let total_output_bytes: u64 = report.files.iter().map(|a| a.size_bytes).sum();
-            let _ = index.set_export_output_paths(export_id, &written_paths);
-            index
-                .mark_export_local_ready(
+            if let Err(store_err) = index.mark_export_local_ready_with_paths(
+                export_id,
+                report.actual_in_ms,
+                report.actual_out_ms,
+                total_output_bytes,
+                primary_checksum,
+                &written_paths,
+                now_utc_ms,
+            ) {
+                let _ = index.transition_export_state(
                     export_id,
-                    report.actual_in_ms,
-                    report.actual_out_ms,
-                    total_output_bytes,
-                    primary_checksum,
+                    ExportDbState::Failed,
                     now_utc_ms,
-                )
-                .map_err(|e| RemuxError::Io(e.to_string()))?;
+                    Some("persist_output_paths_failed"),
+                );
+                cleanup_tail(managed_root, &export.tail_snapshot_path);
+                return Err(RemuxError::Io(store_err.to_string()));
+            }
             cleanup_tail(managed_root, &export.tail_snapshot_path);
             Ok(report)
         }

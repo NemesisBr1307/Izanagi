@@ -22,7 +22,7 @@ env:
 
 jobs:
   ubuntu-gate:
-    name: Ubuntu Gate (Frontend npm + izanagi-core)
+    name: Ubuntu Gate (Frontend npm + izanagi-core + Auditoria Legado)
     runs-on: ubuntu-latest
     timeout-minutes: 20
 
@@ -32,7 +32,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Validar lockfiles (rejeitar Cargo/Bun; exigir package.json e package-lock.json)
+      - name: Validar lockfiles e ausência do legado v1
         run: |
           set -euo pipefail
           tracked="$(git ls-files Cargo.lock bun.lock bun.lockb)"
@@ -42,6 +42,13 @@ jobs:
             exit 1
           fi
           git ls-files --error-unmatch package.json package-lock.json >/dev/null
+
+          for legacy in src/main.rs src/lib.rs src/icon.rs src/daemon src/ipc src/media src/ui public/assets/aistudio; do
+            if [ -e "$legacy" ]; then
+              echo "Erro: artefato legado ainda presente no repositório: $legacy" >&2
+              exit 1
+            fi
+          done
 
       - name: Configurar Node.js 22.x (>= 22.14.0)
         uses: actions/setup-node@v4
@@ -59,11 +66,11 @@ jobs:
           npm run build
           test -f dist/index.html
           if find dist -iname '*aistudio*' -o -iname '*encoder_ddd30d2a*' -o -iname '*mf_h264_encoder*' | grep -q .; then
-            echo "Erro: arquivos de referencia de public/assets/aistudio vazaram em dist/!" >&2
+            echo "Erro: arquivos de referencia vazaram em dist/!" >&2
             exit 1
           fi
 
-      - name: Gerar Cargo.lock efêmero do workspace
+      - name: Gerar Cargo.lock efêmero do workspace virtual
         run: |
           set -euo pipefail
           rm -f Cargo.lock
@@ -82,7 +89,7 @@ jobs:
           cargo test --locked --manifest-path crates/izanagi-core/Cargo.toml -p izanagi-core --test projection
 
   check-and-test:
-    name: Windows MSVC (Frontend Vite + Workspace + Auditoria Core/Tauri)
+    name: Windows MSVC (Frontend Vite + Workspace Virtual + Build Release v2)
     needs: [ubuntu-gate]
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: [self-hosted, windows]
@@ -98,7 +105,7 @@ jobs:
           clean: false
           persist-credentials: false
 
-      - name: Validar lockfiles e gerar Cargo.lock efêmero
+      - name: Validar lockfiles, ausência de legado e gerar Cargo.lock efêmero
         run: |
           $ErrorActionPreference = 'Stop'
           $tracked = git ls-files Cargo.lock bun.lock bun.lockb
@@ -110,7 +117,13 @@ jobs:
           }
 
           git ls-files --error-unmatch package.json package-lock.json | Out-Null
-          if ($LASTEXITCODE -ne 0) { throw 'package.json e package-lock.json devem estar versionados no Git a partir do Lote 3' }
+          if ($LASTEXITCODE -ne 0) { throw 'package.json e package-lock.json devem estar versionados no Git' }
+
+          foreach ($legacy in @('src/main.rs', 'src/lib.rs', 'src/icon.rs', 'src/daemon', 'src/ipc', 'src/media', 'src/ui', 'public/assets/aistudio')) {
+            if (Test-Path $legacy) {
+              throw "Artefato legado ainda presente no repositorio: $legacy"
+            }
+          }
 
           if (Test-Path Cargo.lock) {
             Remove-Item -Force Cargo.lock
@@ -132,12 +145,6 @@ jobs:
           npm run build
           if ($LASTEXITCODE -ne 0) { throw 'Falha no npm run build (Vite)' }
           if (-not (Test-Path dist/index.html)) { throw 'dist/index.html nao foi gerado' }
-          $leaked = Get-ChildItem -Path dist -Recurse -ErrorAction SilentlyContinue | Where-Object {
-            $_.FullName -match 'aistudio|encoder_ddd30d2a|mf_h264_encoder'
-          }
-          if ($leaked) {
-            throw 'Arquivos de public/assets/aistudio vazaram para dist/'
-          }
 
       - name: Auditoria isolada do izanagi-core (--no-default-features)
         run: |
@@ -145,7 +152,7 @@ jobs:
           cargo check --locked --manifest-path crates/izanagi-core/Cargo.toml -p izanagi-core --no-default-features --target $env:TARGET
           if ($LASTEXITCODE -ne 0) { throw 'Falha no cargo check isolado do izanagi-core' }
 
-          $coreTree = cargo tree --locked --manifest-path crates/izanagi-core/Cargo.toml -p izanagi-core --no-default-features --target $env:TARGET --prefix none
+          $coreTree = cargo tree --locked --manifest-path crates/izanagi-core/Cargo.toml -p izanagi-core --no-default-features --edges normal --target $env:TARGET --prefix none
           if ($LASTEXITCODE -ne 0) { throw 'Falha ao executar cargo tree no izanagi-core' }
 
           $forbiddenCore = $coreTree | Where-Object {
@@ -180,58 +187,60 @@ jobs:
           cargo test --locked --workspace --target $env:TARGET
           if ($LASTEXITCODE -ne 0) { throw 'Falha no cargo test do workspace' }
 
-      - name: Auditoria de fronteira offline do workspace e src-tauri
+      - name: Auditoria de fronteira offline do workspace e pacote izanagi (src-tauri)
         run: |
           $ErrorActionPreference = 'Stop'
-          $wsTree = cargo tree --locked --workspace --target $env:TARGET --prefix none
+          $wsTree = cargo tree --locked --workspace --edges normal --target $env:TARGET --prefix none
           if ($LASTEXITCODE -ne 0) { throw 'Falha ao executar cargo tree no workspace' }
 
-          $forbiddenWs = $wsTree | Where-Object { $_ -match '^(reqwest|ffmpeg)[\w-]*\s+v' }
+          $forbiddenWs = $wsTree | Where-Object { $_ -match '^(eframe|egui|wgpu|reqwest|ffmpeg)[\w-]*\s+v' }
           if ($forbiddenWs) {
             Write-Host 'Dependencias proibidas encontradas na arvore padrao do workspace:' -ForegroundColor Red
             $forbiddenWs | ForEach-Object { Write-Host "  $_" -ForegroundColor Red }
             throw 'Auditoria de fronteira falhou no workspace padrao'
           }
 
-          $tauriTree = cargo tree --locked -p izanagi-tauri --target $env:TARGET --prefix none
-          if ($LASTEXITCODE -ne 0) { throw 'Falha ao executar cargo tree em izanagi-tauri' }
+          $tauriTree = cargo tree --locked -p izanagi --edges normal --target $env:TARGET --prefix none
+          if ($LASTEXITCODE -ne 0) { throw 'Falha ao executar cargo tree em izanagi' }
 
           $forbiddenTauri = $tauriTree | Where-Object {
             $_ -match '^(eframe|egui|wgpu|reqwest|ffmpeg)[\w-]*\s+v' -or
             $_ -match '^tauri-plugin-(?!single-instance)[\w-]*\s+v'
           }
           if ($forbiddenTauri) {
-            Write-Host 'Dependencias proibidas encontradas em izanagi-tauri:' -ForegroundColor Red
+            Write-Host 'Dependencias proibidas encontradas em izanagi (src-tauri):' -ForegroundColor Red
             $forbiddenTauri | ForEach-Object { Write-Host "  $_" -ForegroundColor Red }
-            throw 'Auditoria da casca izanagi-tauri falhou'
+            throw 'Auditoria da casca izanagi falhou'
           }
 
-          $tauriFeatures = cargo tree --locked -p izanagi-tauri --target $env:TARGET --edges features --depth 1
-          if ($LASTEXITCODE -ne 0) { throw 'Falha ao auditar features de izanagi-tauri' }
+          $tauriFeatures = cargo tree --locked -p izanagi --target $env:TARGET --edges features --depth 1
+          if ($LASTEXITCODE -ne 0) { throw 'Falha ao auditar features de izanagi' }
           $mirroredFeatures = $tauriFeatures | Where-Object { $_ -match '(discord-rpc|drive)' }
           if ($mirroredFeatures) {
-            Write-Host 'Features opcionais espelhadas indevidamente em izanagi-tauri:' -ForegroundColor Red
+            Write-Host 'Features opcionais espelhadas indevidamente em izanagi (src-tauri):' -ForegroundColor Red
             $mirroredFeatures | ForEach-Object { Write-Host "  $_" -ForegroundColor Red }
             throw 'src-tauri nao pode espelhar discord-rpc nem drive'
           }
 
-          Write-Host 'Auditoria de fronteira do workspace e src-tauri OK.'
+          Write-Host 'Auditoria de fronteira do workspace e izanagi OK.'
 
-      - name: Build src-tauri com assets Vite embutidos (../dist) e smoke CLI (--probe)
+      - name: Build release final izanagi.exe (assets Vite embutidos) e smoke CLI (--version / --probe)
         run: |
           $ErrorActionPreference = 'Stop'
-          cargo build --locked -p izanagi-tauri --features custom-protocol --target $env:TARGET
-          if ($LASTEXITCODE -ne 0) { throw 'Falha no build do izanagi-tauri com custom-protocol (../dist)' }
+          cargo build --locked --release -p izanagi --features custom-protocol --target $env:TARGET
+          if ($LASTEXITCODE -ne 0) { throw 'Falha no build release de izanagi com custom-protocol (../dist)' }
 
-          $exe = "target/$env:TARGET/debug/izanagi-tauri.exe"
+          $exe = "target/$env:TARGET/release/izanagi.exe"
+          if (-not (Test-Path $exe)) { throw "Binario esperado nao encontrado: $exe" }
+
           $ver = & $exe --version
           if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace(($ver -join ''))) {
-            throw 'Falha na execucao de izanagi-tauri --version'
+            throw 'Falha na execucao de izanagi --version'
           }
           $probeJson = (& $exe --probe) -join "`n"
-          if ($LASTEXITCODE -ne 0) { throw 'Falha na execucao de izanagi-tauri --probe' }
+          if ($LASTEXITCODE -ne 0) { throw 'Falha na execucao de izanagi --probe' }
           $null = $probeJson | ConvertFrom-Json
-          Write-Host 'Build src-tauri (../dist embutido) + CLI pre-Tauri (--version / --probe JSON) OK.'
+          Write-Host 'Build release izanagi.exe (../dist embutido) + CLI pre-Tauri (--version / --probe JSON) OK.'
 
       - name: Features opcionais (discord-rpc / drive) apenas em izanagi-core
         run: |

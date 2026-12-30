@@ -22,9 +22,9 @@ use izanagi_core::media::{
     TRACK_ID_VIDEO,
 };
 use izanagi_core::store::{
-    recover_store, CreateSaveLastParams, ExportDbState, ExportMode, ManagedBufferRoot,
-    NewSessionParams, PublishFragmentRequest, RecoveryOptions, SaveLastTailSnapshotRequest,
-    SegmentWriter, StoreError, StoreIndex, MAX_TAIL_SNAPSHOT_BYTES,
+    recover_store, CreateExportPlanParams, CreateSaveLastParams, ExportDbState, ExportMode,
+    ManagedBufferRoot, NewSessionParams, PublishFragmentRequest, RecoveryOptions,
+    SaveLastTailSnapshotRequest, SegmentWriter, StoreError, StoreIndex, MAX_TAIL_SNAPSHOT_BYTES,
 };
 use std::fs;
 use std::path::PathBuf;
@@ -1036,4 +1036,81 @@ fn save_last_tail_snapshot_enforces_32mib_persists_awaiting_tail_and_survives_re
     .expect("execute recovered save_last");
     assert!(fx.index.list_active_pins().unwrap().is_empty());
 }
+
+#[test]
+fn mark_export_local_ready_with_paths_persists_single_and_multipart_atomically_and_rejects_empty() {
+    let mut fx = setup_session_fixture("output-paths-atomic");
+
+    // 1) Multi-parte: persiste todos os caminhos `_part01`/`_part02` na mesma transação que `local_ready`.
+    let job = fx
+        .index
+        .create_export_plan(&CreateExportPlanParams {
+            request_key: "atomic-multi-1".to_string(),
+            plan_id: "split-plan-atomic-1".to_string(),
+            session_id: fx.session_id,
+            game_name: "AtomicGame".to_string(),
+            in_ms: 0,
+            out_ms: 4_000,
+            actual_in_ms: Some(0),
+            actual_out_ms: Some(4_000),
+            mode: ExportMode::Mixed,
+            local_path: "C:\\Clips\\atomic.mp4".to_string(),
+            created_utc_ms: fx.base_utc_ms,
+            expires_utc_ms: fx.base_utc_ms + 60_000,
+            segment_ids: Vec::new(),
+        })
+        .expect("create_export_plan");
+    fx.index
+        .confirm_export_plan(&job.plan_id.clone().unwrap(), "atomic-multi-1", fx.base_utc_ms + 10)
+        .expect("confirm_export_plan");
+    fx.index
+        .transition_export_state(
+            job.export_id,
+            ExportDbState::Remuxing,
+            fx.base_utc_ms + 20,
+            None,
+        )
+        .expect("transition to remuxing");
+
+    // Lista vazia deve falhar e NÃO promover para `local_ready`.
+    let empty_err = fx.index.mark_export_local_ready_with_paths(
+        job.export_id,
+        0,
+        4_000,
+        1024,
+        &"a".repeat(64),
+        &[],
+        fx.base_utc_ms + 30,
+    );
+    assert!(empty_err.is_err(), "output_paths vazio não pode promover job para local_ready");
+    let still_remuxing = fx.index.get_export(job.export_id).unwrap().unwrap();
+    assert_eq!(still_remuxing.state, ExportDbState::Remuxing);
+
+    let parts = vec![
+        "C:\\Clips\\atomic_part01.mp4".to_string(),
+        "C:\\Clips\\atomic_part02.mp4".to_string(),
+    ];
+    fx.index
+        .mark_export_local_ready_with_paths(
+            job.export_id,
+            0,
+            4_000,
+            2048,
+            &"b".repeat(64),
+            &parts,
+            fx.base_utc_ms + 40,
+        )
+        .expect("mark_export_local_ready_with_paths");
+
+    let outcome = fx
+        .index
+        .get_export_outcome(job.export_id)
+        .unwrap()
+        .expect("outcome salvo");
+    assert_eq!(outcome.export.state, ExportDbState::LocalReady);
+    assert_eq!(outcome.output_paths, parts);
+    assert_eq!(outcome.upload_state, "off");
+    assert_eq!(outcome.local_size_bytes, Some(2048));
+}
+
 
