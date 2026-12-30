@@ -669,8 +669,8 @@ fn simulated_lifecycle_media_reader_and_mixed_and_editing_remux_end_to_end() {
         .query_timeline(base_utc - 5_000, base_utc + 60_000, None, 100)
         .expect("ler timeline pelo MediaReader");
     assert!(page.items.len() >= 2);
-    assert!(page.items.iter().any(|s| s.run_no == 1));
-    assert!(page.items.iter().any(|s| s.run_no == 2));
+    assert!(page.items.iter().any(|s| s.segment.run_no == 1));
+    assert!(page.items.iter().any(|s| s.segment.run_no == 2));
 
     let layout = reader
         .get_session_media_layout(session_id)
