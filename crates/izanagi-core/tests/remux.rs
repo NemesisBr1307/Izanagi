@@ -1040,6 +1040,16 @@ fn save_last_tail_snapshot_enforces_32mib_persists_awaiting_tail_and_survives_re
 #[test]
 fn mark_export_local_ready_with_paths_persists_single_and_multipart_atomically_and_rejects_empty() {
     let mut fx = setup_session_fixture("output-paths-atomic");
+    let (segment_id, _) = publish_synthetic_segment(
+        &mut fx,
+        1,
+        1,
+        BreakReason::Initial,
+        0,
+        4_000,
+        60,
+        AudioTrimMap::default(),
+    );
 
     // 1) Multi-parte: persiste todos os caminhos `_part01`/`_part02` na mesma transação que `local_ready`.
     let job = fx
@@ -1057,7 +1067,7 @@ fn mark_export_local_ready_with_paths_persists_single_and_multipart_atomically_a
             local_path: "C:\\Clips\\atomic.mp4".to_string(),
             created_utc_ms: fx.base_utc_ms,
             expires_utc_ms: fx.base_utc_ms + 60_000,
-            segment_ids: Vec::new(),
+            segment_ids: vec![segment_id],
         })
         .expect("create_export_plan");
     fx.index
