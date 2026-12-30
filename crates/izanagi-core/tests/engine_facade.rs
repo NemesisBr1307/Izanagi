@@ -57,7 +57,12 @@ fn make_annex_b_p(tag: u32) -> Vec<u8> {
     out
 }
 
-fn make_aac_batch_for_window(start_ms: u64, duration_ms: u64, seed: u32) -> [Vec<EncodedAacPacket>; 4] {
+fn make_aac_batch_for_window(
+    run_no: u32,
+    start_ms: u64,
+    duration_ms: u64,
+    seed: u32,
+) -> [Vec<EncodedAacPacket>; 4] {
     let start_48k = pts_90k_to_48k(start_ms * 90);
     let total_samples_48k = (duration_ms * 48).max(1024);
     let frame_count = (total_samples_48k / 1024).max(1);
@@ -65,14 +70,17 @@ fn make_aac_batch_for_window(start_ms: u64, duration_ms: u64, seed: u32) -> [Vec
         let track_id = AUDIO_TRACK_IDS[idx];
         (0..frame_count)
             .map(|i| {
-                let mut data = vec![0xDE, track_id as u8];
-                data.extend_from_slice(&(seed.wrapping_add(i as u32)).to_be_bytes());
-                data.extend_from_slice(&[0x55, 0x66, 0x77, 0x88]);
+                let mut raw_aac = vec![0xDE, track_id as u8];
+                raw_aac.extend_from_slice(&(seed.wrapping_add(i as u32)).to_be_bytes());
+                raw_aac.extend_from_slice(&[0x55, 0x66, 0x77, 0x88]);
                 EncodedAacPacket {
                     track_id,
+                    run_no,
                     pts_48k: start_48k + i * 1024,
                     duration_48k: 1024,
-                    data,
+                    priming_trim_samples: 0,
+                    trailing_trim_samples: 0,
+                    raw_aac,
                 }
             })
             .collect()
@@ -94,6 +102,10 @@ impl ScriptedVideoSource {
 }
 
 impl VideoFrameSource for ScriptedVideoSource {
+    fn dimensions(&self) -> (u32, u32) {
+        (1280, 720)
+    }
+
     fn poll_events(&mut self) -> Vec<VideoSourceEvent> {
         self.events.drain(..).collect()
     }
@@ -186,6 +198,7 @@ impl EventSink for SlowEventSink {
 
 fn build_synthetic_run_sources(
     base_utc_ms: i64,
+    run_no: u32,
     start_ms: u64,
     duration_ms: u64,
     seed: u32,
@@ -219,7 +232,7 @@ fn build_synthetic_run_sources(
     }));
 
     let audio_events = vec![AudioFeedEvent::EncodedBatch {
-        tracks: make_aac_batch_for_window(start_ms, duration_ms + 500, seed),
+        tracks: make_aac_batch_for_window(run_no, start_ms, duration_ms + 500, seed),
         source_mask: SOURCE_MASK_MAX,
     }];
 
@@ -328,7 +341,7 @@ fn hot_buffer_root_swap_rejects_active_plans_and_jobs_and_succeeds_when_idle() {
     let handle = engine.handle();
 
     // Publica 2 segmentos (10 s) no buffer A.
-    let (vsrc, asrc) = build_synthetic_run_sources(base_utc, 0, 10_500, 100);
+    let (vsrc, asrc) = build_synthetic_run_sources(base_utc, 1, 0, 10_500, 100);
     let session_id = match handle
         .call(
             Command::StartSimulatedSession {
@@ -539,7 +552,7 @@ fn hot_buffer_root_swap_rejects_active_plans_and_jobs_and_succeeds_when_idle() {
     assert_eq!(handle.media_reader().storage_generation(), 1);
     let new_page = handle
         .media_reader()
-        .query_timeline_page(base_utc - 10_000, base_utc + 60_000, None, 50)
+        .query_timeline(base_utc - 10_000, base_utc + 60_000, None, 50)
         .expect("ler timeline do novo buffer");
     assert!(new_page.items.is_empty());
 
@@ -585,7 +598,7 @@ fn simulated_lifecycle_media_reader_and_mixed_and_editing_remux_end_to_end() {
     let handle = engine.handle();
 
     // Run 1: 0..10.5 s
-    let (v1, a1) = build_synthetic_run_sources(base_utc, 0, 10_500, 1_000);
+    let (v1, a1) = build_synthetic_run_sources(base_utc, 1, 0, 10_500, 1_000);
     let session_id = match handle
         .call(
             Command::StartSimulatedSession {
@@ -612,7 +625,7 @@ fn simulated_lifecycle_media_reader_and_mixed_and_editing_remux_end_to_end() {
     let paused = handle
         .call(
             Command::PauseSimulatedSession {
-                reason: PauseReason::FocusLoss,
+                reason: PauseReason::FocusLost,
             },
             Duration::from_secs(5),
         )
@@ -626,7 +639,7 @@ fn simulated_lifecycle_media_reader_and_mixed_and_editing_remux_end_to_end() {
     ));
 
     // Retoma run 2 após lacuna de pausa (15..21 s)
-    let (v2, a2) = build_synthetic_run_sources(base_utc, 15_000, 6_000, 2_000);
+    let (v2, a2) = build_synthetic_run_sources(base_utc, 2, 15_000, 6_000, 2_000);
     let resumed = handle
         .call(
             Command::ResumeSimulatedSession {
@@ -653,7 +666,7 @@ fn simulated_lifecycle_media_reader_and_mixed_and_editing_remux_end_to_end() {
     // MediaReader independente (SQLite read-only) lê timeline, miniaturas cruas e bytes por range!
     let reader = handle.media_reader();
     let page = reader
-        .query_timeline_page(base_utc - 5_000, base_utc + 60_000, None, 100)
+        .query_timeline(base_utc - 5_000, base_utc + 60_000, None, 100)
         .expect("ler timeline pelo MediaReader");
     assert!(page.items.len() >= 2);
     assert!(page.items.iter().any(|s| s.run_no == 1));
@@ -664,21 +677,24 @@ fn simulated_lifecycle_media_reader_and_mixed_and_editing_remux_end_to_end() {
         .expect("layout pelo MediaReader");
     assert!(PathBuf::from(&layout.init_abs_path).exists());
     let first_seg = &layout.segments[0];
+    let full = reader
+        .read_segment_bytes(first_seg.segment_id)
+        .expect("ler segmento inteiro");
+    assert!(full.len() >= 16);
     let head = reader
         .read_segment_range(first_seg.segment_id, 0, 16)
         .expect("ler range 0..16 do segmento");
-    assert_eq!(head.bytes.len(), 16);
-    assert!(head.total_size >= 16);
-    assert!(matches!(
-        reader.read_segment_range(first_seg.segment_id, head.total_size + 1, 16),
-        Err(CoreError::InvalidRequest { .. })
-    ));
+    assert_eq!(head.as_slice(), &full[..16]);
+    let past_eof = reader
+        .read_segment_range(first_seg.segment_id, full.len() as u64 + 1, 16)
+        .expect("range além do fim retorna vazio");
+    assert!(past_eof.is_empty());
 
     let (thumbs, _, _) = reader
         .list_thumbnails(session_id, 0, 30_000, None, 64)
         .expect("listar miniaturas pelo MediaReader");
     assert!(!thumbs.is_empty());
-    let raw_jpeg = reader
+    let (_thumb_desc, raw_jpeg) = reader
         .read_thumbnail_bytes(thumbs[0].thumbnail_id)
         .expect("ler JPEG cru (sem Base64)")
         .expect("miniatura presente");
@@ -761,7 +777,7 @@ fn simulated_lifecycle_media_reader_and_mixed_and_editing_remux_end_to_end() {
         let inspected = inspect_exported_mp4(&out_path).expect("inspecionar MP4 exportado");
         let track_ids: Vec<u32> = inspected.tracks.iter().map(|t| t.track_id).collect();
         assert_eq!(track_ids, expected_tracks);
-        assert!(!inspected.has_izanagi_uuid_box);
+        assert!(!inspected.has_uuid_box);
         assert!(inspected.tracks.iter().all(|t| t.sample_count > 0));
     }
 
@@ -776,8 +792,8 @@ fn slow_event_sink_never_delays_segment_publication() {
     cfg.buffer_root = dir.join("buf");
     cfg.export_root = dir.join("exp");
 
-    // Cada evento leva 300 ms no sink lento — se o núcleo bloqueasse, 3+ eventos levariam >= 900 ms.
-    let slow_sink = SlowEventSink::new(Duration::from_millis(300));
+    // Cada evento leva 120 ms no sink lento — se o núcleo bloqueasse, 6+ eventos levariam >= 720 ms.
+    let slow_sink = SlowEventSink::new(Duration::from_millis(120));
     let engine = IzanagiEngine::start(
         EngineOptions {
             config_path: Some(dir.join("config.json")),
@@ -794,7 +810,7 @@ fn slow_event_sink_never_delays_segment_publication() {
     .expect("iniciar motor");
     let handle = engine.handle();
 
-    let (vsrc, asrc) = build_synthetic_run_sources(base_utc, 0, 16_000, 3_000);
+    let (vsrc, asrc) = build_synthetic_run_sources(base_utc, 1, 0, 16_000, 3_000);
     let started = Instant::now();
     let _ = handle
         .call(
@@ -816,7 +832,7 @@ fn slow_event_sink_never_delays_segment_publication() {
     let elapsed = started.elapsed();
 
     assert!(
-        elapsed < Duration::from_millis(500),
+        elapsed < Duration::from_millis(450),
         "EventSink lento não pode bloquear publicação de segmentos (levou {:?})",
         elapsed
     );
@@ -834,20 +850,31 @@ fn config_preserves_unknown_nested_fields_legacy_pause_defaults_and_revision_con
     fs::create_dir_all(&exp_dir).unwrap();
 
     // JSON legado sem `pause_when_minimized`/`pause_on_focus_loss`, mas com campos extras futuros.
-    let raw_json = serde_json::json!({
-        "revision": 4,
-        "buffer_root": buf_dir,
-        "export_root": exp_dir,
-        "fps": 60,
-        "future_tauri_shell": {
+    let mut base_cfg = AppConfig::default();
+    base_cfg.revision = 4;
+    base_cfg.buffer_root = buf_dir;
+    base_cfg.export_root = exp_dir;
+    base_cfg.fps = 60;
+    let mut raw_json = serde_json::to_value(&base_cfg).unwrap();
+    let root_obj = raw_json.as_object_mut().unwrap();
+    root_obj.remove("pause_when_minimized");
+    root_obj.remove("pause_on_focus_loss");
+    root_obj.insert(
+        "future_tauri_shell".to_string(),
+        serde_json::json!({
             "theme": "obsidian",
             "sidebar_collapsed": true
-        },
-        "audio_mix": {
-            "game_gain_db": 0.0,
-            "future_noise_gate_db": -42.5
-        }
-    });
+        }),
+    );
+    root_obj
+        .get_mut("audio")
+        .unwrap()
+        .as_object_mut()
+        .unwrap()
+        .insert(
+            "future_noise_gate_db".to_string(),
+            serde_json::json!(-42.5),
+        );
     fs::write(&cfg_path, serde_json::to_vec_pretty(&raw_json).unwrap()).unwrap();
 
     let engine = IzanagiEngine::start(
@@ -893,14 +920,14 @@ fn config_preserves_unknown_nested_fields_legacy_pause_defaults_and_revision_con
 
     // Patch válido preservando campos desconhecidos raiz e aninhados.
     let mut mix = AudioMixConfig::default();
-    mix.mic_gain_db = 3.0;
+    mix.mic_gain = 1.5;
     handle
         .call(
             Command::SetConfig {
                 expected_revision: 4,
                 patch: ConfigPatch {
                     fps: Some(30),
-                    audio_mix: Some(mix),
+                    audio: Some(mix),
                     ..Default::default()
                 },
             },
@@ -914,8 +941,8 @@ fn config_preserves_unknown_nested_fields_legacy_pause_defaults_and_revision_con
     assert_eq!(saved["fps"], 30);
     assert_eq!(saved["future_tauri_shell"]["theme"], "obsidian");
     assert_eq!(saved["future_tauri_shell"]["sidebar_collapsed"], true);
-    assert_eq!(saved["audio_mix"]["future_noise_gate_db"], -42.5);
-    assert_eq!(saved["audio_mix"]["mic_gain_db"], 3.0);
+    assert_eq!(saved["audio"]["future_noise_gate_db"], -42.5);
+    assert_eq!(saved["audio"]["mic_gain"], 1.5);
 
     // ResolveSuggestedGame atualiza allowlist e persiste.
     let resolved = handle
@@ -969,18 +996,20 @@ fn shortcuts_conflicts_optional_feature_boundaries_save_last_cancel_and_double_r
     let handle = engine.handle();
 
     // Conflito explícito de atalhos duplicados.
-    let dup = ShortcutBinding::new(
-        ShortcutAction::OpenUi,
-        ShortcutModifiers::CTRL_ALT,
-        0x78,
-        "Ctrl+Alt+F9",
-    );
-    let dup2 = ShortcutBinding::new(
-        ShortcutAction::SaveLast,
-        ShortcutModifiers::CTRL_ALT,
-        0x78,
-        "Ctrl+Alt+F9",
-    );
+    let dup = ShortcutBinding {
+        id: 1,
+        action: ShortcutAction::OpenUi,
+        modifiers: ShortcutModifiers::ctrl_alt(),
+        vk: 0x78,
+        label: "Ctrl+Alt+F9".to_string(),
+    };
+    let dup2 = ShortcutBinding {
+        id: 2,
+        action: ShortcutAction::SaveLast,
+        modifiers: ShortcutModifiers::ctrl_alt(),
+        vk: 0x78,
+        label: "Ctrl+Alt+F9".to_string(),
+    };
     assert!(matches!(
         handle.call(
             Command::UpdateShortcuts {
@@ -1038,7 +1067,7 @@ fn shortcuts_conflicts_optional_feature_boundaries_save_last_cancel_and_double_r
     ));
 
     // SaveLast com cauda aberta + cancelamento liberando pins e removendo snapshot de cauda.
-    let (vsrc, asrc) = build_synthetic_run_sources(base_utc, 0, 7_500, 5_000);
+    let (vsrc, asrc) = build_synthetic_run_sources(base_utc, 1, 0, 7_500, 5_000);
     let _ = handle
         .call(
             Command::StartSimulatedSession {

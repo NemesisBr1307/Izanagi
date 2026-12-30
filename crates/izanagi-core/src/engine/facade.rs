@@ -896,6 +896,11 @@ impl CoreHandle {
         }
     }
 
+    /// Envia um comando e aguarda a resposta com timeout explícito.
+    pub fn call(&self, command: Command, timeout: Duration) -> Result<CommandReply, CoreError> {
+        self.submit(command)?.recv_timeout(timeout)
+    }
+
     pub fn media_reader(&self) -> MediaReader {
         self.media_reader.clone()
     }

@@ -1761,7 +1761,7 @@ impl StoreIndex {
         )?)
     }
 
-    pub(crate) fn awaiting_tails(&self) -> Result<Vec<i64>, StoreError> {
+    pub fn awaiting_tails(&self) -> Result<Vec<i64>, StoreError> {
         let mut stmt = self.conn.prepare(
             "SELECT export_id FROM exports WHERE state='awaiting_tail' ORDER BY export_id",
         )?;
@@ -1771,7 +1771,7 @@ impl StoreIndex {
         Ok(ids)
     }
 
-    pub(crate) fn next_queued(&self) -> Result<Option<i64>, StoreError> {
+    pub fn next_queued(&self) -> Result<Option<i64>, StoreError> {
         Ok(self
             .conn
             .query_row(
@@ -1782,7 +1782,7 @@ impl StoreIndex {
             .optional()?)
     }
 
-    pub(crate) fn remux_progress(&self, id: i64, bytes: u64) -> Result<(), StoreError> {
+    pub fn remux_progress(&self, id: i64, bytes: u64) -> Result<(), StoreError> {
         self.conn.execute(
             "UPDATE exports SET local_size_bytes=?1 WHERE export_id=?2 AND state='remuxing'",
             params![bytes as i64, id],
