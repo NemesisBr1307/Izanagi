@@ -15,7 +15,7 @@ pub const DEFAULT_THUMBNAIL_QUEUE_CAPACITY: usize = 2;
 /// Qualidade padrão de compressão JPEG (0.0..=1.0) para miniaturas 160×90.
 pub const DEFAULT_THUMBNAIL_JPEG_QUALITY: f32 = 0.78;
 /// Intervalo padrão de amostragem de miniatura por segmento (~5 s conforme B9 / 2 s configurável).
-pub const DEFAULT_SEGMENT_THUMBNAIL_INTERVAL_MS: u64 = 5_000;
+pub const DEFAULT_SEGMENT_THUMBNAIL_INTERVAL_MS: u64 = 2_000;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ThumbnailError {

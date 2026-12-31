@@ -550,7 +550,7 @@ impl StoreIndex {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if let Some(existing) = tx
+        if let Some(mut existing) = tx
             .query_row(
                 "SELECT game_id, exe_key, display_name, color_rgb FROM games WHERE exe_key = ?1",
                 params![normalized],
@@ -565,6 +565,10 @@ impl StoreIndex {
             )
             .optional()?
         {
+            if !display_name.trim().is_empty() && existing.display_name != display_name {
+                tx.execute("UPDATE games SET display_name=?1 WHERE game_id=?2",params![display_name,existing.game_id])?;
+                existing.display_name=display_name.to_owned();
+            }
             tx.commit()?;
             return Ok(existing);
         }

@@ -115,17 +115,15 @@ export function getExportStateMeta(state: string): ExportStateMeta {
 }
 
 export function translateExportModePtBr(mode: string): string {
-  return mode === "editing" ? "Para Edição (vídeo + 3 faixas)" : "Mixado (vídeo + Mix)";
+  return mode === "editing" ? "Para edição (sons separados)" : "Som combinado";
 }
 
 export function translateExportStrategyPtBr(
   strategy: string | undefined,
   fileCount: number
 ): string {
-  if (strategy === "split_by_run_no" || fileCount > 1) {
-    return "Divisão por retomada (SplitByRunNo)";
-  }
-  return "Compactação com elst (CompactWithElst)";
+  if (fileCount > 1) return `Dividido em ${fileCount} partes`;
+  return strategy === "split_by_run_no" && fileCount === 0 ? "Salvar em partes" : "Arquivo único";
 }
 
 /**
@@ -166,21 +164,21 @@ export function translateExportErrorPtBr(errorCode: string | null | undefined): 
   if (!errorCode) return null;
   switch (errorCode) {
     case "expired":
-      return "Trechos do buffer expiraram pelo limite de retenção antes do remux.";
+      return "Parte da gravação expirou antes de salvar.";
     case "incompatible_multi_run":
-      return "Seleção atravessa perda de mídia ou troca de dispositivo; use divisão por retomada (SplitByRunNo).";
+      return "A gravação foi interrompida. Salve o clipe em partes.";
     case "output_exists":
       return "Arquivo de destino já existe em disco.";
     case "invalid_range":
       return "Intervalo selecionado inválido ou sem amostras disponíveis.";
     case "persist_output_paths_failed":
-      return "Falha ao persistir a lista de arquivos gerados no índice SQLite.";
+      return "Não foi possível registrar os arquivos salvos.";
     case "cancelled":
       return "Exportação cancelada pelo usuário ou durante encerramento.";
     case "remux_failed":
-      return "Falha no remux MP4 dos segmentos selecionados.";
+      return "Não foi possível criar o vídeo MP4.";
     case "tail_incomplete":
-      return "Cauda aberta do Salvar últimos 30 s não pôde ser concluída integralmente.";
+      return "Não foi possível salvar todos os últimos 30 segundos.";
     default:
       return `Erro de exportação (${errorCode}).`;
   }

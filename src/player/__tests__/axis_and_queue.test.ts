@@ -406,8 +406,41 @@ describe("Eixo visual inteiro 90 kHz, priming AAC e estabilidade sob FIFO (Spec 
   });
 });
 
-describe("DualBufferMseController (filas independentes, orçamento 2 req/32 MiB, 204, 410, QuotaExceeded, StrictMode)", () => {
-  it("respeita teto de 2 requisições / 32 MiB, restaura appendWindowEnd=Infinity antes de start e trata 204, 410, QuotaExceeded e FIFO sem recriar MediaSource", async () => {
+describe("DualBufferMseController (filas independentes, orçamento 4 req/32 MiB, 204, 410, QuotaExceeded, StrictMode)", () => {
+  it("o último clique vence mesmo se a leitura cancelada responder depois", async () => {
+    let hold = false;
+    const releases: Array<() => void> = [];
+    const signals: AbortSignal[] = [];
+    const video = makeFakeVideo();
+    const ctrl = new DualBufferMseController(video, {
+      createMediaSource: () => new FakeMediaSource(),
+      createObjectURL: () => "blob:seek",
+      revokeObjectURL: vi.fn(),
+      isTypeSupported: () => true,
+      fetch: async (_, init) => {
+        if (hold) {
+          signals.push(init!.signal!);
+          await new Promise<void>(resolve => releases.push(resolve));
+        }
+        return {ok:true,status:200,arrayBuffer:async()=>new ArrayBuffer(8)};
+      }
+    });
+    await ctrl.applyManifest(makeManifest());
+    hold = true;
+    const first = ctrl.seekToVisualSec(12);
+    expect(ctrl.isSeeking()).toBe(true);
+    hold = false;
+    await ctrl.seekToVisualSec(72);
+    expect(signals.length).toBeGreaterThan(0);
+    expect(signals.every(s => s.aborted)).toBe(true);
+    releases.forEach(resolve => resolve());
+    await first;
+    expect(video.currentTime).toBe(72);
+    expect(ctrl.isSeeking()).toBe(false);
+    ctrl.dispose();
+  });
+
+  it("respeita teto de 4 requisições / 32 MiB, restaura appendWindowEnd=Infinity antes de start e trata 204, 410, QuotaExceeded e FIFO sem recriar MediaSource", async () => {
     let activeFetches = 0;
     let peakFetches = 0;
     let lastMs: FakeMediaSource | null = null;

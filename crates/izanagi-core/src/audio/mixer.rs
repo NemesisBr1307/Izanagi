@@ -62,9 +62,12 @@ impl PeakLimiter {
             let r = if frame[1].is_finite() { frame[1] } else { 0.0 };
             let peak = l.abs().max(r.abs());
 
-            let target_gain = if peak > self.ceiling {
+            // Joelho suave apenas nos picos. Voz em nível normal mantém ganho unitário.
+            let knee = self.ceiling * 0.85;
+            let target_gain = if peak > knee {
                 self.peaks_clamped = self.peaks_clamped.saturating_add(1);
-                self.ceiling / peak
+                let width = self.ceiling - knee;
+                (knee + width * ((peak - knee) / width).tanh()) / peak
             } else {
                 1.0
             };
@@ -538,7 +541,7 @@ impl AudioMixer48k {
         let m_gain = if self.mix_config.mic_muted || !self.mix_config.microphone_enabled {
             0.0
         } else {
-            self.mix_config.mic_gain.clamp(0.0, 4.0)
+            self.mix_config.mic_gain.clamp(0.0, 2.0)
         };
 
         for i in 0..MIXER_BLOCK_FRAMES {

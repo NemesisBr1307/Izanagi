@@ -1049,6 +1049,8 @@ struct NativeControls {
 #[cfg(windows)]
 #[derive(Default)]
 struct NativeFeedback {
+    session_id:Option<i64>,
+    discoveries: Vec<crate::detect::CatalogGameRule>,
     diagnostic: Option<String>,
     active_game_name: Option<String>,
     active_session_state: Option<String>,
@@ -1113,6 +1115,16 @@ impl crate::engine::runtime::RuntimeControlBridge for NativeRuntimeBridge {
             .unwrap_or_default()
     }
 
+    fn recording_event(&self,event:CoreEvent){
+        if let CoreEvent::SessionStateChanged{session_id,..}=&event {
+            if let Ok(mut fb)=self.0.feedback.lock(){fb.session_id=Some(*session_id);}
+            if let Ok(mut snap)=self.0.snapshot_cache.write(){snap.active_session_id=Some(*session_id);}
+        }
+        self.0.try_emit(event);
+    }
+    fn remember_game(&self, identity:&crate::detect::GameIdentity){
+        if let Ok(mut fb)=self.0.feedback.lock(){fb.discoveries.push(crate::detect::CatalogGameRule::new(&identity.exe_key,identity.display_name.clone()));}
+    }
     fn expire_idle_mic_test(&self) {}
 
     fn purge_expired_plans(&self) -> Result<usize, Box<dyn std::error::Error>> {
@@ -1141,6 +1153,7 @@ impl crate::engine::runtime::RuntimeControlBridge for NativeRuntimeBridge {
 
     fn set_active_session_info(&self, game_name: Option<String>, state: Option<String>) {
         if let Ok(mut fb) = self.0.feedback.lock() {
+            if game_name.is_none(){fb.session_id=None;}
             fb.active_game_name = game_name.clone();
             fb.active_session_state = state.clone();
         }
@@ -1280,6 +1293,7 @@ impl EngineRuntimeState {
                 if fb.diagnostic.is_some() {
                     snapshot.capture_diagnostic = fb.diagnostic.clone();
                 }
+                snapshot.active_session_id=fb.session_id;
                 if fb.active_game_name.is_some() {
                     snapshot.active_game_name = fb.active_game_name.clone();
                 }
@@ -1316,6 +1330,18 @@ impl EngineRuntimeState {
 
     #[cfg(windows)]
     fn poll_native_queued_exports(&mut self) {
+        let discoveries=self.native_shared.as_ref().and_then(|s|s.feedback.lock().ok().map(|mut f|std::mem::take(&mut f.discoveries))).unwrap_or_default();
+        if !discoveries.is_empty() && !self.config.strict_mode {
+            let mut catalog=self.config.known_catalog.clone();
+            for rule in discoveries {
+                if !catalog.iter().any(|r|r.exe_key==rule.exe_key) && !self.config.blocklist.contains(&rule.exe_key) { catalog.push(rule); }
+            }
+            if catalog.len()!=self.config.known_catalog.len() {
+                if let Err(err)=self.handle_set_config(self.config.revision,ConfigPatch{known_catalog:Some(catalog),..Default::default()}) {
+                    crate::logging::log(format!("Falha ao salvar jogo detectado: {err:?}"));
+                }
+            }
+        }
         if self.native_shared.is_none() || self.running_export_id.is_some() {
             return;
         }

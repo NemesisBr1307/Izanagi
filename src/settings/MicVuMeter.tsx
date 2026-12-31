@@ -6,7 +6,6 @@ import {
   createMicTestSessionController,
   dbfsToPercent,
   VU_CLIP_DBFS,
-  VU_MIN_DBFS,
   VU_PEAK_HOLD_MS,
   VU_YELLOW_DBFS,
   type MicTestSessionState,
@@ -35,6 +34,9 @@ export function MicVuMeter({
     error: null,
   });
 
+  const [monitor,setMonitor]=useState(false);
+  const monitorRef=useRef(false);
+  function setListening(value:boolean){monitorRef.current=value; setMonitor(value);}
   const controllerRef = useRef<ReturnType<typeof createMicTestSessionController> | null>(null);
   const gainRef = useRef(draftGain);
   const mutedRef = useRef(draftMuted);
@@ -45,6 +47,7 @@ export function MicVuMeter({
     const controller = createMicTestSessionController(
       { startMicTest, stopMicTest },
       (nextState) => {
+        if (!nextState.active) setListening(false);
         setSession(nextState);
       }
     );
@@ -63,7 +66,7 @@ export function MicVuMeter({
     const timer = window.setTimeout(() => {
       const ctrl = controllerRef.current;
       if (!ctrl || !ctrl.getState().active) return;
-      void ctrl.start(gainRef.current, mutedRef.current);
+      void ctrl.start(gainRef.current, mutedRef.current, monitorRef.current);
     }, 180);
     return () => window.clearTimeout(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -80,7 +83,7 @@ export function MicVuMeter({
   };
 
   const level = session.level;
-  const currentPercent = level ? Math.max(0, Math.min(100, level.normalizedLevel * 100)) : 0;
+  const currentPercent = dbfsToPercent(level?.rmsDbfs ?? null);
   const peakPercent = level
     ? Math.max(0, Math.min(100, level.normalizedPeakHold * 100))
     : 0;
@@ -101,14 +104,10 @@ export function MicVuMeter({
           )}
           <div>
             <div className="text-xs font-semibold text-text-primary">
-              Teste de microfone (VU Meter sob demanda)
+              Teste de microfone
             </div>
             <div className="text-[11px] text-text-secondary">
-              {session.active
-                ? level?.usingActiveCapture
-                  ? "Lendo telemetria da captura ativa (sem abrir segunda instância WASAPI)."
-                  : "Captura local sob demanda a 20 Hz; encerra automaticamente ao sair."
-                : "Inativo. O teste nunca habilita a gravação do microfone automaticamente."}
+              {session.active ? "Fale normalmente. Use fones para evitar eco." : "O teste não altera a gravação do microfone."}
             </div>
           </div>
         </div>
@@ -117,7 +116,7 @@ export function MicVuMeter({
           {clipping && (
             <span className="inline-flex items-center gap-1 rounded border border-recording/60 bg-recording/20 px-2 py-0.5 text-[11px] font-bold tracking-wide text-red-200">
               <AlertTriangle className="h-3 w-3" aria-hidden="true" />
-              CLIP
+              Estourando
             </span>
           )}
           <button
@@ -145,6 +144,14 @@ export function MicVuMeter({
         </div>
       </div>
 
+      {session.active && <label className="mt-3 flex items-center gap-2 text-sm">
+        <input type="checkbox" checked={monitor} disabled={session.starting}
+          onChange={event=>{
+            setListening(event.target.checked);
+            if(event.target.checked) void controllerRef.current?.start(draftGain,draftMuted,true);
+            else void controllerRef.current?.stop();
+          }}/> Ouvir meu microfone
+      </label>}
       {/* Barra segmentada -60 dBFS .. 0 dBFS com marcador de peak-hold 750 ms */}
       <div className="mt-3">
         <div className="relative h-5 overflow-hidden rounded border border-border-subtle bg-bg-base p-0.5">
@@ -188,11 +195,7 @@ export function MicVuMeter({
 
         {/* Escala de referência */}
         <div className="mt-1 flex items-center justify-between font-mono text-[10px] tabular-nums text-text-secondary">
-          <span>{VU_MIN_DBFS} dBFS</span>
-          <span>-30</span>
-          <span>-12</span>
-          <span className="text-amber-300">{VU_YELLOW_DBFS}</span>
-          <span className="text-red-300">{VU_CLIP_DBFS} / 0 dBFS</span>
+          <span>Baixo</span><span className="text-emerald-300">Ideal</span><span className="text-red-300">Estourando</span>
         </div>
       </div>
 
@@ -200,9 +203,9 @@ export function MicVuMeter({
       <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 text-[11px] text-text-secondary">
         <div className="flex flex-wrap items-center gap-3">
           <span>
-            Nível:{" "}
+            Média:{" "}
             <strong className="font-mono tabular-nums text-text-primary">
-              {session.active ? (level?.readout ?? "Aguardando...") : "—"}
+              {session.active ? (level?.rmsDbfs != null ? level.rmsDbfs.toFixed(1)+" dB" : "—") : "—"}
             </strong>
           </span>
           <span>

@@ -33,6 +33,8 @@ pub trait RuntimeControlBridge: Send + Sync {
     fn storage_binding(&self) -> Option<(u64, PathBuf, ManagedBufferRoot)>;
     fn controls(&self, revision: u64) -> (bool, Option<AppConfig>, Vec<(u32, i64)>);
     fn take_pending_game_confirmations(&self) -> Vec<(String, String)>;
+    fn recording_event(&self, event:super::CoreEvent);
+    fn remember_game(&self, identity: &crate::detect::GameIdentity);
     fn expire_idle_mic_test(&self);
     fn purge_expired_plans(&self) -> Result<usize>;
     fn set_capture_diagnostic(&self, diagnostic: Option<String>);
@@ -585,7 +587,10 @@ pub fn record(
                             let r = rec.get_or_insert_with(|| {
                                 Recording::new(s.clone(), actor.config().clone())
                             });
+                            let automatic = s.source == crate::detect::AuthorizationSource::Automatic;
+                            let identity = s.identity.clone();
                             r.start(s, &mut db, mode.clone())?;
+                            if automatic {router.remember_game(&identity);}
                             router.set_pending_suggested_game(None);
                             router.set_capture_diagnostic(None);
                         }

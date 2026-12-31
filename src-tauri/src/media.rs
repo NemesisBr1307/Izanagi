@@ -1,6 +1,6 @@
 use izanagi_core::engine::MediaReader;
 use izanagi_core::media::projection::{
-    project_fragment_single_track_from_reader, project_init_segment_single_track,
+    project_fragment_single_track_bytes, project_init_segment_single_track,
     FragmentProjectionOutcome, FragmentValidationContext, ProjectedTrackKind,
     MAX_INIT_SEGMENT_BYTES,
 };
@@ -356,6 +356,53 @@ struct MediaJob {
     respond: Box<dyn FnOnce(MediaHttpResponse) + Send>,
 }
 
+type SegmentCell = std::sync::OnceLock<Result<Vec<u8>,MediaHttpResponse>>;
+#[derive(Default)]
+struct SegmentCache {
+    binding:Option<(u64,String)>,
+    // A reserva inclui leituras em andamento. O mutex nunca protege E/S.
+    entries:Vec<((i64,i64,u64),Arc<SegmentCell>)>,
+}
+impl SegmentCache {
+    fn reserve(&mut self,binding:(u64,String),key:(i64,i64,u64))->Arc<SegmentCell>{
+        if self.binding.as_ref()!=Some(&binding) {
+            self.entries.clear();
+            self.binding=Some(binding);
+        }
+        if let Some(pos)=self.entries.iter().position(|(k,_)|*k==key){
+            let entry=self.entries.remove(pos);
+            let cell=entry.1.clone();
+            self.entries.push(entry);
+            return cell;
+        }
+        let cell=Arc::new(SegmentCell::new());
+        const LIMIT:u64=24*1024*1024;
+        if key.2<=LIMIT {
+            while self.entries.len()>=4 || self.entries.iter().map(|(k,_)|k.2).sum::<u64>()+key.2>LIMIT {
+                self.entries.remove(0);
+            }
+            self.entries.push((key,cell.clone()));
+        }
+        cell
+    }
+}
+
+#[test]
+fn shared_reads_lru_and_generation(){
+    let mut cache=SegmentCache::default();
+    let get=|c:&mut SegmentCache,id,size|c.reserve((1,"root".into()),(1,id,size));
+    let first=get(&mut cache,1,10);
+    let other=get(&mut cache,2,10);
+    get(&mut cache,3,10);get(&mut cache,4,10);
+    assert!(Arc::ptr_eq(&first,&get(&mut cache,1,10)));
+    get(&mut cache,5,10);
+    assert!(!Arc::ptr_eq(&other,&get(&mut cache,2,10)));
+    get(&mut cache,6,24*1024*1024);
+    assert_eq!(cache.entries.len(),1);
+    let old=get(&mut cache,1,10);
+    assert!(!Arc::ptr_eq(&old,&cache.reserve((2,"root".into()),(1,1,10))));
+}
+
 struct WorkerConnection {
     generation: u64,
     db_path: PathBuf,
@@ -388,7 +435,9 @@ impl MediaReadPool {
         let shutting_down = Arc::new(AtomicBool::new(false));
         let mut workers = Vec::with_capacity(MEDIA_POOL_WORKERS);
 
+        let cache=Arc::new(Mutex::new(SegmentCache::default()));
         for idx in 0..MEDIA_POOL_WORKERS {
+            let cache=cache.clone();
             let worker_rx = Arc::clone(&shared_rx);
             let worker_reader = media_reader.clone();
             let worker_shutdown = Arc::clone(&shutting_down);
@@ -418,12 +467,14 @@ impl MediaReadPool {
                         }
 
                         let response = execute_media_get(
+                            &cache,
                             &worker_reader,
                             &mut cached_conn,
                             job.route,
                             &job.origin,
                             worker_hook.as_deref(),
                         );
+                        if response.status==410 { cache.lock().unwrap().entries.clear(); }
                         (job.respond)(response);
                     }
                 })
@@ -618,6 +669,7 @@ fn ensure_worker_connection<'a>(
 }
 
 fn execute_media_get(
+    cache:&Mutex<SegmentCache>,
     media_reader: &MediaReader,
     cached_conn: &mut Option<WorkerConnection>,
     route: MediaRoute,
@@ -671,6 +723,7 @@ fn execute_media_get(
             segment_id,
             ..
         } => serve_segment(
+            cache,
             media_reader,
             index,
             &root,
@@ -687,6 +740,7 @@ fn execute_media_get(
             segment_id,
             ..
         } => serve_segment(
+            cache,
             media_reader,
             index,
             &root,
@@ -784,6 +838,7 @@ fn serve_init(
 
 #[allow(clippy::too_many_arguments)]
 fn serve_segment(
+    cache:&Mutex<SegmentCache>,
     media_reader: &MediaReader,
     index: &StoreIndex,
     root: &ManagedBufferRoot,
@@ -829,29 +884,27 @@ fn serve_segment(
         hook(route);
     }
 
-    let (mut file, actual_len) = match root.open_verified_read_handle(&seg.rel_path) {
-        Ok(pair) => pair,
-        Err(StoreError::UnsafePath(_)) => {
-            return build_error_response(403, "unsafe media path rejected", Some(origin));
-        }
-        Err(StoreError::NotFound(_)) => {
-            // Segmento marcado ready no índice mas já removido em corrida de FIFO -> 410 Gone.
-            return build_error_response(410, "segment evicted by fifo", Some(origin));
-        }
-        Err(_) => {
-            if is_segment_gone(media_reader, index, current_gen, segment_id) {
-                return build_error_response(410, "segment expired", Some(origin));
-            }
-            return build_error_response(503, "media handle open failed", Some(origin));
+    let cell=cache.lock().unwrap().reserve((current_gen,session.root_path.clone()),(session_id,segment_id,seg.size_bytes));
+    let bytes=cell.get_or_init(|| {
+        let fail=|code,msg| build_error_response(code,msg,Some(origin));
+        let (mut file,len)=root.open_verified_read_handle(&seg.rel_path).map_err(|err|match err{
+            StoreError::UnsafePath(_)=>fail(403,"unsafe media path rejected"),
+            StoreError::NotFound(_)=>fail(410,"segment evicted by fifo"),
+            _=>fail(503,"media handle open failed"),
+        })?;
+        if len!=seg.size_bytes {return Err(fail(422,"segment size mismatch"))}
+        let mut data=vec![0;len as usize];
+        file.read_exact(&mut data).map_err(|_|fail(503,"media read failed"))?;
+        Ok(data)
+    });
+    let bytes=match bytes {
+        Ok(b)=>b,
+        Err(err)=>{
+            cache.lock().unwrap().entries.retain(|(_,c)|!Arc::ptr_eq(c,&cell));
+            if is_segment_gone(media_reader,index,current_gen,segment_id){return build_error_response(410,"segment expired",Some(origin))}
+            return build_error_response(err.status,"segment unavailable",Some(origin))
         }
     };
-
-    if actual_len != seg.size_bytes || actual_len > MAX_FRAGMENT_BYTES {
-        if is_segment_gone(media_reader, index, current_gen, segment_id) {
-            return build_error_response(410, "segment expired", Some(origin));
-        }
-        return build_error_response(422, "segment size mismatch", Some(origin));
-    }
 
     let expected_hash = hex_to_32_bytes(&session.config_hash).ok();
     let ctx = FragmentValidationContext {
@@ -861,7 +914,7 @@ fn serve_segment(
         max_bytes: MAX_FRAGMENT_BYTES,
     };
 
-    let outcome = match project_fragment_single_track_from_reader(&mut file, actual_len, kind, &ctx)
+    let outcome = match project_fragment_single_track_bytes(bytes, kind, &ctx)
     {
         Ok(outcome) => outcome,
         Err(_) => {

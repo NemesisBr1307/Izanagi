@@ -2,8 +2,8 @@ use crate::capture::types::{CaptureError, EncoderMode};
 use crate::engine::config::AppConfig;
 use serde::{Deserialize, Serialize};
 
-/// Duração padrão de GOP fechado alinhado ao tamanho do segmento `.m4s` (~5 segundos).
-pub const DEFAULT_SEGMENT_DURATION_SECS: u32 = 5;
+/// Duração padrão de GOP fechado alinhado ao tamanho do segmento `.m4s` (~2 segundos).
+pub const DEFAULT_SEGMENT_DURATION_SECS: u32 = 2;
 /// Bitrate padrão H.264/AVC (12 Mbps).
 pub const DEFAULT_H264_BITRATE_BPS: u32 = 12_000_000;
 /// Limite inferior de bitrate H.264 configurável (500 kbps).
@@ -1436,7 +1436,7 @@ mod win_mf {
         // Buffer de ~1 segundo em bytes para estabilidade de taxa.
         set_u32(&CODECAPI_AVEncCommonBufferSize, (config.bitrate_bps / 8).max(65_536));
 
-        // GOP fechado alinhado ao tamanho de segmento (~5 s) e B-pictures = 0 (DTS == PTS).
+        // GOP fechado alinhado ao tamanho de segmento (~2 s) e B-pictures = 0 (DTS == PTS).
         set_u32(&CODECAPI_AVEncMPVGOPSize, config.gop_frames());
         set_u32(&CODECAPI_AVEncMPVDefaultBPictureCount, 0);
 

@@ -54,7 +54,7 @@ import {
   MIN_TRIM_HANDLE_HIT_PX,
   MIN_ZOOM_MS_PER_PX,
   panViewportMs,
-  sampleVisibleThumbnailCells,
+  thumbnailSpans, pendingRecordingMs,
   ThumbnailUiLruCache,
   zoomAroundAnchorPx,
 } from "./math";
@@ -121,7 +121,8 @@ export function TimelineWorkspace({
   // Viewport da timeline (zoom 10..6000 ms/px + pan horizontal).
   const trackContainerRef = useRef<HTMLDivElement | null>(null);
   const [viewportWidthPx, setViewportWidthPx] = useState(960);
-  const [msPerPx, setMsPerPx] = useState(200);
+  const [zoom, setMsPerPx] = useState<number | null>(null);
+  const [now,setNow] = useState(Date.now);
   const [scrollMs, setScrollMs] = useState(0);
   const [draggingHandle, setDraggingHandle] = useState<"in" | "out" | "playhead" | null>(null);
 
@@ -142,11 +143,11 @@ export function TimelineWorkspace({
     if (!el || typeof ResizeObserver === "undefined") return;
     const obs = new ResizeObserver((entries) => {
       const w = entries[0]?.contentRect.width;
-      if (w && w > 0) setViewportWidthPx(Math.round(w));
+      if (w && w > 0) setViewportWidthPx(w);
     });
     obs.observe(el);
     return () => obs.disconnect();
-  }, []);
+  }, [axis?.sessionId, Boolean(axis?.segments.length)]);
 
   // Consulta e pagina todo o índice da timeline (inclusive períodos fora da 1ª janela UTC).
   const loadFullTimeline = useCallback(async () => {
@@ -181,15 +182,17 @@ export function TimelineWorkspace({
         return grouped[0]?.sessionId ?? null;
       });
     } catch (err) {
-      onNotify("error", `Falha ao consultar índice da timeline: ${String(err)}`);
+      onNotify("error", `Falha ao carregar gravações: ${String(err)}`);
     }
   }, [runtimeAvailable, onNotify]);
 
+  const manifestNonce = useRef(0);
   // Carrega manifesto paginado completo da sessão selecionada.
   const loadSessionManifest = useCallback(
     async (sessionId: string) => {
       if (!runtimeAvailable) return;
       try {
+        const nonce = ++manifestNonce.current;
         let afterSeq: number | null = null;
         let combined: PlaybackManifestDto | null = null;
         const segById = new Map<string, PlaybackManifestDto["segments"][number]>();
@@ -213,7 +216,7 @@ export function TimelineWorkspace({
           afterSeq = page.nextAfterSeq;
         }
 
-        if (combined) {
+        if (combined && nonce === manifestNonce.current) {
           setManifest(combined);
           setAxis((prevAxis) => {
             const rec = reconcileAxisWithManifest(prevAxis, combined!);
@@ -221,7 +224,7 @@ export function TimelineWorkspace({
           });
         }
       } catch (err) {
-        onNotify("error", `Falha ao carregar manifesto de reprodução: ${String(err)}`);
+        onNotify("error", `Falha ao abrir o vídeo: ${String(err)}`);
       }
     },
     [runtimeAvailable, onNotify]
@@ -245,6 +248,9 @@ export function TimelineWorkspace({
 
     if (prevSessionRef.current !== selectedSessionId) {
       prevSessionRef.current = selectedSessionId;
+      setMsPerPx(null);
+      setScrollMs(0);
+      setSeekRequest(null);
       setSelection(null);
       setThumbnails([]);
       thumbLruRef.current.clear();
@@ -265,10 +271,22 @@ export function TimelineWorkspace({
 
   const minVisualMs = axis ? Math.round(axis.minVisualTimeSec * 1000) : 0;
   const maxVisualMs = axis ? Math.round(axis.maxVisualTimeSec * 1000) : 0;
-  const totalVisualMs = Math.max(0, maxVisualMs);
+  const isSelectedSessionRecording = Boolean(axis && snapshot?.activeSessionState === "recording"
+    && snapshot.activeSessionId === axis.sessionId && axis.sessionId === selectedSessionId);
+  useEffect(() => {
+    if (!isSelectedSessionRecording) return;
+    setNow(Date.now());
+    const timer = window.setInterval(()=>setNow(Date.now()), 200);
+    return ()=>window.clearInterval(timer);
+  }, [isSelectedSessionRecording, maxVisualMs]);
+  const lastEnd = Number(manifest?.segments.at(-1)?.endUtcMs);
+  const pendingMs = pendingRecordingMs(isSelectedSessionRecording, lastEnd, now);
+  const totalVisualMs = maxVisualMs + pendingMs;
+  const msPerPx = zoom ?? computeFitZoomMsPerPx(totalVisualMs-minVisualMs, viewportWidthPx);
   const visibleDurationMs = Math.max(1, viewportWidthPx * msPerPx);
-  const viewStartMs = scrollMs;
-  const viewEndMs = viewStartMs + visibleDurationMs;
+  const viewStartMs = zoom === null ? minVisualMs : scrollMs;
+  const viewEndMs = zoom === null ? totalVisualMs : viewStartMs + visibleDurationMs;
+  const sealedViewEnd = Math.min(maxVisualMs, Math.ceil(viewEndMs));
 
   // Ao carregar nova sessão pela primeira vez, ajusta zoom à sessão e posiciona no fim do último ready.
   useEffect(() => {
@@ -277,9 +295,7 @@ export function TimelineWorkspace({
     const total = Math.round(axis.maxVisualTimeSec * 1000);
     if (atLiveEndRef.current && !selection && !isPlaying) {
       setPlayheadVisualMs(total);
-      const fitZoom = computeFitZoomMsPerPx(Math.max(1_000, total), viewportWidthPx);
-      setMsPerPx(fitZoom);
-      setScrollMs(0);
+
     } else if (playheadVisualMs < minVisualMs) {
       setPlayheadVisualMs(minVisualMs);
     }
@@ -290,7 +306,7 @@ export function TimelineWorkspace({
         setSelection(null);
         onNotify(
           "warning",
-          "A seleção anterior expirou pelo limite de retenção FIFO e foi limpa."
+          "A seleção anterior expirou pelo limite de armazenamento e foi limpa."
         );
       } else if (selection.inVisualMs < minVisualMs) {
         setSelection({
@@ -310,7 +326,7 @@ export function TimelineWorkspace({
     const fromOrig = visualMsToOriginalMs(axis, Math.max(minVisualMs, viewStartMs), "in");
     const toOrig = visualMsToOriginalMs(
       axis,
-      Math.min(maxVisualMs, Math.ceil(viewEndMs)),
+      sealedViewEnd,
       "out"
     );
 
@@ -354,7 +370,7 @@ export function TimelineWorkspace({
     }, 60);
 
     return () => window.clearTimeout(timer);
-  }, [runtimeAvailable, axis, minVisualMs, maxVisualMs, viewStartMs, viewEndMs]);
+  }, [runtimeAvailable, axis, minVisualMs, maxVisualMs, viewStartMs, sealedViewEnd]);
 
   const cellCount = useMemo(
     () => computeThumbnailCellCount(viewportWidthPx),
@@ -363,11 +379,11 @@ export function TimelineWorkspace({
 
   const sampledCells = useMemo(() => {
     if (!axis || axis.segments.length === 0) return [];
-    const cells = sampleVisibleThumbnailCells(
+    const cells = thumbnailSpans(
       axis,
       thumbnails,
       viewStartMs,
-      viewEndMs,
+      sealedViewEnd,
       cellCount
     );
     const lru = thumbLruRef.current;
@@ -382,7 +398,7 @@ export function TimelineWorkspace({
       }
     }
     return cells;
-  }, [axis, thumbnails, viewStartMs, viewEndMs, cellCount]);
+  }, [axis, thumbnails, viewStartMs, sealedViewEnd, cellCount]);
 
   const fallbackThumbUrl = useMemo(() => {
     const firstWithThumb = sampledCells.find((c) => c.resolvedUrl);
@@ -463,8 +479,8 @@ export function TimelineWorkspace({
   }, [axis, playheadVisualMs, minVisualMs, maxVisualMs]);
 
   const visualMsToPx = useCallback(
-    (ms: number) => (ms - scrollMs) / msPerPx,
-    [scrollMs, msPerPx]
+    (ms: number) => (ms - viewStartMs) / msPerPx,
+    [viewStartMs, msPerPx]
   );
 
   const clientXToVisualMs = useCallback(
@@ -472,9 +488,9 @@ export function TimelineWorkspace({
       const rect = trackContainerRef.current?.getBoundingClientRect();
       if (!rect) return playheadVisualMs;
       const relX = clamp(clientX - rect.left, 0, rect.width);
-      return clamp(Math.round(scrollMs + relX * msPerPx), minVisualMs, maxVisualMs);
+      return clamp(Math.round(viewStartMs + relX * msPerPx), minVisualMs, maxVisualMs);
     },
-    [scrollMs, msPerPx, minVisualMs, maxVisualMs, playheadVisualMs]
+    [viewStartMs, msPerPx, minVisualMs, maxVisualMs, playheadVisualMs]
   );
 
   // Roda = zoom ancorado no cursor; Shift + Roda = pan horizontal.
@@ -644,11 +660,9 @@ export function TimelineWorkspace({
     onExportTriggered,
   ]);
 
-  const isSelectedSessionRecording =
-    selectedSession?.sessionState === "recording" &&
-    snapshot?.activeSessionId === selectedSession?.sessionId;
 
-  const maxScrollMs = Math.max(0, totalVisualMs - visibleDurationMs);
+
+  const maxScrollMs = zoom === null ? 0 : Math.max(0, totalVisualMs - visibleDurationMs);
   const handleHitboxes = useMemo(() => {
     if (!selection || !axis || selection.sessionId !== axis.sessionId) return null;
     const inPx = visualMsToPx(selection.inVisualMs);
@@ -661,7 +675,7 @@ export function TimelineWorkspace({
   }, [selection, axis, visualMsToPx]);
 
   return (
-    <main className="flex flex-1 flex-col gap-3 overflow-auto p-4">
+    <main className="flex flex-1 min-h-0 flex-col gap-1 overflow-hidden px-2 pb-2">
       {/* Player MSE 16:9 */}
       <MsePlayer
         manifest={manifest}
@@ -685,7 +699,7 @@ export function TimelineWorkspace({
       />
 
       {/* Painel estilo Steam: seletor de sessão, régua, miniaturas, alças e exportação 1-clique */}
-      <section className="flex flex-col gap-3 rounded-md border border-border-subtle bg-bg-surface p-3.5">
+      <section className="flex shrink-0 flex-col gap-2 rounded-md border border-border-subtle bg-bg-surface p-2">
         {/* Linha 1: Seletor de sessão + controles de zoom e atalhos */}
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex flex-wrap items-center gap-2.5 min-w-0">
@@ -723,11 +737,11 @@ export function TimelineWorkspace({
                   {selectedSession.width}×{selectedSession.height}
                 </span>
                 <span>·</span>
-                <span className="tabular-nums">{selectedSession.segmentCount} seg</span>
+                <span className="tabular-nums">{formatDurationCompact(selectedSession.totalRecordedMs)}</span>
                 {isSelectedSessionRecording && (
                   <span className="ml-1 inline-flex items-center gap-1 text-recording font-medium">
                     <Radio className="h-3 w-3" aria-hidden="true" />
-                    Gravando cauda
+                    Gravando agora
                   </span>
                 )}
               </span>
@@ -803,7 +817,7 @@ export function TimelineWorkspace({
               type="button"
               onClick={() => {
                 if (!axis) return;
-                setMsPerPx(computeFitZoomMsPerPx(Math.max(1_000, totalVisualMs), viewportWidthPx));
+                setMsPerPx(null);
                 setScrollMs(0);
               }}
               disabled={!axis || axis.segments.length === 0}
@@ -822,15 +836,17 @@ export function TimelineWorkspace({
           <div className="flex flex-col items-center justify-center rounded border border-dashed border-border-subtle bg-bg-base/70 py-8 text-center">
             <Film className="mb-2 h-6 w-6 text-text-secondary/70" aria-hidden="true" />
             <p className="text-xs font-medium text-text-primary">
-              Timeline aguardando segmentos selados
+              Aguardando a primeira gravação
             </p>
             <p className="mt-0.5 max-w-md text-[11px] text-text-secondary">
-              Use Retomar captura na barra superior ou inicie um jogo autorizado para gravar no
-              buffer circular.
+              Ative a captura na barra superior e abra um jogo.
             </p>
           </div>
         ) : (
           <div className="flex flex-col gap-1.5">
+            <div ref={trackContainerRef} className="relative overflow-hidden pb-3 pt-1 touch-none cursor-crosshair"
+              onWheel={handleWheel} onPointerDown={handleTrackPointerDown} onPointerMove={handlePointerMove}
+              onPointerCancel={handlePointerUp} onPointerUp={handlePointerUp}>
             {/* Régua cumulativa MM:SS */}
             <div className="relative h-5 select-none overflow-hidden border-b border-border-subtle/80 text-[10px] font-mono tabular-nums text-text-secondary">
               {rulerTicks.map((tick) => {
@@ -851,60 +867,35 @@ export function TimelineWorkspace({
 
             {/* Faixa interativa de miniaturas, pausas, seleção e playhead */}
             <div
-              ref={trackContainerRef}
-              onWheel={handleWheel}
-              onPointerDown={handleTrackPointerDown}
-              onPointerMove={handlePointerMove}
-              onPointerUp={handlePointerUp}
               role="region"
               aria-label="Linha do tempo de gravação"
-              className="relative h-20 select-none overflow-hidden rounded border border-border-subtle bg-bg-base cursor-crosshair touch-none"
+              className="relative mt-1 h-16 select-none bg-bg-base"
             >
-              {/* Células de miniaturas (1..64), via <img crossOrigin="anonymous"> direto */}
-              <div className="flex h-full w-full">
-                {sampledCells.map((cell) => (
-                  <div
-                    key={cell.cellIndex}
-                    className="relative h-full flex-1 border-r border-border-subtle/35 last:border-r-0 overflow-hidden bg-bg-base"
-                  >
-                    {cell.resolvedUrl ? (
-                      <img
-                        src={cell.resolvedUrl}
-                        crossOrigin="anonymous"
-                        alt=""
-                        draggable={false}
-                        loading="lazy"
-                        className="h-full w-full object-cover opacity-85"
-                      />
-                    ) : (
-                      <div
-                        className="flex h-full w-full items-center justify-center bg-bg-elevated/35"
-                        aria-hidden="true"
-                      >
-                        <span className="h-1 w-3 rounded-full bg-border-subtle" />
-                      </div>
-                    )}
-                  </div>
-                ))}
-              </div>
+              {sampledCells.map(cell => (
+                <img key={cell.thumbnail.thumbnailId} src={cell.resolvedUrl} alt="" crossOrigin="anonymous"
+                  draggable={false} loading="lazy" className="absolute inset-y-0 h-full object-cover opacity-85"
+                  style={{left:visualMsToPx(cell.left),width:(cell.right-cell.left)/msPerPx}}/>
+              ))}
 
               {/* Faixa expirada pelo FIFO (se minVisualMs > viewStartMs) */}
               {minVisualMs > viewStartMs && (
                 <div
                   className="pointer-events-none absolute inset-y-0 left-0 border-r border-amber-500/50 bg-bg-base/80"
                   style={{ width: `${clamp(visualMsToPx(minVisualMs), 0, viewportWidthPx)}px` }}
-                  title="Trecho anterior expirado pelo limite de retenção FIFO"
+                  title="Trecho anterior expirado pelo limite de armazenamento"
                 />
               )}
 
               {/* Região em gravação (cauda aberta indisponível para seleção) */}
-              {isSelectedSessionRecording && maxVisualMs < viewEndMs && (
+              {pendingMs > 0 && maxVisualMs < viewEndMs && (
                 <div
-                  className="pointer-events-none absolute inset-y-0 right-0 flex items-center justify-center border-l border-recording/60 bg-recording/10 text-[10px] font-medium text-red-200"
+                  className="absolute inset-y-0 z-40 cursor-not-allowed flex items-center justify-center border-l border-recording/60 bg-recording/10 text-[10px] font-medium text-red-200"
                   style={{
-                    left: `${clamp(visualMsToPx(maxVisualMs), 0, viewportWidthPx)}px`,
+                    left: visualMsToPx(maxVisualMs), width: pendingMs/msPerPx,
+                    backgroundImage: "repeating-linear-gradient(135deg, transparent 0 5px, rgb(248 113 113 / 30%) 5px 8px)",
                   }}
-                  title="Segmento aberto em gravação — indisponível para seleção até ser selado"
+                  onPointerDown={event=>event.stopPropagation()}
+                  title="Gravando agora. Aguarde para selecionar."
                 >
                   <span className="truncate px-2">Em gravação</span>
                 </div>
@@ -930,7 +921,7 @@ export function TimelineWorkspace({
               {handleHitboxes && (
                 <>
                   <div
-                    className="pointer-events-none absolute inset-y-0 z-10 border-y-2 border-accent bg-accent/22"
+                    className="pointer-events-none absolute -inset-y-1 z-10 border-[3px] border-blue-400 bg-blue-500/30"
                     style={{
                       left: `${clamp(handleHitboxes.inPx, 0, viewportWidthPx)}px`,
                       width: `${Math.max(
@@ -959,10 +950,10 @@ export function TimelineWorkspace({
                         handleHitboxes.hitboxes[0][1] - handleHitboxes.hitboxes[0][0]
                       )}px`,
                     }}
-                    className="absolute inset-y-0 z-20 flex cursor-ew-resize items-center justify-center group"
+                    className="absolute -inset-y-1 z-20 flex cursor-ew-resize items-center justify-center group"
                     title="Arrastar início do clipe (atalho [)"
                   >
-                    <div className="h-full w-1.5 rounded-l bg-accent group-hover:bg-accent-hover" />
+                    <div className="h-full w-2.5 rounded-l bg-accent group-hover:bg-accent-hover" />
                   </div>
 
                   {/* Alça Out (`]`) */}
@@ -983,24 +974,25 @@ export function TimelineWorkspace({
                         handleHitboxes.hitboxes[1][1] - handleHitboxes.hitboxes[1][0]
                       )}px`,
                     }}
-                    className="absolute inset-y-0 z-20 flex cursor-ew-resize items-center justify-center group"
+                    className="absolute -inset-y-1 z-20 flex cursor-ew-resize items-center justify-center group"
                     title="Arrastar fim do clipe (atalho ])"
                   >
-                    <div className="h-full w-1.5 rounded-r bg-accent group-hover:bg-accent-hover" />
+                    <div className="h-full w-2.5 rounded-r bg-accent group-hover:bg-accent-hover" />
                   </div>
                 </>
               )}
 
               {/* Playhead branco (Spec §6.1) */}
               <div
-                className="pointer-events-none absolute inset-y-0 z-30 w-0.5 bg-white shadow-[0_0_6px_rgba(255,255,255,0.65)]"
+                className="pointer-events-none absolute -top-6 -bottom-2 z-30 w-0.5 -translate-x-1/2 bg-white shadow-[0_0_6px_rgba(255,255,255,0.65)]"
                 style={{ left: `${visualMsToPx(playheadVisualMs)}px` }}
               >
-                <div className="h-2.5 w-2.5 -translate-x-[4px] -translate-y-0.5 rotate-45 bg-white" />
+                <div className="h-3.5 w-3 -translate-x-[5px] rounded-t-sm rounded-b-full bg-white" />
               </div>
             </div>
 
             {/* Barra de pan horizontal */}
+            </div>
             {maxScrollMs > 0 && (
               <div className="flex items-center gap-2 text-[11px] text-text-secondary">
                 <span>Pan</span>
@@ -1051,7 +1043,7 @@ export function TimelineWorkspace({
                   <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[11px] text-text-secondary">
                     {pauseAnalysis && pauseAnalysis.predictedIdrOffsetMs >= 100 && (
                       <span>
-                        Ajuste previsível ao IDR anterior: −
+                        O clipe pode começar antes em até{" "}
                         {(pauseAnalysis.predictedIdrOffsetMs / 1000).toFixed(1).replace(".", ",")} s
                       </span>
                     )}
@@ -1063,7 +1055,7 @@ export function TimelineWorkspace({
                     )}
                     {pauseAnalysis && pauseAnalysis.requiresSplitFallback && (
                       <span className="text-amber-200">
-                        Trecho com interrupção de captura: será dividido por run (_part01, _part02)
+                        A gravação foi interrompida. O clipe será salvo em partes.
                       </span>
                     )}
                     {lastExportResult && (
@@ -1104,7 +1096,7 @@ export function TimelineWorkspace({
                     : "text-text-secondary hover:text-text-primary"
                 }`}
               >
-                Mixado
+                Som combinado
               </button>
               <button
                 type="button"

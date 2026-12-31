@@ -367,12 +367,12 @@ export function reconcileAxisWithManifest(
   const primingNotices: string[] = [];
   if (runs.some((r) => r.primingSource === "v1_fallback_1024")) {
     primingNotices.push(
-      "Priming AAC estimado em 1.024 amostras para segmento legado v1 (sem metadado explícito)."
+      "Ajustamos o áudio desta gravação antiga."
     );
   }
   if (runs.some((r) => r.primingSource === "indeterminate")) {
     primingNotices.push(
-      "Priming AAC de origem indeterminada em um trecho; sincronia de áudio pode variar alguns milissegundos."
+      "O áudio pode ficar ligeiramente fora de sincronia."
     );
   }
 

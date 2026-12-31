@@ -6,13 +6,13 @@ import {
   type TimelineSegmentDto,
 } from "../bridge/types";
 import { resolveMediaUrl } from "../bridge/mediaUrl";
-import { visualMsToOriginalMs, type VisualAxisState } from "../player/axis";
+import { originalMsToVisualMs, visualMsToOriginalMs, type VisualAxisState } from "../player/axis";
 
 export const MIN_ZOOM_MS_PER_PX = 10;
 export const MAX_ZOOM_MS_PER_PX = 6_000;
 export const DEFAULT_CLIP_SELECTION_MS = 30_000;
 export const MIN_TRIM_DURATION_MS = 500;
-export const MIN_TRIM_HANDLE_HIT_PX = 16;
+export const MIN_TRIM_HANDLE_HIT_PX = 24;
 export const MIN_THUMB_CELLS = 1;
 export const MAX_THUMB_CELLS = 64;
 export const THUMB_LRU_MAX_ITEMS = 128;
@@ -191,9 +191,7 @@ export function computeFitZoomMsPerPx(
   totalVisualMs: number,
   viewportWidthPx: number
 ): number {
-  const width = Math.max(100, viewportWidthPx);
-  const dur = Math.max(1_000, totalVisualMs);
-  return clamp(dur / width, MIN_ZOOM_MS_PER_PX, MAX_ZOOM_MS_PER_PX);
+  return Math.max(1,totalVisualMs) / Math.max(1,viewportWidthPx);
 }
 
 /**
@@ -397,6 +395,31 @@ export function sampleVisibleThumbnailCells(
   }
 
   return cells;
+}
+
+export function pendingRecordingMs(active: boolean, endUtcMs: number, now: number) {
+  return active && endUtcMs > 0 ? clamp(now - endUtcMs, 0, 1999) : 0;
+}
+
+// Posiciona cada imagem na hora real, no mesmo eixo das pausas e da seleção.
+export function thumbnailSpans(axis: VisualAxisState, items: readonly ThumbnailItemDto[],
+  start: number, end: number, count: number) {
+  const sealed = Math.min(end, Math.round(axis.maxVisualTimeSec * 1000));
+  const step = (sealed - start) / Math.max(1,count);
+  if (step <= 0) return [];
+  const buckets = new Map<number, { left: number; resolvedUrl: string; thumbnail: ThumbnailItemDto }>();
+  for (const thumbnail of items) {
+    if (thumbnail.sessionId !== axis.sessionId) continue;
+    const left = originalMsToVisualMs(axis,parseDecimalMs(thumbnail.timestampMs));
+    if (left < Math.max(start,axis.minVisualTimeSec*1000) || left >= sealed) continue;
+    const bucket = Math.floor((left-start)/step);
+    if (buckets.has(bucket)) continue;
+    try {
+      buckets.set(bucket,{left, thumbnail, resolvedUrl:resolveMediaUrl(thumbnail.url)});
+    } catch { continue; }
+  }
+  const spans = Array.from(buckets.values()).sort((a,b)=>a.left-b.left);
+  return spans.map((item,i)=>({...item,right:Math.min(sealed,spans[i+1]?.left ?? sealed,item.left+Math.max(step,2000))}));
 }
 
 export interface ThumbnailLruEntry {

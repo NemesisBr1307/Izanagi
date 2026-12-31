@@ -431,7 +431,7 @@ export function useIzanagiState() {
           res.recordingActive ? "success" : "info",
           res.recordingActive
             ? "Captura rearmada. Aguardando ou gravando janela de jogo."
-            : "Captura pausada manualmente e sessão atual selada."
+            : "Captura pausada manualmente e sessão atual encerrada."
         ),
       });
       await refreshSnapshot();

@@ -96,7 +96,7 @@ describe("Lote 4 — Configurações (rascunho sujo, conflitos, pipeline, orçam
     st = settingsDraftReducer(st, { type: "EXTERNAL_CONFIG_CHANGED", revision: "6" });
     expect(st.dirty).toBe(true);
     expect(st.draft?.retention_secs).toBe(3600);
-    expect(st.externalRevisionNotice).toContain("revisão 6");
+    expect(st.externalRevisionNotice).toContain("preservadas");
 
     // Mesmo um reload LOADED com revisão 6 NÃO sobrescreve o rascunho sujo.
     st = settingsDraftReducer(st, {
@@ -266,6 +266,7 @@ describe("Lote 4 — Medidor VU de microfone sob demanda (Spec §6.5)", () => {
     // Usuário clica explicitamente em "Testar microfone".
     await controller.start(cfg.audio.mic_gain, cfg.audio.mic_muted);
     expect(startMicTest).toHaveBeenCalledTimes(1);
+    expect(startMicTest).toHaveBeenCalledWith(expect.objectContaining({monitor:false}));
     expect(cfg.audio.microphone_enabled).toBe(false);
 
     // Recebe amostra de pico com clipping.
@@ -273,6 +274,7 @@ describe("Lote 4 — Medidor VU de microfone sob demanda (Spec §6.5)", () => {
       testId: "77",
       dbfs: -0.4,
       peakHoldDbfs: -0.4,
+      rmsDbfs: -12,
       normalizedLevel: 0.99,
       normalizedPeakHold: 0.99,
       band: "red",

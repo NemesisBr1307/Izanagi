@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useLayoutEffect, useCallback, useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
   Pause,
@@ -74,7 +74,7 @@ export function MsePlayer({
   onManifestStaleRef.current = onManifestStale;
 
   // Inicializa controlador MSE com limpeza 100% idempotente sob React 19 StrictMode.
-  useEffect(() => {
+  useLayoutEffect(() => {
     const videoEl = videoRef.current;
     if (!videoEl) return;
 
@@ -98,6 +98,10 @@ export function MsePlayer({
     const scheduleFrame = () => {
       if (!videoWithRvfc.requestVideoFrameCallback) return;
       rvfcId = videoWithRvfc.requestVideoFrameCallback(() => {
+        if (controller.isSeeking() || videoEl.seeking) {
+          if (!videoEl.paused) scheduleFrame();
+          return;
+        }
         const ms = Math.round(videoEl.currentTime * 1000);
         onPlayheadChangeRef.current(ms);
         controller.onPlaybackProgress(videoEl.currentTime);
@@ -108,6 +112,7 @@ export function MsePlayer({
     };
 
     const handleTimeUpdate = () => {
+      if (controller.isSeeking() || videoEl.seeking) return;
       const ms = Math.round(videoEl.currentTime * 1000);
       onPlayheadChangeRef.current(ms);
       controller.onPlaybackProgress(videoEl.currentTime);
@@ -155,13 +160,13 @@ export function MsePlayer({
   }, [muted, volume]);
 
   // Aplica manifesto (inicial, novo segmento ou FIFO sem recriar MediaSource).
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!manifest || !controllerRef.current) return;
     void controllerRef.current.applyManifest(manifest);
   }, [manifest]);
 
   // Aplica seeks explícitos vindos da timeline/teclado.
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!seekRequest || !controllerRef.current) return;
     void controllerRef.current.seekToVisualSec(seekRequest.visualMs / 1000);
   }, [seekRequest]);
@@ -208,14 +213,14 @@ export function MsePlayer({
   const hasMedia = Boolean(axis && axis.segments.length > 0);
 
   return (
-    <div className="flex flex-col rounded-md border border-border-subtle bg-bg-surface overflow-hidden">
+    <div className="flex flex-1 min-h-0 flex-col rounded-md border border-border-subtle bg-bg-surface overflow-hidden">
       {/* Palco 16:9 preservando aspecto sem deformar */}
-      <div className="relative mx-auto flex w-full max-h-[48vh] aspect-video items-center justify-center bg-[#07090E]">
+      <div className="relative flex flex-1 min-h-0 w-full items-center justify-center bg-[#07090E]">
         <video
           ref={videoRef}
           playsInline
           preload="none"
-          className={`h-full w-full object-contain ${
+          className={`absolute inset-0 h-full w-full object-contain ${
             status.phase === "fallback" ? "hidden" : "block"
           }`}
         />
@@ -223,11 +228,10 @@ export function MsePlayer({
         {!hasMedia && status.phase !== "fallback" && (
           <div className="absolute inset-0 flex flex-col items-center justify-center p-6 text-center">
             <p className="text-sm font-medium text-text-primary">
-              Nenhuma gravação selada selecionada
+              Nenhuma gravação selecionada
             </p>
             <p className="mt-1 max-w-sm text-xs text-text-secondary">
-              Mantenha a captura armada na barra superior. Assim que um jogo autorizado selar o
-              primeiro segmento, o player e a timeline aparecem aqui.
+              Ative a captura e abra um jogo. Os primeiros segundos aparecerão aqui.
             </p>
           </div>
         )}
@@ -248,7 +252,7 @@ export function MsePlayer({
             </div>
             <p className="max-w-lg text-xs text-text-secondary">
               {status.errorReason ??
-                "Erro ao decodificar fluxo MSE. A timeline e a exportação permanecem ativas."}
+                "Falha ao reproduzir o vídeo. A timeline e a exportação permanecem ativas."}
             </p>
             <button
               type="button"

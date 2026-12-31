@@ -248,6 +248,7 @@ pub struct StorageEstimate {
 impl AppConfig {
     /// Normaliza caminhos e listas de regras (sem duplicatas, minúsculas e separadores padronizados).
     pub fn normalize(&mut self) {
+        if self.audio.mic_gain.is_finite() && self.audio.mic_gain > 2. { self.audio.mic_gain=2.; }
         self.buffer_root = sanitize_root_path(&self.buffer_root);
         self.export_root = sanitize_root_path(&self.export_root);
         self.allowlist = normalize_rule_list(&self.allowlist);

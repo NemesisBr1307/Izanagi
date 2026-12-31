@@ -1158,6 +1158,7 @@ pub struct StartMicTestDto {
 pub struct MicLevelDto {
     pub test_id: String,
     pub dbfs: Option<f32>,
+    pub rms_dbfs: Option<f32>,
     pub peak_hold_dbfs: Option<f32>,
     pub normalized_level: f32,
     pub normalized_peak_hold: f32,
@@ -1871,6 +1872,7 @@ pub fn start_mic_test(
     state: State<'_, AppState>,
     draft_gain: Option<f32>,
     draft_muted: Option<bool>,
+    monitor: Option<bool>,
     on_level: Channel<MicLevelDto>,
 ) -> Result<StartMicTestDto, String> {
     let generation = ensure_main_caller(&window, &state)?;
@@ -1878,7 +1880,7 @@ pub fn start_mic_test(
     let muted = draft_muted.unwrap_or(false);
     let (test_id, stop_flag) = state.mic_test.start_new(generation);
 
-    let telemetry = state.handle.active_mic_telemetry();
+    let gain=if muted || !gain.is_finite(){0.}else{gain.clamp(0.,2.)};
     let lifecycle = Arc::clone(&state.lifecycle);
     let mic_controller = Arc::clone(&state.mic_test);
 
@@ -1886,6 +1888,7 @@ pub fn start_mic_test(
         .name(format!("izanagi-mic-test-{test_id}"))
         .spawn(move || {
             let mut on_demand = OnDemandMicMeter::new();
+            on_demand.start_test(gain,monitor.unwrap_or(false),Arc::clone(&stop_flag));
             let mut vu = MicVuMeterState::new();
             let mut last_tick = Instant::now();
             let test_id_str = test_id.to_string();
@@ -1906,21 +1909,9 @@ pub fn start_mic_test(
                 let dt_ms = now.saturating_duration_since(last_tick).as_millis() as u64;
                 last_tick = now;
 
-                let (raw_peak, device_name, using_active_capture, error) =
-                    if let Some((peak, name)) = telemetry.read_snapshot() {
-                        if on_demand.is_running() {
-                            on_demand.stop();
-                        }
-                        (peak, name, true, None)
-                    } else {
-                        if !on_demand.is_running() {
-                            on_demand.ensure_started();
-                        }
-                        let sample = on_demand.sample();
-                        (sample.peak_linear, sample.device_name, false, sample.error)
-                    };
-
-                vu.update(raw_peak, gain, muted, dt_ms.max(1));
+                let sample=on_demand.sample();
+                let rms=izanagi_core::audio::vu::linear_to_dbfs(sample.rms_linear);
+                vu.update(sample.peak_linear, 1., false, dt_ms.max(1));
 
                 let dto = MicLevelDto {
                     test_id: test_id_str.clone(),
@@ -1931,9 +1922,10 @@ pub fn start_mic_test(
                     band: vu_band_str(vu.band()),
                     clipping: vu.is_clipping(),
                     readout: vu.readout(),
-                    device_name,
-                    using_active_capture,
-                    error,
+                    rms_dbfs:rms.is_finite().then_some(rms),
+                    device_name:sample.device_name,
+                    using_active_capture:false,
+                    error:sample.error,
                 };
 
                 if on_level.send(dto).is_err() {

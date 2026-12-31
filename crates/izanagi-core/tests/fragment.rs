@@ -187,8 +187,8 @@ fn assembler_drops_leading_p_frames_and_enforces_idr_start_on_initial_and_resume
     // Só emite uma vez por sessão.
     assert!(assembler.take_pending_init_config().is_none());
 
-    // Alimenta P-frames até 4,983 s: ainda não pede IDR.
-    for frame in 1..300u64 {
+    // Alimenta P-frames até 1,983 s: ainda não pede IDR.
+    for frame in 1..120u64 {
         let pts = frame * 1_500;
         assert!(!assembler.should_request_idr(pts));
         let p = synthetic_annex_b_p_frame(false, (frame & 0xFF) as u8);
@@ -198,20 +198,20 @@ fn assembler_drops_leading_p_frames_and_enforces_idr_start_on_initial_and_resume
             .is_none());
     }
 
-    // Em t = 5,0 s (450_000 ticks), assembler sinaliza solicitação de IDR para o encoder.
+    // Em t = 2,0 s (180_000 ticks), assembler sinaliza solicitação de IDR para o encoder.
     assert!(assembler.should_request_idr(DEFAULT_SEGMENT_DURATION_90K));
     let idr1 = synthetic_annex_b_idr(false, false, 0x02);
     let seg1 = assembler
-        .push_annex_b_packet(&idr1, DEFAULT_SEGMENT_DURATION_90K, start_utc + 5_000)
+        .push_annex_b_packet(&idr1, DEFAULT_SEGMENT_DURATION_90K, start_utc + 2_000)
         .unwrap()
-        .expect("segmento 1 fechado exatamente na fronteira de 5 s");
+        .expect("segmento 1 fechado exatamente na fronteira de 2 s");
 
     assert_eq!(seg1.seq, 1);
     assert_eq!(seg1.run_no, 1);
     assert_eq!(seg1.break_reason, BreakReason::Initial);
     assert_eq!(seg1.base_video_pts_90k, 0);
     assert_eq!(seg1.total_duration_90k, DEFAULT_SEGMENT_DURATION_90K);
-    assert_eq!(seg1.video_track.samples.len(), 300);
+    assert_eq!(seg1.video_track.samples.len(), 120);
     assert_eq!(seg1.video_track.samples[0].flags, SAMPLE_FLAG_SYNC_IDR);
     assert!(avcc_contains_idr(&seg1.video_track.samples[0].data).unwrap());
     assert_eq!(seg1.video_track.samples[1].flags, SAMPLE_FLAG_NON_SYNC);
@@ -255,7 +255,9 @@ fn assembler_drops_leading_p_frames_and_enforces_idr_start_on_initial_and_resume
 fn video_timestamp_sequencer_handles_60fps_to_1fps_static_menu_and_back_without_drift() {
     let origin_100ns = 50_000_000_000i64;
     let mut seq = VideoTimestampSequencer::with_origin_100ns(60, origin_100ns);
-    let mut assembler = VideoFragmentAssembler::new(VideoAssemblerConfig::new(1920, 1080, 60));
+    let mut legacy = VideoAssemblerConfig::new(1920, 1080, 60);
+    legacy.target_segment_duration_ms = 5_000;
+    let mut assembler = VideoFragmentAssembler::new(legacy);
     let start_utc = 1_735_100_000_000i64;
     let mut sealed_segments = Vec::new();
 
@@ -381,6 +383,7 @@ fn software_h264_fallback_is_strictly_opt_in_and_ranks_vendor_hw_first() {
     assert!(!default_cfg.allow_software_h264);
     let enc_cfg = H264EncoderConfig::from_app_config(&default_cfg, 1920, 1080);
     assert!(!enc_cfg.allow_software_fallback);
+    assert_eq!(DEFAULT_SEGMENT_DURATION_SECS, 2);
     assert_eq!(enc_cfg.gop_frames(), default_cfg.fps * DEFAULT_SEGMENT_DURATION_SECS);
     enc_cfg.validate().expect("config padrão válida");
 
@@ -439,7 +442,7 @@ fn end_to_end_annex_b_to_m4s_ring_persistence_and_verification() {
     let mut config_hash_bytes: Option<[u8; 32]> = None;
     let mut published = Vec::new();
 
-    // Gera 10,5 segundos de vídeo a 60 fps (2 segmentos completos de 5 s + 1 segmento final de 0,5 s).
+    // Gera 10,5 segundos de vídeo a 60 fps (5 segmentos completos de 2 s + 1 segmento final de 0,5 s).
     for f in 0..=630i64 {
         let t_100ns = origin_100ns + (f * HNS_PER_SECOND) / 60;
         let norm = sequencer.normalize_frame(t_100ns).unwrap();
@@ -524,7 +527,7 @@ fn end_to_end_annex_b_to_m4s_ring_persistence_and_verification() {
         published.push(pub_seg);
     }
 
-    assert_eq!(published.len(), 3);
+    assert_eq!(published.len(), 6);
 
     // Verifica cada arquivo .m4s diretamente do disco: BMFF + uuid SHA-256 + primeira amostra IDR AVCC no mdat!
     for (idx, seg) in published.iter().enumerate() {

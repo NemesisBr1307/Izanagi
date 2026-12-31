@@ -9,7 +9,7 @@ import {
   type VisualAxisState,
 } from "./axis";
 
-export const MAX_CONCURRENT_MEDIA_REQUESTS = 2;
+export const MAX_CONCURRENT_MEDIA_REQUESTS = 4;
 export const MAX_PENDING_MEDIA_BYTES = 32 * 1024 * 1024; // 32 MiB
 export const BUFFER_BEHIND_SEC = 15;
 export const BUFFER_AHEAD_SEC = 30;
@@ -312,6 +312,8 @@ export class DualBufferMseController {
   private lastAudioRunNo: number | null = null;
   private initialSeekApplied = false;
   private scheduling = false;
+  private seekSequence = 0;
+  private pendingSeek: number | null = null;
 
   constructor(
     video: VideoElementLike,
@@ -377,7 +379,7 @@ export class DualBufferMseController {
       const cutSec = reconciled.evictBeforeSec;
       this.enqueueBufferRemove("video", 0, cutSec);
       this.enqueueBufferRemove("audio", 0, cutSec);
-      if (this.video.currentTime < cutSec) {
+      if ((this.pendingSeek ?? this.video.currentTime) < cutSec) {
         this.notice = "O trecho anterior expirou pelo limite de retenção; reposicionado no início disponível.";
         await this.seekToVisualSec(cutSec);
       }
@@ -405,70 +407,47 @@ export class DualBufferMseController {
   async seekToVisualSec(targetSec: number): Promise<void> {
     if (this.disposed || !this.axis || this.axis.segments.length === 0) return;
 
-    const clamped = Math.max(
-      this.axis.minVisualTimeSec,
-      Math.min(this.axis.maxVisualTimeSec, targetSec)
-    );
-
-    const videoAlreadyBuffered = this.videoSb
-      ? isTimeBuffered(this.videoSb.buffered, clamped)
-      : false;
-    const audioAlreadyBuffered = this.audioSb
-      ? isTimeBuffered(this.audioSb.buffered, clamped)
-      : false;
-
-    if (!videoAlreadyBuffered || !audioAlreadyBuffered) {
-      this.abortInFlightFetches();
-      this.videoQueue?.clearPending();
-      this.audioQueue?.clearPending();
-
-      const seg = findSegmentAtVisualSec(this.axis, clamped);
-      if (seg) {
-        if (!videoAlreadyBuffered) {
-          this.appendedVideoSeqs.delete(seg.seq);
-        }
-        if (!audioAlreadyBuffered) {
-          this.appendedAudioSeqs.delete(seg.seq);
-        }
-        await this.ensureInitSegmentsLoaded();
-        // Se precisar cobrir AU de áudio atravessando a borda anterior, agenda o fragmento anterior no mesmo run.
-        const segIdx = this.axis.segments.findIndex((s) => s.seq === seg.seq);
-        if (segIdx > 0 && !audioAlreadyBuffered) {
-          const prevSeg = this.axis.segments[segIdx - 1];
-          const prevAudioBuffered = this.audioSb
-            ? isTimeBuffered(
-                this.audioSb.buffered,
-                Math.max(prevSeg.visualStartSec, prevSeg.visualEndSec - 0.1)
-              )
-            : false;
-          if (!prevAudioBuffered) {
-            this.appendedAudioSeqs.delete(prevSeg.seq);
-          }
-          if (
-            prevSeg.runNo === seg.runNo &&
-            !this.appendedAudioSeqs.has(prevSeg.seq) &&
-            !this.mixAbsentSeqs.has(prevSeg.seq)
-          ) {
-            await this.fetchAndQueueSegment("audio", prevSeg);
-          }
-        }
-        await Promise.all([
-          !videoAlreadyBuffered ? this.fetchAndQueueSegment("video", seg) : Promise.resolve(),
-          !audioAlreadyBuffered && !this.mixAbsentSeqs.has(seg.seq)
-            ? this.fetchAndQueueSegment("audio", seg)
-            : Promise.resolve(),
-        ]);
+    const seq = ++this.seekSequence;
+    this.pendingSeek = targetSec;
+    // O init pertence à sessão e não deve ser cancelado por um clique durante o carregamento.
+    if (this.phase !== "ready") return;
+    const axis = this.axis;
+    const clamped = Math.max(axis.minVisualTimeSec, Math.min(axis.maxVisualTimeSec, targetSec));
+    this.abortInFlightFetches();
+    this.videoQueue?.clearPending();
+    this.audioQueue?.clearPending();
+    const seg = findSegmentAtVisualSec(axis, clamped);
+    if (seg) {
+      const jobs: Promise<void>[] = [];
+      if (this.videoSb && !isTimeBuffered(this.videoSb.buffered, clamped)) {
+        this.appendedVideoSeqs.delete(seg.seq);
+        jobs.push(this.fetchAndQueueSegment("video", seg));
       }
+      if (this.audioSb && !isTimeBuffered(this.audioSb.buffered, clamped)) {
+        this.appendedAudioSeqs.delete(seg.seq);
+        if (!this.mixAbsentSeqs.has(seg.seq)) jobs.push(this.fetchAndQueueSegment("audio", seg));
+        const prev = axis.segments[axis.segments.indexOf(seg) - 1];
+        if (prev && prev.runNo === seg.runNo && !this.mixAbsentSeqs.has(prev.seq)
+            && !isTimeBuffered(this.audioSb.buffered, prev.visualEndSec - 0.05)) {
+          this.appendedAudioSeqs.delete(prev.seq);
+          jobs.push(this.fetchAndQueueSegment("audio", prev));
+        }
+      }
+      await Promise.all(jobs);
+      if (seq !== this.seekSequence) return;
     }
-
     await this.waitForDualBarrier();
-    if (this.disposed) return;
-
+    if (this.disposed || seq !== this.seekSequence) return;
     this.video.currentTime = clamped;
+    this.pendingSeek = null;
     this.checkAudioIntersectionAt(clamped);
-    this.evictOutsideWindow(clamped);
     this.scheduleWindow(clamped);
+    this.evictOutsideWindow(clamped);
     this.emitStatus();
+  }
+
+  isSeeking(): boolean {
+    return this.pendingSeek !== null;
   }
 
   /**
@@ -509,6 +488,7 @@ export class DualBufferMseController {
    */
   onPlaybackProgress(currentTimeSec: number): void {
     if (this.disposed || !this.axis || this.phase !== "ready") return;
+    if (this.isSeeking()) return;
     this.checkAudioIntersectionAt(currentTimeSec);
     this.evictOutsideWindow(currentTimeSec);
     this.scheduleWindow(currentTimeSec);
@@ -541,6 +521,9 @@ export class DualBufferMseController {
   }
 
   private teardownMediaSource(): void {
+    ++this.seekSequence;
+    this.pendingSeek = null;
+    this.phase = "idle";
     this.abortInFlightFetches();
     this.videoQueue?.dispose();
     this.audioQueue?.dispose();
@@ -643,14 +626,14 @@ export class DualBufferMseController {
 
       this.phase = "ready";
       // Inicia pausado no último quadro reproduzível antes do fim selado (Spec §5.4).
-      if (!this.initialSeekApplied && this.axis) {
+      if ((!this.initialSeekApplied || this.isSeeking()) && this.axis) {
         this.initialSeekApplied = true;
         const startPos = Math.max(
           this.axis.minVisualTimeSec,
           this.axis.maxVisualTimeSec - 0.05
         );
         this.video.pause();
-        await this.seekToVisualSec(startPos);
+        await this.seekToVisualSec(this.pendingSeek ?? startPos);
       }
       this.emitStatus();
     } catch (err) {
@@ -768,7 +751,7 @@ export class DualBufferMseController {
   }
 
   private scheduleWindow(centerSec: number): void {
-    if (this.disposed || !this.axis || this.scheduling || this.phase !== "ready") return;
+    if (this.disposed || !this.axis || this.isSeeking() || this.scheduling || this.phase !== "ready") return;
     this.scheduling = true;
     try {
       const windowEnd = Math.min(this.axis.maxVisualTimeSec, centerSec + BUFFER_AHEAD_SEC);
@@ -809,10 +792,10 @@ export class DualBufferMseController {
     if (inFlightSet.has(seg.seq) || appendedSet.has(seg.seq)) return;
 
     // Reserva orçamento ANTES do fetch usando `sizeBytes` do manifesto (Spec §5.4).
-    const estimatedBytes = Math.max(
+    const estimatedBytes = Math.min(MAX_PENDING_MEDIA_BYTES, Math.max(
       16 * 1024,
       kind === "video" ? Math.round(seg.sizeBytes * 0.85) : Math.round(seg.sizeBytes * 0.15)
-    );
+    ));
     if (!this.reserveBudget(estimatedBytes)) {
       return;
     }
@@ -834,10 +817,20 @@ export class DualBufferMseController {
         this.finishRequestSlot();
       }
     };
-    ac.signal.addEventListener("abort", releaseSlotOnce, { once: true });
+
     this.activeAbortControllers.add(ac);
 
+    const sequence = this.seekSequence;
     let handedToQueue = false;
+    let released = false;
+    const release = () => {
+      if (released) return;
+      released = true;
+      inFlightSet.delete(seg.seq);
+      releaseSlotOnce();
+      if (!handedToQueue) this.releasePendingBytes(estimatedBytes);
+    };
+    ac.signal.addEventListener("abort", release, { once: true });
     try {
       const rawUrl = kind === "video" ? seg.videoUrl : seg.audioUrl;
       const resp = await this.env.fetch(resolveMediaUrl(rawUrl), {
@@ -845,7 +838,7 @@ export class DualBufferMseController {
         mode: "cors",
       });
 
-      if (this.disposed || genToken !== this.mediaSourceGeneration) return;
+      if (ac.signal.aborted || this.disposed || genToken !== this.mediaSourceGeneration) return;
 
       if (resp.status === 410) {
         this.callbacks.onManifestStale?.();
@@ -855,8 +848,8 @@ export class DualBufferMseController {
       if (resp.status === 204 && kind === "audio") {
         // Mix ausente neste fragmento: nunca faz append vazio nem substitui por outra faixa.
         this.mixAbsentSeqs.add(seg.seq);
-        this.notice = "Trecho sem trilha de áudio Mix; reproduzindo apenas vídeo onde não há áudio.";
-        this.checkAudioIntersectionAt(this.video.currentTime);
+        this.notice = "Este trecho não tem som.";
+        if (!this.isSeeking()) this.checkAudioIntersectionAt(this.video.currentTime);
         this.emitStatus();
         return;
       }
@@ -866,29 +859,26 @@ export class DualBufferMseController {
       }
 
       const data = await resp.arrayBuffer();
-      if (this.disposed || genToken !== this.mediaSourceGeneration) return;
+      if (ac.signal.aborted || this.disposed || genToken !== this.mediaSourceGeneration) return;
 
       handedToQueue = true;
       queue.enqueue({
         kind: "segment",
         bytesToRelease: estimatedBytes,
         run: async () => {
+          if (sequence !== this.seekSequence) return;
           this.configureBufferForRun(kind, sb, run);
           await this.appendWithQuotaRetry(kind, sb, data);
           appendedSet.add(seg.seq);
         },
       });
     } catch (err) {
-      if ((err as { name?: string })?.name !== "AbortError") {
+      if (!ac.signal.aborted && (err as { name?: string })?.name !== "AbortError") {
         await this.handleUnrecoverableError(err);
       }
     } finally {
       this.activeAbortControllers.delete(ac);
-      inFlightSet.delete(seg.seq);
-      releaseSlotOnce();
-      if (!handedToQueue) {
-        this.releasePendingBytes(estimatedBytes);
-      }
+      release();
     }
   }
 
@@ -1008,9 +998,11 @@ export class DualBufferMseController {
     const queue = kind === "video" ? this.videoQueue : this.audioQueue;
     if (!sb || !queue || end <= start) return;
 
+    const seq = this.seekSequence;
     queue.enqueue({
       kind: "remove",
       run: async () => {
+        if (seq !== this.seekSequence) return;
         sb.remove(start, end);
         if (this.axis) {
           const targetSet = kind === "video" ? this.appendedVideoSeqs : this.appendedAudioSeqs;
@@ -1035,13 +1027,13 @@ export class DualBufferMseController {
 
     if (gap.nextAudioStartSec !== null && !this.video.paused) {
       this.notice =
-        "Lacuna sem trilha Mix (HTTP 204): avançando para o próximo trecho com áudio disponível.";
+        "Avançando para o próximo trecho com som.";
       this.video.currentTime = gap.nextAudioStartSec;
       this.emitStatus();
     } else if (!this.video.paused) {
       this.video.pause();
       this.notice =
-        "Trecho sem trilha Mix (HTTP 204): reprodução pausada na lacuna de áudio.";
+        "Reprodução pausada no trecho sem som.";
       this.emitStatus();
     }
   }

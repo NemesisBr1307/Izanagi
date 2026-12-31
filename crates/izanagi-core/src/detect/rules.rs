@@ -3,13 +3,13 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
 /// DLLs gráficas usadas como evidência complementar para binários inéditos (seção 5.3).
-const GRAPHICS_API_DLLS: &[&str] = &["d3d11.dll", "d3d12.dll", "vulkan-1.dll", "opengl32.dll"];
+const GRAPHICS_API_DLLS: &[&str] = &["dxgi.dll","d3d11.dll", "d3d12.dll", "vulkan-1.dll", "opengl32.dll"];
 
 /// Executáveis excluídos por padrão (seção 5.4: navegadores, editores, players, mensageiros,
 /// projetores/gravadores e processos do shell do Windows).
 const DEFAULT_BLOCKLIST_BASENAMES: &[&str] = &[
     // Navegadores
-    "chrome.exe",
+    "electron.exe","msedgewebview2.exe","resolve.exe","adobe premiere pro.exe","afterfx.exe","capcut.exe","obsidian.exe","figma.exe","opera_gx.exe","mediaplayer.exe","chrome.exe",
     "msedge.exe",
     "firefox.exe",
     "brave.exe",
@@ -391,6 +391,7 @@ pub fn classify_geometry(window_rect: RectPx, monitor: MonitorGeometry) -> Geome
 pub enum AuthorizationSource {
     Allowlist,
     Catalog,
+    Automatic,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -438,6 +439,7 @@ pub struct DetectionRules {
     allowlist: HashSet<String>,
     blocklist: HashSet<String>,
     catalog: HashSet<String>,
+    names: std::collections::HashMap<String,String>,
 }
 
 impl DetectionRules {
@@ -477,6 +479,7 @@ impl DetectionRules {
             allowlist,
             blocklist,
             catalog,
+            names: known_catalog.iter().filter(|r|!r.display_name.trim().is_empty()).map(|r|(normalize_exe_key(&r.exe_key),r.display_name.trim().to_owned())).collect(),
         }
     }
 
@@ -552,7 +555,7 @@ impl DetectionRules {
 
         let identity = GameIdentity {
             exe_key: normalized_key.clone(),
-            display_name: raw_identity.display_name.clone(),
+            display_name: self.names.get(&normalized_key).or_else(|| self.names.get(exe_basename(&normalized_key))).cloned().unwrap_or_else(||raw_identity.display_name.clone()),
             is_uwp: raw_identity.is_uwp,
         };
 
@@ -594,7 +597,13 @@ impl DetectionRules {
             };
         }
 
-        // Etapa 3 e 4 — Binários inéditos: nunca gravar antes de confirmação explícita.
+        if super::names::helper(exe_basename(&normalized_key)) || snapshot.style.window_class.starts_with("Chrome_WidgetWin") {
+            return DetectionDecision::Rejected(VetoReason::Blocklisted);
+        }
+        if super::names::is_game_library(&normalized_key)
+            || (matches!(geometry,GeometryKind::FullscreenOrBorderless|GeometryKind::UltrawideFullscreen) && snapshot.module_probe.has_graphics_dll()) {
+            return DetectionDecision::Authorized {identity,source:AuthorizationSource::Automatic,geometry,ultrawide_crop};
+        }
         if !geometry.qualifies_for_unknown_heuristic() {
             return DetectionDecision::Rejected(VetoReason::InsufficientEvidence);
         }

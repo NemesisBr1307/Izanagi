@@ -16,7 +16,7 @@ import {
   applyTrimInDrag,
   applyTrimOutDrag,
   applyTrimRangeShift,
-  computeFitZoomMsPerPx,
+  computeFitZoomMsPerPx, pendingRecordingMs, thumbnailSpans,
   computeTrimHandleHitboxes,
   createClipAroundPlayhead,
   DEFAULT_CLIP_SELECTION_MS,
@@ -198,6 +198,14 @@ describe("Miniaturas, deduplicação, LRU 128 itens / 16 MiB e estimativa local 
       sizeBytes: "4500",
       url: `/v1/1/42/thumbs/${i + 1}.jpg`,
     }));
+
+    const tail = pendingRecordingMs(true, 10_000, 11_500);
+    expect(tail).toBe(1500);
+    expect(pendingRecordingMs(false, 10_000, 11_500)).toBe(0);
+    expect(computeFitZoomMsPerPx(2000, 1280)).toBe(1.5625);
+    const spans = thumbnailSpans(axis,thumbs,0,1_250_000+tail,12);
+    expect(spans[0].left).toBe(0);
+    expect(spans.every(s=>s.right<=1_250_000 && s.left===Number(s.thumbnail.timestampMs))).toBe(true);
 
     const sampled = sampleVisibleThumbnailCells(axis, thumbs, 0, 1_250_000, 12);
     expect(sampled).toHaveLength(12);

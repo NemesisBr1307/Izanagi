@@ -28,6 +28,7 @@ export function dbfsToPercent(dbfs: number | null): number {
 
 export interface MicTestTransport {
   startMicTest: (options: {
+    monitor?: boolean;
     draftGain: number;
     draftMuted: boolean;
     onLevel: (level: MicLevelDto) => void;
@@ -69,7 +70,7 @@ export function createMicTestSessionController(
     onStateChange({ ...state });
   };
 
-  async function start(draftGain: number, draftMuted: boolean): Promise<void> {
+  async function start(draftGain: number, draftMuted: boolean, monitor = false): Promise<void> {
     if (disposed) return;
     const mySeq = ++seq;
     const prevId = state.testId;
@@ -88,6 +89,7 @@ export function createMicTestSessionController(
 
     try {
       const started = await transport.startMicTest({
+        monitor,
         draftGain,
         draftMuted,
         onLevel: (level) => {

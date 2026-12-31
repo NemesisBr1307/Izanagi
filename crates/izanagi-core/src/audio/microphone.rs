@@ -6,8 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 use std::sync::Mutex;
 
-/// Telemetria leve compartilhada entre a captura ativa de microfone e o teste de volume (VU meter).
-/// Evita abrir uma segunda instância WASAPI quando já existe gravação de microfone ativa.
+/// Telemetria do microfone usado na gravação.
 #[derive(Debug, Default)]
 pub struct ActiveMicTelemetry {
     active: AtomicBool,
@@ -64,6 +63,7 @@ impl ActiveMicTelemetry {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct MicMeterSample {
     pub peak_linear: f32,
+    pub rms_linear: f32,
     pub device_name: Option<String>,
     pub error: Option<String>,
 }
@@ -212,6 +212,7 @@ impl OnDemandMicMeter {
         Self { running: false }
     }
 
+    pub fn start_test(&mut self,_gain:f32,_monitor:bool,_stop:Arc<AtomicBool>){self.ensure_started();}
     pub fn ensure_started(&mut self) {
         self.running = true;
     }
@@ -223,6 +224,7 @@ impl OnDemandMicMeter {
     pub fn sample(&self) -> MicMeterSample {
         MicMeterSample {
             peak_linear: 0.0,
+            rms_linear: 0.0,
             device_name: None,
             error: Some("Teste de microfone WASAPI requer Windows 10/11".to_string()),
         }
@@ -245,14 +247,14 @@ mod win_mic {
     use crossbeam_channel::{bounded, Receiver, Sender, TrySendError};
     use std::ffi::c_void;
     use std::ptr::null_mut;
-    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
     use std::thread::{self, JoinHandle};
     use std::time::{Duration, Instant};
     use windows::core::{GUID, HRESULT, PCWSTR};
     use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
     use windows::Win32::Foundation::{E_ACCESSDENIED, RPC_E_CHANGED_MODE};
-    use windows::Win32::Media::Audio::Endpoints::IAudioMeterInformation;
+    use windows::Win32::Media::Audio::{IAudioRenderClient,eRender,AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY};
     use windows::Win32::Media::Audio::{
         eCapture, eCommunications, eConsole, IAudioCaptureClient, IAudioClient, IMMDevice,
         IMMDeviceEnumerator, MMDeviceEnumerator, AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY,
@@ -906,294 +908,98 @@ mod win_mic {
         MicSessionOutcome::Stopped
     }
 
-    /// Medidor leve sob demanda via `IAudioMeterInformation` (eCapture padrão) em thread MTA dedicada.
-    /// Aberto somente durante o teste de volume em Configurações quando não há gravação ativa.
+    // Clientes compartilhados exclusivos do teste. Ambos vivem na mesma thread COM.
+    #[derive(Default)]
     pub struct OnDemandMicMeter {
-        stop_flag: Arc<AtomicBool>,
-        peak_bits: Arc<AtomicU32>,
-        meta: Arc<Mutex<(Option<String>, Option<String>)>>,
+        stop: Arc<AtomicBool>,
+        sample: Arc<Mutex<MicMeterSample>>,
         join: Option<JoinHandle<()>>,
     }
 
-    impl Default for OnDemandMicMeter {
-        fn default() -> Self {
-            Self::new()
-        }
-    }
-
     impl OnDemandMicMeter {
-        pub fn new() -> Self {
-            Self {
-                stop_flag: Arc::new(AtomicBool::new(true)),
-                peak_bits: Arc::new(AtomicU32::new(0.0f32.to_bits())),
-                meta: Arc::new(Mutex::new((None, None))),
-                join: None,
-            }
+        pub fn new()->Self{Self::default()}
+        pub fn is_running(&self)->bool{self.join.as_ref().is_some_and(|h|!h.is_finished())}
+        pub fn ensure_started(&mut self){
+            if !self.is_running(){self.start_test(1.,false,Arc::default());}
         }
-
-        pub fn is_running(&self) -> bool {
-            self.join.is_some()
-        }
-
-        pub fn ensure_started(&mut self) {
-            if self.join.is_some() {
-                return;
-            }
-            self.stop_flag.store(false, Ordering::Release);
-            self.peak_bits.store(0.0f32.to_bits(), Ordering::Relaxed);
-            if let Ok(mut g) = self.meta.lock() {
-                *g = (None, None);
-            }
-            let stop_flag = Arc::clone(&self.stop_flag);
-            let peak_bits = Arc::clone(&self.peak_bits);
-            let meta = Arc::clone(&self.meta);
-            self.join = thread::Builder::new()
-                .name("izanagi-mic-meter".to_string())
-                .spawn(move || run_mic_meter_worker(stop_flag, peak_bits, meta))
-                .ok();
-        }
-
-        pub fn sample(&self) -> MicMeterSample {
-            let peak = f32::from_bits(self.peak_bits.load(Ordering::Relaxed));
-            let (device_name, error) = self
-                .meta
-                .lock()
-                .map(|g| g.clone())
-                .unwrap_or((None, None));
-            MicMeterSample {
-                peak_linear: peak,
-                device_name,
-                error,
-            }
-        }
-
-        pub fn stop(&mut self) {
-            self.stop_flag.store(true, Ordering::Release);
-            if let Some(join) = self.join.take() {
-                let _ = join.join();
-            }
-            self.peak_bits.store(0.0f32.to_bits(), Ordering::Relaxed);
-            if let Ok(mut g) = self.meta.lock() {
-                *g = (None, None);
-            }
-        }
-    }
-
-    impl Drop for OnDemandMicMeter {
-        fn drop(&mut self) {
+        pub fn start_test(&mut self,gain:f32,monitor:bool,stop:Arc<AtomicBool>){
             self.stop();
+            self.stop=stop.clone();
+            let sample=self.sample.clone();
+            self.join=thread::Builder::new().name("izanagi-mic-meter".into()).spawn(move||{
+                let _com=ComMtaScope::enter();
+                if let Err(err)=unsafe{test_stream(gain,monitor,&stop,&sample)}{
+                    if let Ok(mut s)=sample.lock(){*s=MicMeterSample{error:Some(format!("Não foi possível testar o microfone. Verifique os dispositivos e as permissões de áudio. ({err})")),..Default::default()};}
+                }
+            }).ok();
+        }
+        pub fn sample(&self)->MicMeterSample{self.sample.lock().map(|s|s.clone()).unwrap_or_default()}
+        pub fn stop(&mut self){
+            self.stop.store(true,Ordering::Release);
+            if let Some(join)=self.join.take(){let _=join.join();}
+            if let Ok(mut s)=self.sample.lock(){*s=Default::default();}
         }
     }
+    impl Drop for OnDemandMicMeter {fn drop(&mut self){self.stop();}}
 
-    fn run_mic_meter_worker(
-        stop_flag: Arc<AtomicBool>,
-        peak_bits: Arc<AtomicU32>,
-        meta: Arc<Mutex<(Option<String>, Option<String>)>>,
-    ) {
-        let _com = ComMtaScope::enter();
-        let mut logged_once = false;
+    struct Stream(IAudioClient);
+    impl Drop for Stream {fn drop(&mut self){unsafe{let _=self.0.Stop();}}}
 
-        let enumerator: IMMDeviceEnumerator =
-            match unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) } {
-                Ok(e) => e,
-                Err(err) => {
-                    let msg = format!(
-                        "Falha ao inicializar enumerador de microfone (HRESULT=0x{:08X})",
-                        err.code().0 as u32
-                    );
-                    crate::logging::log(format!("Teste de microfone: {msg}"));
-                    if let Ok(mut g) = meta.lock() {
-                        *g = (None, Some(msg));
-                    }
-                    return;
+    unsafe fn test_stream(gain:f32,monitor:bool,stop:&AtomicBool,sample:&Mutex<MicMeterSample>)->windows::core::Result<()> {
+        if stop.load(Ordering::Acquire){return Ok(())}
+        let devices:IMMDeviceEnumerator=CoCreateInstance(&MMDeviceEnumerator,None,CLSCTX_ALL)?;
+        let mic=devices.GetDefaultAudioEndpoint(eCapture,eConsole)?;
+        let name=read_device_friendly_name(&mic);
+        let open=|device:IMMDevice|->windows::core::Result<Stream>{
+            let client:IAudioClient=device.Activate(CLSCTX_ALL,None)?;
+            let format=WAVEFORMATEX{wFormatTag:WAVE_FORMAT_IEEE_FLOAT_TAG,nChannels:2,nSamplesPerSec:48000,nAvgBytesPerSec:384000,nBlockAlign:8,wBitsPerSample:32,cbSize:0};
+            client.Initialize(AUDCLNT_SHAREMODE_SHARED,AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,300_000,0,&format,None)?;
+            Ok(Stream(client))
+        };
+        let input=open(mic)?;
+        let capture:IAudioCaptureClient=input.0.GetService()?;
+        let output=if monitor {
+            let out=open(devices.GetDefaultAudioEndpoint(eRender,eConsole)?)?;
+            let render:IAudioRenderClient=out.0.GetService()?;
+            let cap=out.0.GetBufferSize()?;
+            out.0.Start()?;
+            Some((out,render,cap))
+        }else{None};
+        let mut limiter=crate::audio::mixer::PeakLimiter::default_48k();
+        let mut samples=Vec::<[f32;2]>::new();
+        let mut levels=crate::audio::vu::Levels::default();
+        let mut tick=Instant::now();
+        input.0.Start()?;
+        while !stop.load(Ordering::Acquire){
+            if capture.GetNextPacketSize()?>0 {
+                let(mut data,mut n,mut flags)=(null_mut(),0,0);
+                capture.GetBuffer(&mut data,&mut n,&mut flags,None,None)?;
+                samples.clear();
+                if data.is_null() || flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0 {
+                    samples.resize(n as usize,[0.;2]);
+                }else{
+                    samples.extend_from_slice(std::slice::from_raw_parts(data.cast::<[f32;2]>(),n as usize));
                 }
-            };
-
-        while !stop_flag.load(Ordering::Acquire) {
-            let device_res = unsafe {
-                enumerator
-                    .GetDefaultAudioEndpoint(eCapture, eConsole)
-                    .or_else(|_| enumerator.GetDefaultAudioEndpoint(eCapture, eCommunications))
-            };
-            let device = match device_res {
-                Ok(d) => d,
-                Err(err) => {
-                    let msg = if err.code() == E_ACCESSDENIED {
-                        format!(
-                            "Permissão de microfone negada pelo Windows (HRESULT=0x{:08X})",
-                            err.code().0 as u32
-                        )
-                    } else if err.code() == HR_ERROR_NOT_FOUND {
-                        "Nenhum microfone padrão ativo encontrado".to_string()
-                    } else {
-                        format!(
-                            "Falha ao abrir microfone padrão (HRESULT=0x{:08X})",
-                            err.code().0 as u32
-                        )
-                    };
-                    if !logged_once {
-                        crate::logging::log(format!("Teste de microfone: {msg}"));
-                        logged_once = true;
-                    }
-                    if let Ok(mut g) = meta.lock() {
-                        *g = (None, Some(msg));
-                    }
-                    peak_bits.store(0.0f32.to_bits(), Ordering::Relaxed);
-                    thread::sleep(Duration::from_millis(250));
-                    continue;
-                }
-            };
-
-            let friendly_name = read_device_friendly_name(&device)
-                .unwrap_or_else(|| "Microfone padrão".to_string());
-            let meter: IAudioMeterInformation = match unsafe { device.Activate(CLSCTX_ALL, None) } {
-                Ok(m) => m,
-                Err(err) => {
-                    let msg = format!(
-                        "IAudioMeterInformation indisponível para '{friendly_name}' (HRESULT=0x{:08X})",
-                        err.code().0 as u32
-                    );
-                    if !logged_once {
-                        crate::logging::log(format!("Teste de microfone: {msg}"));
-                        logged_once = true;
-                    }
-                    if let Ok(mut g) = meta.lock() {
-                        *g = (Some(friendly_name), Some(msg));
-                    }
-                    peak_bits.store(0.0f32.to_bits(), Ordering::Relaxed);
-                    thread::sleep(Duration::from_millis(250));
-                    continue;
-                }
-            };
-
-            // No Windows, `IAudioMeterInformation::GetPeakValue()` em endpoints `eCapture`
-            // retorna 0.0 quando não há nenhum stream `IAudioClient` ativo no microfone.
-            // Abrimos um cliente compartilhado leve apenas enquanto o teste estiver ativo
-            // e o encerramos imediatamente ao sair/parar o teste.
-            let audio_client: IAudioClient = match unsafe { device.Activate(CLSCTX_ALL, None) } {
-                Ok(c) => c,
-                Err(err) => {
-                    let msg = if err.code() == E_ACCESSDENIED {
-                        format!(
-                            "Permissão de microfone negada pelo Windows (HRESULT=0x{:08X})",
-                            err.code().0 as u32
-                        )
-                    } else {
-                        format!(
-                            "Falha ao ativar IAudioClient para '{friendly_name}' (HRESULT=0x{:08X})",
-                            err.code().0 as u32
-                        )
-                    };
-                    if !logged_once {
-                        crate::logging::log(format!("Teste de microfone: {msg}"));
-                        logged_once = true;
-                    }
-                    if let Ok(mut g) = meta.lock() {
-                        *g = (Some(friendly_name), Some(msg));
-                    }
-                    peak_bits.store(0.0f32.to_bits(), Ordering::Relaxed);
-                    thread::sleep(Duration::from_millis(250));
-                    continue;
-                }
-            };
-            let mix_ptr = match unsafe { audio_client.GetMixFormat() } {
-                Ok(p) => p,
-                Err(err) => {
-                    let msg = format!(
-                        "GetMixFormat falhou para '{friendly_name}' (HRESULT=0x{:08X})",
-                        err.code().0 as u32
-                    );
-                    if !logged_once {
-                        crate::logging::log(format!("Teste de microfone: {msg}"));
-                        logged_once = true;
-                    }
-                    if let Ok(mut g) = meta.lock() {
-                        *g = (Some(friendly_name), Some(msg));
-                    }
-                    peak_bits.store(0.0f32.to_bits(), Ordering::Relaxed);
-                    thread::sleep(Duration::from_millis(250));
-                    continue;
-                }
-            };
-            let init_res = unsafe {
-                audio_client.Initialize(AUDCLNT_SHAREMODE_SHARED, 0, 200_000, 0, mix_ptr, None)
-            };
-            unsafe {
-                CoTaskMemFree(Some(mix_ptr.cast::<c_void>()));
-            }
-            if let Err(err) = init_res.and_then(|()| unsafe { audio_client.Start() }) {
-                let msg = if err.code() == E_ACCESSDENIED {
-                    format!(
-                        "Permissão de microfone negada pelo Windows (HRESULT=0x{:08X})",
-                        err.code().0 as u32
-                    )
-                } else {
-                    format!(
-                        "Falha ao iniciar stream leve de teste em '{friendly_name}' (HRESULT=0x{:08X})",
-                        err.code().0 as u32
-                    )
-                };
-                if !logged_once {
-                    crate::logging::log(format!("Teste de microfone: {msg}"));
-                    logged_once = true;
-                }
-                if let Ok(mut g) = meta.lock() {
-                    *g = (Some(friendly_name), Some(msg));
-                }
-                peak_bits.store(0.0f32.to_bits(), Ordering::Relaxed);
-                thread::sleep(Duration::from_millis(250));
-                continue;
-            }
-
-            if !logged_once {
-                crate::logging::log(format!(
-                    "Teste de microfone aberto via IAudioMeterInformation: {friendly_name}"
-                ));
-                logged_once = true;
-            }
-            if let Ok(mut g) = meta.lock() {
-                *g = (Some(friendly_name.clone()), None);
-            }
-
-            let active_id = read_device_id(&device);
-            let mut last_default_check = Instant::now();
-
-            while !stop_flag.load(Ordering::Acquire) {
-                if last_default_check.elapsed() >= DEFAULT_DEVICE_POLL_INTERVAL {
-                    last_default_check = Instant::now();
-                    if let Some(cur) = query_default_capture_id(&enumerator) {
-                        if !cur.is_empty() && cur != active_id {
-                            break;
-                        }
+                capture.ReleaseBuffer(n)?;
+                levels.apply_gain(&mut samples,gain);
+                if let Some((out,render,cap))=&output {
+                    limiter.process_block_in_place(&mut samples);
+                    let count=n.min(cap.saturating_sub(out.0.GetCurrentPadding()?));
+                    if count>0 && !stop.load(Ordering::Acquire){
+                        let dst=render.GetBuffer(count)?;
+                        std::ptr::copy_nonoverlapping(samples.as_ptr().cast::<u8>(),dst,count as usize*8);
+                        render.ReleaseBuffer(count,0)?;
                     }
                 }
-                match unsafe { meter.GetPeakValue() } {
-                    Ok(peak) => {
-                        let safe = if peak.is_finite() && peak >= 0.0 {
-                            peak
-                        } else {
-                            0.0
-                        };
-                        peak_bits.store(safe.to_bits(), Ordering::Relaxed);
-                    }
-                    Err(err) => {
-                        let msg = format!(
-                            "Leitura de pico do microfone interrompida (HRESULT=0x{:08X})",
-                            err.code().0 as u32
-                        );
-                        if let Ok(mut g) = meta.lock() {
-                            *g = (Some(friendly_name.clone()), Some(msg));
-                        }
-                        peak_bits.store(0.0f32.to_bits(), Ordering::Relaxed);
-                        break;
-                    }
+            }else{thread::sleep(Duration::from_millis(3));}
+            if tick.elapsed()>=Duration::from_millis(40){
+                if let Ok(mut s)=sample.lock(){
+                    *s=MicMeterSample{peak_linear:levels.peak,rms_linear:levels.rms(),device_name:name.clone(),error:None};
                 }
-                thread::sleep(Duration::from_millis(35));
-            }
-
-            unsafe {
-                let _ = audio_client.Stop();
+                levels=Default::default();
+                tick=Instant::now();
             }
         }
+        Ok(())
     }
 }

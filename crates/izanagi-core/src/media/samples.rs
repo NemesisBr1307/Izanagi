@@ -21,10 +21,10 @@ pub const NAL_TYPE_SPS: u8 = 7;
 pub const NAL_TYPE_PPS: u8 = 8;
 pub const NAL_TYPE_AUD: u8 = 9;
 
-/// Duração-alvo padrão de cada segmento `.m4s` (~5 segundos).
-pub const DEFAULT_SEGMENT_DURATION_MS: u64 = 5_000;
-/// Duração-alvo padrão em ticks de 90 kHz (`5 * 90_000 = 450_000`).
-pub const DEFAULT_SEGMENT_DURATION_90K: u64 = 450_000;
+/// Duração-alvo padrão de cada segmento `.m4s` (~2 segundos).
+pub const DEFAULT_SEGMENT_DURATION_MS: u64 = 2_000;
+/// Duração-alvo padrão em ticks de 90 kHz (`2 * 90_000 = 180_000`).
+pub const DEFAULT_SEGMENT_DURATION_90K: u64 = DEFAULT_SEGMENT_DURATION_MS * 90;
 /// Cadência de menu estático (1 fps = 1 segundo em unidades de 100 ns).
 pub const STATIC_MENU_CADENCE_HNS: i64 = HNS_PER_SECOND;
 /// Cadência de menu estático em ticks de 90 kHz (`90_000` = 1 segundo).
@@ -453,7 +453,7 @@ struct PendingVideoSample {
     avcc_payload: Vec<u8>,
 }
 
-/// Acumulador de unidades de acesso H.264 normalizadas em segmentos fechados de ~5 s,
+/// Acumulador de unidades de acesso H.264 normalizadas em segmentos fechados de ~2 s,
 /// garantindo que **todo `.m4s` comece em um IDR válido**, gerenciando `run_no` / `break_reason`
 /// na retomada de `Paused(A)` e expondo `InitSegmentConfig` assim que SPS/PPS são extraídos.
 #[derive(Debug, Clone)]
@@ -539,7 +539,7 @@ impl VideoFragmentAssembler {
 
     /// Indica ao encoder (`CODECAPI_AVEncVideoForceKeyFrame`) se o próximo quadro deve ser
     /// forçado como keyframe IDR — seja na abertura inicial, na retomada de `Paused(A)`, ou ao
-    /// atingir a fronteira de segmento (~5 s).
+    /// atingir a fronteira de segmento (~2 s).
     pub fn should_request_idr(&self, next_pts_90k: u64) -> bool {
         if self.awaiting_idr {
             return true;
@@ -565,7 +565,7 @@ impl VideoFragmentAssembler {
 
     /// Recebe um pacote H.264 Annex-B já codificado, converte para AVCC, extrai SPS/PPS,
     /// descarta P-frames anteriores ao primeiro IDR e fecha o segmento anterior quando um novo IDR
-    /// abre a fronteira de ~5 s.
+    /// abre a fronteira de ~2 s.
     pub fn push_annex_b_packet(
         &mut self,
         annex_b: &[u8],
@@ -621,7 +621,7 @@ impl VideoFragmentAssembler {
             }
         }
 
-        // Se chegou um IDR após atingir a duração-alvo (~5 s), fecha o segmento atual com
+        // Se chegou um IDR após atingir a duração-alvo (~2 s), fecha o segmento atual com
         // fronteira exata em `pts_90k` (zero lacuna e zero deriva!) e inicia o próximo com este IDR.
         let mut sealed = None;
         if is_idr {

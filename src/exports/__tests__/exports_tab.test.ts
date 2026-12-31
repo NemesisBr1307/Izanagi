@@ -118,13 +118,13 @@ describe("Lote 4 — Exportações (modelo, 7 estados, multi-parte, upload_state
   });
 
   it("traduz modos, estratégias, códigos de erro e extrai nomes de arquivos Windows/POSIX", () => {
-    expect(translateExportModePtBr("mixed")).toContain("Mixado");
-    expect(translateExportModePtBr("editing")).toContain("Para Edição");
-    expect(translateExportStrategyPtBr("compact", 1)).toContain("Compactação");
-    expect(translateExportStrategyPtBr("split_by_run_no", 2)).toContain("Divisão por retomada");
-    expect(translateExportErrorPtBr("persist_output_paths_failed")).toContain("persistir");
-    expect(translateExportErrorPtBr("remux_failed")).toContain("remux");
-    expect(translateExportErrorPtBr("tail_incomplete")).toContain("Cauda");
+    expect(translateExportModePtBr("mixed")).toContain("Som combinado");
+    expect(translateExportModePtBr("editing")).toContain("Para edição");
+    expect(translateExportStrategyPtBr("compact", 1)).toContain("Arquivo único");
+    expect(translateExportStrategyPtBr("split_by_run_no", 2)).toContain("Dividido em 2 partes");
+    expect(translateExportErrorPtBr("persist_output_paths_failed")).toContain("registrar");
+    expect(translateExportErrorPtBr("remux_failed")).toContain("MP4");
+    expect(translateExportErrorPtBr("tail_incomplete")).toContain("30 segundos");
     expect(translateExportErrorPtBr(null)).toBeNull();
     expect(extractFileName("D:\\Clips\\Match_part02.mp4")).toBe("Match_part02.mp4");
   });

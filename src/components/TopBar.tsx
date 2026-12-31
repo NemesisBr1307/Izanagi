@@ -1,4 +1,7 @@
-import {
+import { useState, useEffect } from "react";
+import { getCurrentWindow } from "@tauri-apps/api/window";
+import logo from "../../assets/izanagi_logo.png";
+import { Minus, Square, Copy,
   AlertTriangle,
   ArrowDownToLine,
   BookmarkCheck,
@@ -33,7 +36,7 @@ interface TopBarProps {
 
 const TABS: Array<{ id: AppTab; label: string; icon: typeof Film }> = [
   { id: "timeline", label: "Timeline e Clipes", icon: Film },
-  { id: "exports", label: "Exportações", icon: Clapperboard },
+  { id: "exports", label: "Clipes salvos", icon: Clapperboard },
   { id: "settings", label: "Configurações", icon: Settings },
 ];
 
@@ -49,6 +52,14 @@ export function TopBar({
   onSendToTray,
   onDismissFeedback,
 }: TopBarProps) {
+  const [maximized, setMaximized] = useState(false);
+  useEffect(() => {
+    if (!runtimeAvailable) return;
+    const refresh = () => { void getCurrentWindow().isMaximized().then(setMaximized); };
+    refresh();
+    window.addEventListener("resize", refresh);
+    return () => window.removeEventListener("resize", refresh);
+  }, [runtimeAvailable]);
   const status = describeCaptureStatus(snapshot);
   const canSaveLast =
     runtimeAvailable &&
@@ -65,28 +76,16 @@ export function TopBar({
 
   return (
     <header className="shrink-0 border-b border-border-subtle bg-bg-surface">
-      <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-2.5">
+      <div data-tauri-drag-region className="flex select-none items-center gap-2 pl-3 pr-1 py-1.5">
         {/* Identidade + estado autoritativo do ator */}
         <div className="flex min-w-0 items-center gap-3">
           <div className="flex items-center gap-2.5 shrink-0">
-            <div
-              className="flex h-8 w-8 items-center justify-center rounded-md border border-accent/40 bg-accent/15 text-accent-hover"
-              aria-hidden="true"
-            >
-              <svg viewBox="0 0 24 24" className="h-4.5 w-4.5" fill="none">
-                <path
-                  d="M4 7.5L12 3L20 7.5V16.5L12 21L4 16.5V7.5Z"
-                  stroke="currentColor"
-                  strokeWidth="1.75"
-                />
-                <circle cx="12" cy="12" r="3.2" fill="currentColor" />
-              </svg>
-            </div>
+            <img src={logo} draggable={false} data-tauri-drag-region className="size-9 object-contain" alt="" />
             <div className="leading-tight">
               <div className="text-sm font-semibold tracking-tight text-text-primary">
                 Izanagi
               </div>
-              <div className="text-[11px] text-text-secondary truncate max-w-[170px]">
+              <div className="text-[11px] text-text-secondary truncate max-w-[105px] xl:max-w-[170px]">
                 {snapshot?.activeGameName ?? "Sem jogo em captura"}
               </div>
             </div>
@@ -110,11 +109,12 @@ export function TopBar({
                 aria-hidden="true"
               />
             )}
-            <span className="whitespace-nowrap">{status.label}</span>
+            <span className="max-w-28 truncate">{status.label}</span>
           </div>
         </div>
 
         {/* Navegação principal (3 áreas da Spec §6.1) */}
+        <div data-tauri-drag-region className="min-w-6 h-9 flex-1" />
         <nav
           aria-label="Navegação principal"
           className="flex items-center gap-1 rounded-md border border-border-subtle bg-bg-base p-0.5"
@@ -134,7 +134,7 @@ export function TopBar({
                 }`}
               >
                 <Icon className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                <span>{label}</span>
+                <span className="max-xl:sr-only">{label}</span>
               </button>
             );
           })}
@@ -154,7 +154,7 @@ export function TopBar({
             className="flex items-center gap-1.5 rounded-md border border-accent/60 bg-accent px-3 py-1.5 text-xs font-medium text-text-primary transition-colors hover:bg-accent-hover disabled:cursor-not-allowed disabled:opacity-45 whitespace-nowrap"
           >
             <BookmarkCheck className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-            <span>{pendingAction === "save_last" ? "Salvando..." : "Salvar últimos 30 s"}</span>
+            <span className="max-lg:sr-only">{pendingAction === "save_last" ? "Salvando..." : "Salvar últimos 30 s"}</span>
           </button>
 
           <button
@@ -164,7 +164,7 @@ export function TopBar({
             title={
               status.isManuallyPaused
                 ? "Retomar detecção e captura automática (Ctrl+Alt+F10)"
-                : "Pausar captura manualmente e selar a sessão atual (Ctrl+Alt+F10)"
+                : "Pausar captura manualmente e encerrar a sessão atual (Ctrl+Alt+F10)"
             }
             className="flex items-center gap-1.5 rounded-md border border-border-subtle bg-bg-elevated px-3 py-1.5 text-xs font-medium text-text-primary transition-colors hover:border-accent/60 hover:bg-bg-elevated/80 disabled:cursor-not-allowed disabled:opacity-45 whitespace-nowrap"
           >
@@ -173,7 +173,7 @@ export function TopBar({
             ) : (
               <Pause className="h-3.5 w-3.5 shrink-0 text-text-secondary" aria-hidden="true" />
             )}
-            <span>
+            <span className="max-xl:sr-only">
               {status.isManuallyPaused ? "Retomar captura" : "Pausar captura"}
             </span>
           </button>
@@ -182,12 +182,25 @@ export function TopBar({
             type="button"
             onClick={onSendToTray}
             disabled={!runtimeAvailable || pendingAction !== null}
-            title="Destruir a janela principal e manter o gravador residente na bandeja"
+            title="Enviar à bandeja"
             className="flex items-center gap-1.5 rounded-md border border-border-subtle bg-bg-base px-2.5 py-1.5 text-xs font-medium text-text-secondary transition-colors hover:border-border-subtle hover:bg-bg-elevated hover:text-text-primary disabled:cursor-not-allowed disabled:opacity-45 whitespace-nowrap"
           >
             <ArrowDownToLine className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-            <span>Enviar à bandeja</span>
+            <span className="sr-only">Enviar à bandeja</span>
           </button>
+        </div>
+        <div className="ml-1 flex shrink-0 border-l border-border-subtle">
+          {([
+            ["Minimizar", Minus, () => getCurrentWindow().minimize()],
+            [maximized ? "Restaurar" : "Maximizar", maximized ? Copy : Square, () => getCurrentWindow().toggleMaximize()],
+            ["Fechar", X, () => getCurrentWindow().close()],
+          ] as const).map(([label,Icon,action]) => (
+            <button key={label} aria-label={label} title={label} disabled={!runtimeAvailable}
+              onClick={() => void action()}
+              className={"grid h-9 w-10 place-items-center rounded " + (label === "Fechar" ? "hover:bg-red-600" : "hover:bg-white/10")}>
+              <Icon className="size-4" aria-hidden="true"/>
+            </button>
+          ))}
         </div>
       </div>
 
@@ -198,9 +211,7 @@ export function TopBar({
             <div className="flex items-center gap-2 text-amber-200">
               <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-400" aria-hidden="true" />
               <span>
-                Visualização fora do host Tauri: os comandos IPC e o protocolo local{" "}
-                <code className="font-mono text-text-primary">izanagi-media</code> ficam ativos apenas
-                dentro da janela WebView2 do Izanagi.
+                Abra o Izanagi para gravar e reproduzir clipes.
               </span>
             </div>
           )}

@@ -108,7 +108,7 @@ export function ExportsTab({
       {/* Cabeçalho e resumo */}
       <div className="flex flex-wrap items-end justify-between gap-4 border-b border-border-subtle pb-4">
         <div className="min-w-0">
-          <h1 className="text-base font-semibold text-text-primary">Exportações e SaveLast</h1>
+          <h1 className="text-base font-semibold text-text-primary">Clipes salvos</h1>
           <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-text-secondary">
             <span>
               Pasta de destino:{" "}

@@ -1,3 +1,4 @@
+pub(crate) mod names;
 pub mod rules;
 
 pub use rules::{

@@ -508,7 +508,7 @@ fn access_denied_toolhelp_is_neutral_and_blocklist_overrides_allowlist() {
         DetectionDecision::Rejected(VetoReason::InsufficientEvidence)
     );
 
-    // 4) Binário inédito fullscreen + DLL gráfica sugere confirmação única, SEM gravar antes.
+    // 4) Tela cheia e DLL gráfica autorizam após a estabilidade.
     let unknown_dx11 = game_snapshot(
         402,
         4001,
@@ -517,20 +517,6 @@ fn access_denied_toolhelp_is_neutral_and_blocklist_overrides_allowlist() {
         "New Game",
     );
     actor.handle(DaemonEvent::Arm);
-    let effects = actor.handle(DaemonEvent::ForegroundChanged {
-        snapshot: unknown_dx11.clone(),
-        readiness: CaptureReadiness::all_ready(),
-    });
-    assert!(matches!(actor.state(), DaemonState::Armed));
-    assert!(effects
-        .iter()
-        .any(|e| matches!(e, ActorEffect::SuggestUnknownGame { .. })));
-
-    // Após confirmação única pela bandeja, o jogo passa a gravar normalmente.
-    actor.handle(DaemonEvent::ConfirmUnknownGame {
-        exe_key: "C:\\Indie\\NewGame\\new_game.exe".to_string(),
-        display_name: "New Game".to_string(),
-    });
     actor.handle(DaemonEvent::ForegroundChanged {
         snapshot: unknown_dx11.clone(),
         readiness: CaptureReadiness::all_ready(),

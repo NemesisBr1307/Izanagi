@@ -107,15 +107,10 @@ fn allowlist_and_blocklist_match_filename_and_full_path_case_insensitively() {
         DetectionDecision::Rejected(VetoReason::StrictModeOnlyAllowlist)
     );
 
-    // Fora do modo estrito, jogo inédito em tela cheia com DLL gráfica ou AccessDenied + áudio
-    // gera SuggestConfirmation (nunca fica silenciosamente rejeitado).
     let open_rules = DetectionRules::new(false, false, &[], &[], &[]);
     assert!(matches!(
         open_rules.evaluate(&other_snap),
-        DetectionDecision::SuggestConfirmation {
-            has_graphics_dll: true,
-            ..
-        }
+        DetectionDecision::Authorized { .. }
     ));
 
     let anticheat_audio_snap = make_snapshot(
@@ -136,3 +131,19 @@ fn allowlist_and_blocklist_match_filename_and_full_path_case_insensitively() {
     ));
 }
 
+
+#[test]
+fn library_graphics_and_exclusions(){
+    let rules=DetectionRules::new(false,false,&[],&[],&[]);
+    let path=r"D:\SteamLibrary\steamapps\common\Battlefield 6\bf6.exe";
+    let game=make_snapshot(path,"Battlefield 6",false,ModuleProbeStatus::AccessDenied,false);
+    assert!(matches!(rules.evaluate(&game),DetectionDecision::Authorized{source:AuthorizationSource::Automatic,..}));
+    let custom=DetectionRules::new(false,false,&[],&[],&[izanagi_core::detect::CatalogGameRule::new(path,"Meu BF")]);
+    assert!(matches!(custom.evaluate(&game),DetectionDecision::Authorized{identity,..} if identity.display_name=="Meu BF"));
+    for exe in ["steamwebhelper.exe","CrashReporter.exe","Launcher.exe","EasyAntiCheat.exe","chrome.exe","Code.exe","vlc.exe","electron.exe"]{
+        let child=make_snapshot(&format!(r"D:\XboxGames\Example\{exe}"),exe,true,ModuleProbeStatus::Loaded(vec!["dxgi.dll".into()]),false);
+        assert!(matches!(rules.evaluate(&child),DetectionDecision::Rejected(_)));
+    }
+    let indie=make_snapshot("indie.exe","Indie",true,ModuleProbeStatus::Loaded(vec!["DXGI.DLL".into()]),false);
+    assert!(matches!(rules.evaluate(&indie),DetectionDecision::Authorized{source:AuthorizationSource::Automatic,..}));
+}

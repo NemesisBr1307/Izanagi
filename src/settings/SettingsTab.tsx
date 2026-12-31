@@ -201,8 +201,8 @@ export function SettingsTab({
       onNotify?.(
         "success",
         pipelineImpact
-          ? `Configurações salvas (revisão ${updated.config.revision}). Pipeline de mídia atualizado.`
-          : `Configurações salvas (revisão ${updated.config.revision}) sem interromper a sessão ativa.`
+          ? "Configurações salvas. A captura foi atualizada."
+          : "Configurações salvas sem interromper a gravação."
       );
       await onRefreshSnapshot();
     } catch (err) {
@@ -250,7 +250,7 @@ export function SettingsTab({
       });
       onNotify?.(
         "info",
-        `${pickedPaths.length} executável(is) adicionado(s) ao rascunho da Allowlist. Salve para aplicar.`
+        `${pickedPaths.length} executável(is) adicionado(s) à lista de jogos permitidos. Salve para aplicar.`
       );
     } catch (err) {
       onNotify?.("error", `Falha ao selecionar executável de jogo: ${String(err)}`);
@@ -283,7 +283,7 @@ export function SettingsTab({
         action === "allow_and_record"
           ? `${suggestion.display_name} confirmado e liberado para gravação.`
           : action === "block"
-            ? `${suggestion.display_name} adicionado à Blocklist.`
+            ? `${suggestion.display_name} adicionado aos programas ignorados.`
             : `Sugestão de ${suggestion.display_name} ignorada.`;
       onNotify?.(action === "block" ? "warning" : "success", label);
       await onRefreshSnapshot();
@@ -326,7 +326,7 @@ export function SettingsTab({
           : "Inicialização automática com o Windows removida."
       );
     } catch (err) {
-      onNotify?.("error", `Falha ao atualizar autostart no Registro: ${String(err)}`);
+      onNotify?.("error", `Falha ao atualizar inicialização com o Windows: ${String(err)}`);
     } finally {
       setTogglingAutostart(false);
     }
@@ -349,69 +349,32 @@ export function SettingsTab({
 
   const pendingSuggestion = snapshot?.pendingSuggestedGame ?? null;
 
+  const categories = ["Geral e Captura", "Vídeo e Armazenamento", "Áudio e Microfone", "Detecção de Jogos", "Atalhos"];
+  const [category,setCategory] = useState(0);
   return (
-    <section className="flex flex-1 flex-col overflow-hidden">
-      {/* Cabeçalho e barra fixa de revisão / salvamento */}
-      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border-subtle bg-bg-surface px-5 py-3">
-        <div>
-          <div className="flex items-center gap-2">
-            <h1 className="text-base font-semibold text-text-primary">Configurações</h1>
-            {serverConfig && (
-              <span className="rounded border border-border-subtle bg-bg-elevated px-2 py-0.5 font-mono text-[11px] tabular-nums text-text-secondary">
-                Rev. #{serverConfig.revision}
-              </span>
-            )}
-            {state.dirty && (
-              <span className="rounded border border-amber-500/40 bg-amber-500/15 px-2 py-0.5 text-[11px] font-medium text-amber-200">
-                Alterações não salvas
-              </span>
-            )}
-          </div>
-          <p className="mt-0.5 text-xs text-text-secondary">
-            Edite pastas, vídeo, regras de detecção, mixagem de áudio, teste de microfone e atalhos
-            globais com controle otimista de revisão.
-          </p>
-        </div>
-
-        <div className="flex flex-wrap items-center gap-2">
-          <button
-            type="button"
-            onClick={() => void loadConfig(true)}
-            disabled={loading || saving || !runtimeAvailable}
-            className="inline-flex items-center gap-1.5 rounded-md border border-border-subtle bg-bg-elevated px-3 py-1.5 text-xs font-medium text-text-primary hover:border-accent/60 disabled:opacity-45"
-          >
-            <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} aria-hidden="true" />
-            <span>{loading ? "Carregando..." : "Recarregar do núcleo"}</span>
+    <section className="flex min-h-0 flex-1 overflow-hidden">
+      <nav aria-label="Configurações" className="w-60 shrink-0 border-r border-border-subtle bg-bg-surface px-3 py-6">
+        <h1 className="mb-4 px-3 text-lg font-semibold">Configurações</h1>
+        {categories.map((label,index)=>(
+          <button key={label} type="button" aria-current={index===category ? "page" : undefined}
+            className={"mb-1 w-full rounded-lg px-3 py-3 text-left text-sm font-medium " +
+              (index===category ? "bg-accent/20 text-blue-200 ring-1 ring-inset ring-accent/40" : "text-text-secondary hover:bg-bg-elevated")}
+            onClick={()=>{ setCategory(index); setCapturingAction(null); }}>{label}</button>
+        ))}
+      </nav>
+      <div className="flex min-w-0 flex-1 flex-col">
+        <header className="flex items-center justify-between border-b border-border-subtle px-6 py-4">
+          <h2 className="text-lg font-semibold">{categories[category]}</h2>
+          <button type="button" aria-label="Recarregar configurações" title="Recarregar configurações"
+            disabled={loading || saving || state.dirty || !runtimeAvailable} onClick={()=>void loadConfig(true)}
+            className="rounded p-2 hover:bg-bg-elevated disabled:opacity-40">
+            <RefreshCw className={loading ? "size-4 animate-spin" : "size-4"} />
           </button>
-
-          <button
-            type="button"
-            onClick={() => dispatch({ type: "DISCARD_DRAFT" })}
-            disabled={!state.dirty || saving}
-            className="inline-flex items-center gap-1.5 rounded-md border border-border-subtle bg-bg-elevated px-3 py-1.5 text-xs font-medium text-text-secondary hover:text-text-primary disabled:opacity-40"
-          >
-            <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
-            <span>Descartar</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => void handleSaveConfig()}
-            disabled={!state.dirty || saving || !runtimeAvailable}
-            className="inline-flex items-center gap-1.5 rounded-md bg-accent px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-accent-hover disabled:opacity-45"
-          >
-            <Save className="h-3.5 w-3.5" aria-hidden="true" />
-            <span>{saving ? "Salvando..." : "Salvar configurações"}</span>
-          </button>
-        </div>
-      </div>
-
-      {/* Corpo rolável */}
-      <div className="flex-1 space-y-5 overflow-auto p-5">
+        </header>
+        <div key={category} className="flex-1 space-y-4 overflow-auto px-6 py-5">
         {!runtimeAvailable && (
           <div className="rounded-md border border-border-subtle bg-bg-surface px-4 py-3 text-xs text-text-secondary">
-            Executando fora do runtime Tauri desktop. Os controles ficam disponíveis ao iniciar o{" "}
-            <span className="font-mono text-text-primary">izanagi.exe</span>.
+            Abra o Izanagi para alterar as configurações.
           </div>
         )}
 
@@ -445,8 +408,7 @@ export function SettingsTab({
             <div className="flex items-center gap-2">
               <ShieldAlert className="h-4 w-4 shrink-0 text-red-300" aria-hidden="true" />
               <span>
-                <strong>Conflito de revisão:</strong> {state.revisionConflict}. Recarregue a revisão
-                atual antes de reaplicar suas alterações.
+                As configurações mudaram. Recarregue antes de aplicar suas mudanças.
               </span>
             </div>
             <button
@@ -454,7 +416,7 @@ export function SettingsTab({
               onClick={() => void loadConfig(true)}
               className="rounded border border-red-400/50 bg-red-500/20 px-2.5 py-1 text-[11px] font-medium text-red-100 hover:bg-red-500/30"
             >
-              Recarregar revisão atual
+              Recarregar configurações
             </button>
           </div>
         )}
@@ -464,22 +426,9 @@ export function SettingsTab({
           <div className="rounded-md border border-recording/60 bg-recording/15 px-3.5 py-2.5 text-xs text-red-100">
             <div className="flex items-center gap-2 font-semibold">
               <HardDrive className="h-4 w-4 shrink-0 text-red-300" aria-hidden="true" />
-              <span>Troca da pasta do buffer bloqueada por exportação ou plano ativo</span>
+              <span>Aguarde os clipes terminarem de salvar para mudar de pasta.</span>
             </div>
-            <p className="mt-1 text-red-200/90">{state.activeJobBufferError.message}</p>
-            {state.activeJobBufferError.jobIds.length > 0 && (
-              <div className="mt-1.5 flex flex-wrap items-center gap-1.5 text-[11px]">
-                <span className="text-red-200">IDs ativos impedindo a troca:</span>
-                {state.activeJobBufferError.jobIds.map((id) => (
-                  <span
-                    key={id}
-                    className="rounded border border-red-400/40 bg-red-500/20 px-1.5 py-0.5 font-mono"
-                  >
-                    #{id}
-                  </span>
-                ))}
-              </div>
-            )}
+
           </div>
         )}
 
@@ -502,8 +451,8 @@ export function SettingsTab({
             <Info className="h-4 w-4 shrink-0" aria-hidden="true" />
             <span>
               {pipelineImpact
-                ? "As alterações pendentes afetam o pipeline de mídia ativo (pasta de buffer, vídeo, codec ou ativação do microfone) e reiniciarão a sessão de captura ao salvar."
-                : "As alterações pendentes não exigem recriar o pipeline de mídia e serão aplicadas sem interromper a captura ativa."}
+                ? "Salvar estas alterações reinicia a gravação atual."
+                : "Você pode salvar sem interromper a gravação."}
             </span>
           </div>
         )}
@@ -520,7 +469,6 @@ export function SettingsTab({
                   </div>
                   <div className="mt-0.5 font-mono text-[11px] text-text-secondary">
                     {pendingSuggestion.exe_key}
-                    {pendingSuggestion.has_graphics_dll ? " · D3D/Vulkan" : ""}
                     {pendingSuggestion.has_audio_activity ? " · Áudio ativo" : ""}
                   </div>
                 </div>
@@ -558,204 +506,140 @@ export function SettingsTab({
         )}
 
         {draft && (
-          <div className="grid gap-5 xl:grid-cols-2">
-            {/* 1. Pastas e retenção */}
+          <div className="mx-auto max-w-4xl space-y-4">
+            {category===0 && <>
+            {/* 4. Comportamento */}
             <div className="rounded-md border border-border-subtle bg-bg-surface p-4">
               <div className="flex items-center gap-2 border-b border-border-subtle pb-2.5">
-                <HardDrive className="h-4 w-4 text-accent-hover" aria-hidden="true" />
+                <Info className="h-4 w-4 text-accent-hover" aria-hidden="true" />
                 <h2 className="text-xs font-semibold uppercase tracking-wider text-text-primary">
-                  1. Pastas e retenção
+                  Gravação automática
                 </h2>
               </div>
 
-              <div className="mt-3.5 space-y-3.5 text-xs">
-                <div>
-                  <label className="block font-medium text-text-secondary" htmlFor="cfg-buffer-root">
-                    Pasta do buffer circular (SSD/NVMe local recomendado)
-                  </label>
-                  <div className="mt-1 flex gap-2">
-                    <input
-                      id="cfg-buffer-root"
-                      type="text"
-                      value={draft.buffer_root}
-                      onChange={(e) =>
-                        dispatch({
-                          type: "PATCH_DRAFT",
-                          updater: (cur) => ({ ...cur, buffer_root: e.target.value }),
-                        })
-                      }
-                      className="flex-1 rounded-md border border-border-subtle bg-bg-base px-2.5 py-1.5 font-mono text-xs text-text-primary"
-                    />
-                    <button
-                      type="button"
-                      disabled={dialogBusy || !runtimeAvailable}
-                      onClick={() => void handlePickFolder("buffer_root")}
-                      className="inline-flex items-center gap-1.5 rounded-md border border-border-subtle bg-bg-elevated px-3 py-1.5 text-xs font-medium text-text-primary hover:border-accent/60 disabled:opacity-45"
-                    >
-                      <FolderOpen className="h-3.5 w-3.5" aria-hidden="true" />
-                      <span>Escolher</span>
-                    </button>
-                  </div>
-                </div>
+              <div className="mt-3.5 space-y-3 text-xs">
+                <label className="flex cursor-pointer items-start gap-2.5">
+                  <input
+                    type="checkbox"
+                    checked={draft.auto_record_on_start}
+                    onChange={(e) =>
+                      dispatch({
+                        type: "PATCH_DRAFT",
+                        updater: (cur) => ({ ...cur, auto_record_on_start: e.target.checked }),
+                      })
+                    }
+                    className="mt-0.5 accent-accent"
+                  />
+                  <span>
+                    <strong className="text-text-primary">
+                      Detectar jogos automaticamente ao iniciar o Izanagi
+                    </strong>
+                    <span className="block text-[11px] text-text-secondary">
+                      Quando desativado, o aplicativo inicia pronto na bandeja mas aguarda você
+                      ativar a captura manualmente.
+                    </span>
+                  </span>
+                </label>
 
-                <div>
-                  <label className="block font-medium text-text-secondary" htmlFor="cfg-export-root">
-                    Pasta padrão de exportação de clipes MP4
-                  </label>
-                  <div className="mt-1 flex gap-2">
-                    <input
-                      id="cfg-export-root"
-                      type="text"
-                      value={draft.export_root}
-                      onChange={(e) =>
-                        dispatch({
-                          type: "PATCH_DRAFT",
-                          updater: (cur) => ({ ...cur, export_root: e.target.value }),
-                        })
-                      }
-                      className="flex-1 rounded-md border border-border-subtle bg-bg-base px-2.5 py-1.5 font-mono text-xs text-text-primary"
-                    />
-                    <button
-                      type="button"
-                      disabled={dialogBusy || !runtimeAvailable}
-                      onClick={() => void handlePickFolder("export_root")}
-                      className="inline-flex items-center gap-1.5 rounded-md border border-border-subtle bg-bg-elevated px-3 py-1.5 text-xs font-medium text-text-primary hover:border-accent/60 disabled:opacity-45"
-                    >
-                      <FolderOpen className="h-3.5 w-3.5" aria-hidden="true" />
-                      <span>Escolher</span>
-                    </button>
-                  </div>
-                </div>
+                <label className="flex cursor-pointer items-start gap-2.5">
+                  <input
+                    type="checkbox"
+                    checked={draft.pause_when_minimized}
+                    onChange={(e) =>
+                      dispatch({
+                        type: "PATCH_DRAFT",
+                        updater: (cur) => ({ ...cur, pause_when_minimized: e.target.checked }),
+                      })
+                    }
+                    className="mt-0.5 accent-accent"
+                  />
+                  <span>
+                    <strong className="text-text-primary">Pausar quando o jogo for minimizado</strong>
+                    <span className="block text-[11px] text-text-secondary">
+                      A gravação continua quando você voltar ao jogo.
+                    </span>
+                  </span>
+                </label>
 
-                <div className="grid gap-3 sm:grid-cols-3">
-                  <div>
-                    <label
-                      className="block font-medium text-text-secondary"
-                      htmlFor="cfg-retention-min"
-                    >
-                      Retenção desejada (min)
-                    </label>
-                    <input
-                      id="cfg-retention-min"
-                      type="number"
-                      min={1}
-                      max={1440}
-                      step={5}
-                      value={Math.max(1, Math.round(draft.retention_secs / 60))}
-                      onChange={(e) => {
-                        const mins = Math.max(1, Math.min(1440, Number(e.target.value) || 1));
-                        dispatch({
-                          type: "PATCH_DRAFT",
-                          updater: (cur) => ({ ...cur, retention_secs: mins * 60 }),
-                        });
-                      }}
-                      className="mt-1 w-full rounded-md border border-border-subtle bg-bg-base px-2.5 py-1.5 font-mono tabular-nums text-text-primary"
-                    />
-                  </div>
-
-                  <div>
-                    <label className="block font-medium text-text-secondary" htmlFor="cfg-max-gb">
-                      Teto do buffer (GB)
-                    </label>
-                    <input
-                      id="cfg-max-gb"
-                      type="number"
-                      min={1}
-                      max={2000}
-                      step={1}
-                      value={Math.max(1, Math.round(draft.max_buffer_bytes / GB_DECIMAL))}
-                      onChange={(e) => {
-                        const gb = Math.max(1, Math.min(2000, Number(e.target.value) || 1));
-                        dispatch({
-                          type: "PATCH_DRAFT",
-                          updater: (cur) => ({ ...cur, max_buffer_bytes: gb * GB_DECIMAL }),
-                        });
-                      }}
-                      className="mt-1 w-full rounded-md border border-border-subtle bg-bg-base px-2.5 py-1.5 font-mono tabular-nums text-text-primary"
-                    />
-                  </div>
-
-                  <div>
-                    <label
-                      className="block font-medium text-text-secondary"
-                      htmlFor="cfg-reserve-gb"
-                    >
-                      Reserva mínima livre (GB)
-                    </label>
-                    <input
-                      id="cfg-reserve-gb"
-                      type="number"
-                      min={1}
-                      max={500}
-                      step={1}
-                      value={Math.max(1, Math.round(draft.min_free_reserve_bytes / GB_DECIMAL))}
-                      onChange={(e) => {
-                        const gb = Math.max(1, Math.min(500, Number(e.target.value) || 1));
-                        dispatch({
-                          type: "PATCH_DRAFT",
-                          updater: (cur) => ({
-                            ...cur,
-                            min_free_reserve_bytes: gb * GB_DECIMAL,
-                          }),
-                        });
-                      }}
-                      className="mt-1 w-full rounded-md border border-border-subtle bg-bg-base px-2.5 py-1.5 font-mono tabular-nums text-text-primary"
-                    />
-                  </div>
-                </div>
-
-                {/* Estimativa de orçamento em tempo real */}
-                {storageEstimate && (
-                  <div className="rounded-md border border-border-subtle bg-bg-elevated/60 p-3">
-                    <div className="flex items-center justify-between text-[11px] font-medium text-text-secondary">
-                      <span>Orçamento estimado de armazenamento</span>
-                      <span className="font-mono tabular-nums text-text-primary">
-                        {(storageEstimate.bytesPerSecond / 1_000_000).toFixed(2)} MB/s
-                      </span>
-                    </div>
-                    <div className="mt-2 grid grid-cols-2 gap-2 text-[11px] sm:grid-cols-4">
-                      <div>
-                        <div className="text-text-secondary">Uso gerenciado</div>
-                        <div className="font-mono tabular-nums text-text-primary">
-                          {formatBytesPtBr(state.managedBytes)}
-                        </div>
-                      </div>
-                      <div>
-                        <div className="text-text-secondary">Livre no volume</div>
-                        <div className="font-mono tabular-nums text-text-primary">
-                          {formatBytesPtBr(state.freeVolumeBytes)}
-                        </div>
-                      </div>
-                      <div>
-                        <div className="text-text-secondary">Para {formatDurationShortPtBr(draft.retention_secs)}</div>
-                        <div className="font-mono tabular-nums text-text-primary">
-                          ~{storageEstimate.estimatedRetentionGb.toFixed(1)} GB
-                        </div>
-                      </div>
-                      <div>
-                        <div className="text-text-secondary">Duração efetiva</div>
-                        <div className="font-mono tabular-nums text-text-primary">
-                          ~{formatDurationShortPtBr(storageEstimate.effectiveDurationSecs)}
-                        </div>
-                      </div>
-                    </div>
-                    {storageEstimate.limitedByVolumeFree && (
-                      <div className="mt-2 text-[11px] text-amber-300">
-                        O espaço livre disponível no volume (descontada a reserva mínima) está
-                        limitando o orçamento efetivo abaixo do teto configurado.
-                      </div>
-                    )}
-                  </div>
-                )}
+                <label className="flex cursor-pointer items-start gap-2.5">
+                  <input
+                    type="checkbox"
+                    checked={draft.pause_on_focus_loss}
+                    onChange={(e) =>
+                      dispatch({
+                        type: "PATCH_DRAFT",
+                        updater: (cur) => ({ ...cur, pause_on_focus_loss: e.target.checked }),
+                      })
+                    }
+                    className="mt-0.5 accent-accent"
+                  />
+                  <span>
+                    <strong className="text-text-primary">
+                      Pausar ao perder foco (Alt-Tab sem minimizar)
+                    </strong>
+                    <span className="block text-[11px] text-text-secondary">
+                      Se desativado, o jogo continua sendo gravado em segundo plano.
+                    </span>
+                  </span>
+                </label>
               </div>
             </div>
+                {/* Inicialização com o Windows (estado real do Registro) */}
+                <div className="rounded-md border border-border-subtle bg-bg-elevated/50 p-3.5">
+                  <div className="flex items-start justify-between gap-3">
+                    <div>
+                      <div className="font-semibold text-text-primary">
+                        Iniciar com o Windows (modo bandeja)
+                      </div>
+                      <p className="mt-1 text-[11px] text-text-secondary">
+                        O gravador ficará na bandeja ao entrar no Windows.
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={togglingAutostart || !runtimeAvailable}
+                      onClick={() => void handleToggleAutostart(!state.autostart?.enabled)}
+                      className={`shrink-0 rounded-md border px-3 py-1.5 text-xs font-medium disabled:opacity-45 ${
+                        state.autostart?.enabled
+                          ? "border-emerald-500/50 bg-emerald-500/15 text-emerald-200 hover:bg-emerald-500/25"
+                          : "border-border-subtle bg-bg-base text-text-primary hover:border-accent/60"
+                      }`}
+                    >
+                      {togglingAutostart
+                        ? "Atualizando..."
+                        : state.autostart?.enabled
+                          ? "Ativado"
+                          : "Desativado"}
+                    </button>
+                  </div>
 
+
+
+                  {state.autostart?.enabled && !state.autostart.path_matches_current_exe && (
+                    <div className="mt-2.5 flex items-start justify-between gap-2 rounded border border-amber-500/50 bg-amber-500/10 px-2.5 py-2 text-[11px] text-amber-100">
+                      <span>
+                        O caminho registrado no Windows aponta para outro local (o executável
+                        portátil pode ter sido movido).
+                      </span>
+                      <button
+                        type="button"
+                        disabled={togglingAutostart}
+                        onClick={() => void handleToggleAutostart(true)}
+                        className="shrink-0 rounded border border-amber-400/50 bg-amber-500/20 px-2 py-0.5 text-[10px] font-medium text-amber-100 hover:bg-amber-500/30"
+                      >
+                        Atualizar caminho
+                      </button>
+                    </div>
+                  )}
+                </div>
+            </>}
+            {category===1 && <>
             {/* 2. Vídeo e tempo */}
             <div className="rounded-md border border-border-subtle bg-bg-surface p-4">
               <div className="flex items-center gap-2 border-b border-border-subtle pb-2.5">
                 <Sliders className="h-4 w-4 text-accent-hover" aria-hidden="true" />
                 <h2 className="text-xs font-semibold uppercase tracking-wider text-text-primary">
-                  2. Vídeo, codificação e tempos
+                  Imagem
                 </h2>
               </div>
 
@@ -822,13 +706,51 @@ export function SettingsTab({
                   </div>
                 </div>
 
+                <fieldset>
+                  <legend className="mb-2 font-medium text-text-secondary">Qualidade do vídeo</legend>
+                  <div className="grid grid-cols-4 gap-2">
+                    {([["Econômica",6],["Equilibrada",12],["Alta",20],["Ultra",40]] as const).map(([label,mbps])=>(
+                      <button type="button" key={mbps} aria-pressed={draft.video_bitrate_bps === mbps*1_000_000}
+                        className="rounded-lg border border-border-subtle bg-bg-base px-2 py-3 hover:border-accent aria-pressed:border-accent aria-pressed:bg-accent/15"
+                        onClick={()=>dispatch({type:"PATCH_DRAFT",updater:cur=>({...cur,video_bitrate_bps:mbps*1_000_000})})}>
+                        <strong>{label}</strong><small className="mt-1 block text-text-secondary">{mbps} Mbps</small>
+                      </button>
+                    ))}
+                  </div>
+                </fieldset>
+                <div className="space-y-2 border-t border-border-subtle pt-3">
+                  <label className="flex cursor-pointer items-start gap-2.5">
+                    <input
+                      type="checkbox"
+                      checked={draft.ultrawide_16_9_crop}
+                      onChange={(e) =>
+                        dispatch({
+                          type: "PATCH_DRAFT",
+                          updater: (cur) => ({
+                            ...cur,
+                            ultrawide_16_9_crop: e.target.checked,
+                          }),
+                        })
+                      }
+                      className="mt-0.5 accent-accent"
+                    />
+                    <span>
+                      <strong className="text-text-primary">Ajustar para tela ultrawide — remove faixas pretas laterais</strong>
+                      <span className="block text-[11px] text-text-secondary">
+                        Mantém o centro da imagem e corta as bordas para caber em 16:9.
+                      </span>
+                    </span>
+                  </label>
+                </div>
+                <details className="space-y-4 border-t border-border-subtle pt-3">
+                  <summary className="cursor-pointer py-2 font-medium">Configurações avançadas</summary>
                 <div className="grid gap-3 sm:grid-cols-2">
                   <div>
                     <label
                       className="flex items-center justify-between font-medium text-text-secondary"
                       htmlFor="cfg-vbitrate"
                     >
-                      <span>Bitrate de vídeo (H.264)</span>
+                      <span>Qualidade personalizada</span>
                       <span className="font-mono tabular-nums text-text-primary">
                         {(draft.video_bitrate_bps / 1_000_000).toFixed(1)} Mbit/s
                       </span>
@@ -859,7 +781,7 @@ export function SettingsTab({
                       className="block font-medium text-text-secondary"
                       htmlFor="cfg-aac-bitrate"
                     >
-                      Bitrate de áudio AAC (por faixa)
+                      Qualidade do áudio por faixa
                     </label>
                     <select
                       id="cfg-aac-bitrate"
@@ -942,32 +864,6 @@ export function SettingsTab({
                     />
                   </div>
                 </div>
-
-                <div className="space-y-2 border-t border-border-subtle pt-3">
-                  <label className="flex cursor-pointer items-start gap-2.5">
-                    <input
-                      type="checkbox"
-                      checked={draft.ultrawide_16_9_crop}
-                      onChange={(e) =>
-                        dispatch({
-                          type: "PATCH_DRAFT",
-                          updater: (cur) => ({
-                            ...cur,
-                            ultrawide_16_9_crop: e.target.checked,
-                          }),
-                        })
-                      }
-                      className="mt-0.5 accent-accent"
-                    />
-                    <span>
-                      <strong className="text-text-primary">Recorte 16:9 para monitores ultrawide</strong>
-                      <span className="block text-[11px] text-text-secondary">
-                        Centraliza o quadro 16:9 em janelas mais largas que 16:9 em vez de aplicar
-                        letterbox.
-                      </span>
-                    </span>
-                  </label>
-
                   <label className="flex cursor-pointer items-start gap-2.5">
                     <input
                       type="checkbox"
@@ -985,414 +881,212 @@ export function SettingsTab({
                     />
                     <span>
                       <strong className="text-text-primary">
-                        Permitir fallback H.264 por software (opt-in)
+                        Usar o processador se a placa de vídeo não puder gravar
                       </strong>
                       <span className="block text-[11px] text-text-secondary">
-                        Desativado por padrão. Use apenas se a GPU não possuir encoder NVENC/AMF/QSV
-                        disponível (maior uso de CPU).
+                        Pode reduzir o desempenho do jogo.
                       </span>
                     </span>
                   </label>
-                </div>
+                </details>
               </div>
             </div>
-
-            {/* 3. Detecção de jogos */}
-            <div className="rounded-md border border-border-subtle bg-bg-surface p-4">
-              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border-subtle pb-2.5">
-                <div className="flex items-center gap-2">
-                  <Gamepad2 className="h-4 w-4 text-accent-hover" aria-hidden="true" />
-                  <h2 className="text-xs font-semibold uppercase tracking-wider text-text-primary">
-                    3. Detecção de jogos
-                  </h2>
-                </div>
-                <div className="flex items-center gap-2">
-                  <button
-                    type="button"
-                    disabled={dialogBusy || !runtimeAvailable}
-                    onClick={() => void handlePickGames()}
-                    className="inline-flex items-center gap-1 rounded-md border border-border-subtle bg-bg-elevated px-2.5 py-1 text-[11px] font-medium text-text-primary hover:border-accent/60 disabled:opacity-45"
-                  >
-                    <Plus className="h-3 w-3" aria-hidden="true" />
-                    <span>Adicionar .exe</span>
-                  </button>
-                  <button
-                    type="button"
-                    disabled={!runtimeAvailable}
-                    onClick={() => void handleLoadOpenWindows()}
-                    className="inline-flex items-center gap-1 rounded-md border border-border-subtle bg-bg-elevated px-2.5 py-1 text-[11px] font-medium text-text-primary hover:border-accent/60 disabled:opacity-45"
-                  >
-                    <AppWindow className="h-3 w-3" aria-hidden="true" />
-                    <span>Janelas abertas</span>
-                  </button>
-                </div>
-              </div>
-
-              <div className="mt-3.5 space-y-3.5 text-xs">
-                <label className="flex cursor-pointer items-start gap-2.5">
-                  <input
-                    type="checkbox"
-                    checked={draft.strict_mode}
-                    onChange={(e) =>
-                      dispatch({
-                        type: "PATCH_DRAFT",
-                        updater: (cur) => ({ ...cur, strict_mode: e.target.checked }),
-                      })
-                    }
-                    className="mt-0.5 accent-accent"
-                  />
-                  <span>
-                    <strong className="text-text-primary">Modo estrito de detecção</strong>
-                    <span className="block text-[11px] text-text-secondary">
-                      Quando ativo, grava somente executáveis listados na Allowlist ou já confirmados
-                      no catálogo local (sem sugestões heurísticas).
-                    </span>
-                  </span>
-                </label>
-
-                {/* Seletor de janelas abertas */}
-                {showWindowPicker && (
-                  <div className="rounded-md border border-border-subtle bg-bg-elevated/70 p-3">
-                    <div className="flex items-center justify-between">
-                      <span className="text-[11px] font-semibold text-text-primary">
-                        Janelas abertas no Windows
-                      </span>
-                      <div className="flex items-center gap-2">
-                        <button
-                          type="button"
-                          onClick={() => void handleLoadOpenWindows()}
-                          className="text-[11px] text-accent-hover hover:underline"
-                        >
-                          {loadingWindows ? "Atualizando..." : "Atualizar"}
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setShowWindowPicker(false)}
-                          className="text-text-secondary hover:text-text-primary"
-                          aria-label="Fechar lista de janelas"
-                        >
-                          <X className="h-3.5 w-3.5" aria-hidden="true" />
-                        </button>
-                      </div>
-                    </div>
-                    {openWindows.length === 0 ? (
-                      <p className="mt-2 text-[11px] text-text-secondary">
-                        {loadingWindows
-                          ? "Enumerando janelas visíveis..."
-                          : "Nenhuma janela elegível encontrada no momento."}
-                      </p>
-                    ) : (
-                      <ul className="mt-2 max-h-40 space-y-1.5 overflow-auto">
-                        {openWindows.map((win) => (
-                          <li
-                            key={`${win.exePath}-${win.title}`}
-                            className="flex items-center justify-between gap-2 rounded border border-border-subtle bg-bg-base px-2.5 py-1.5"
-                          >
-                            <div className="min-w-0">
-                              <div className="truncate text-[11px] font-medium text-text-primary">
-                                {win.title}
-                              </div>
-                              <div className="truncate font-mono text-[10px] text-text-secondary">
-                                {win.exePath || win.exeName}
-                              </div>
-                            </div>
-                            <div className="flex shrink-0 gap-1">
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  dispatch({
-                                    type: "PATCH_DRAFT",
-                                    updater: (cur) => ({
-                                      ...cur,
-                                      allowlist: appendUniqueRules(cur.allowlist, [
-                                        win.exePath || win.exeName,
-                                      ]),
-                                    }),
-                                  })
-                                }
-                                className="rounded border border-accent/50 bg-accent/15 px-2 py-0.5 text-[10px] font-medium text-blue-100 hover:bg-accent/25"
-                              >
-                                + Allowlist
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  dispatch({
-                                    type: "PATCH_DRAFT",
-                                    updater: (cur) => ({
-                                      ...cur,
-                                      blocklist: appendUniqueRules(cur.blocklist, [
-                                        win.exePath || win.exeName,
-                                      ]),
-                                    }),
-                                  })
-                                }
-                                className="rounded border border-recording/50 bg-recording/15 px-2 py-0.5 text-[10px] font-medium text-red-200 hover:bg-recording/25"
-                              >
-                                + Blocklist
-                              </button>
-                            </div>
-                          </li>
-                        ))}
-                      </ul>
-                    )}
-                  </div>
-                )}
-
-                {/* Allowlist */}
-                <div>
-                  <div className="flex items-center justify-between">
-                    <span className="font-medium text-text-primary">
-                      Allowlist ({draft.allowlist.length})
-                    </span>
-                    <span className="text-[11px] text-text-secondary">
-                      Caminho do .exe ou <code className="font-mono">uwp:&lt;pacote&gt;</code>
-                    </span>
-                  </div>
-                  <div className="mt-1 flex gap-2">
-                    <input
-                      type="text"
-                      placeholder="Ex.: c:\\games\\meu_jogo.exe ou uwp:microsoft.minecraftuwp"
-                      value={allowInput}
-                      onChange={(e) => setAllowInput(e.target.value)}
-                      onKeyDown={(e) => {
-                        if (e.key === "Enter") {
-                          e.preventDefault();
-                          addManualRule("allowlist");
-                        }
-                      }}
-                      className="flex-1 rounded-md border border-border-subtle bg-bg-base px-2.5 py-1.5 font-mono text-xs text-text-primary"
-                    />
-                    <button
-                      type="button"
-                      onClick={() => addManualRule("allowlist")}
-                      className="rounded-md border border-border-subtle bg-bg-elevated px-2.5 py-1.5 text-xs font-medium text-text-primary hover:border-accent/60"
-                    >
-                      Adicionar
-                    </button>
-                  </div>
-                  {draft.allowlist.length > 0 && (
-                    <ul className="mt-2 max-h-28 space-y-1 overflow-auto">
-                      {draft.allowlist.map((entry) => (
-                        <li
-                          key={entry}
-                          className="flex items-center justify-between gap-2 rounded border border-border-subtle bg-bg-base px-2.5 py-1 font-mono text-[11px]"
-                        >
-                          <span className="truncate text-text-primary" title={entry}>
-                            {entry}
-                          </span>
-                          <button
-                            type="button"
-                            onClick={() =>
-                              dispatch({
-                                type: "PATCH_DRAFT",
-                                updater: (cur) => ({
-                                  ...cur,
-                                  allowlist: removeRule(cur.allowlist, entry),
-                                }),
-                              })
-                            }
-                            className="text-text-secondary hover:text-recording"
-                            aria-label={`Remover ${entry} da allowlist`}
-                          >
-                            <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-                          </button>
-                        </li>
-                      ))}
-                    </ul>
-                  )}
-                </div>
-
-                {/* Blocklist */}
-                <div>
-                  <div className="flex items-center justify-between">
-                    <span className="font-medium text-text-primary">
-                      Blocklist ({draft.blocklist.length})
-                    </span>
-                    <span className="text-[11px] text-amber-300">
-                      Precedência absoluta sobre Allowlist e catálogo
-                    </span>
-                  </div>
-                  <div className="mt-1 flex gap-2">
-                    <input
-                      type="text"
-                      placeholder="Ex.: discord.exe ou caminho completo"
-                      value={blockInput}
-                      onChange={(e) => setBlockInput(e.target.value)}
-                      onKeyDown={(e) => {
-                        if (e.key === "Enter") {
-                          e.preventDefault();
-                          addManualRule("blocklist");
-                        }
-                      }}
-                      className="flex-1 rounded-md border border-border-subtle bg-bg-base px-2.5 py-1.5 font-mono text-xs text-text-primary"
-                    />
-                    <button
-                      type="button"
-                      onClick={() => addManualRule("blocklist")}
-                      className="rounded-md border border-border-subtle bg-bg-elevated px-2.5 py-1.5 text-xs font-medium text-text-primary hover:border-accent/60"
-                    >
-                      Adicionar
-                    </button>
-                  </div>
-                  {draft.blocklist.length > 0 && (
-                    <ul className="mt-2 max-h-28 space-y-1 overflow-auto">
-                      {draft.blocklist.map((entry) => (
-                        <li
-                          key={entry}
-                          className="flex items-center justify-between gap-2 rounded border border-border-subtle bg-bg-base px-2.5 py-1 font-mono text-[11px]"
-                        >
-                          <span className="truncate text-text-primary" title={entry}>
-                            {entry}
-                          </span>
-                          <button
-                            type="button"
-                            onClick={() =>
-                              dispatch({
-                                type: "PATCH_DRAFT",
-                                updater: (cur) => ({
-                                  ...cur,
-                                  blocklist: removeRule(cur.blocklist, entry),
-                                }),
-                              })
-                            }
-                            className="text-text-secondary hover:text-recording"
-                            aria-label={`Remover ${entry} da blocklist`}
-                          >
-                            <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-                          </button>
-                        </li>
-                      ))}
-                    </ul>
-                  )}
-                </div>
-
-                {/* Catálogo local */}
-                {draft.known_catalog.length > 0 && (
-                  <div className="border-t border-border-subtle pt-2.5">
-                    <div className="text-[11px] font-medium text-text-secondary">
-                      Jogos confirmados no catálogo local ({draft.known_catalog.length})
-                    </div>
-                    <ul className="mt-1.5 max-h-24 space-y-1 overflow-auto">
-                      {draft.known_catalog.map((item) => (
-                        <li
-                          key={item.exe_key}
-                          className="flex items-center justify-between gap-2 rounded border border-border-subtle bg-bg-base px-2.5 py-1 text-[11px]"
-                        >
-                          <span className="truncate">
-                            <strong className="text-text-primary">{item.display_name}</strong>{" "}
-                            <span className="font-mono text-text-secondary">({item.exe_key})</span>
-                          </span>
-                          <button
-                            type="button"
-                            onClick={() =>
-                              dispatch({
-                                type: "PATCH_DRAFT",
-                                updater: (cur) => ({
-                                  ...cur,
-                                  known_catalog: cur.known_catalog.filter(
-                                    (c) => c.exe_key !== item.exe_key
-                                  ),
-                                }),
-                              })
-                            }
-                            className="text-text-secondary hover:text-recording"
-                            aria-label={`Remover ${item.display_name} do catálogo`}
-                          >
-                            <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-                          </button>
-                        </li>
-                      ))}
-                    </ul>
-                  </div>
-                )}
-              </div>
-            </div>
-
-            {/* 4. Comportamento */}
+            {/* Armazenamento */}
             <div className="rounded-md border border-border-subtle bg-bg-surface p-4">
               <div className="flex items-center gap-2 border-b border-border-subtle pb-2.5">
-                <Info className="h-4 w-4 text-accent-hover" aria-hidden="true" />
+                <HardDrive className="h-4 w-4 text-accent-hover" aria-hidden="true" />
                 <h2 className="text-xs font-semibold uppercase tracking-wider text-text-primary">
-                  4. Comportamento de captura e pausa
+                  1. Pastas e retenção
                 </h2>
               </div>
 
-              <div className="mt-3.5 space-y-3 text-xs">
-                <label className="flex cursor-pointer items-start gap-2.5">
-                  <input
-                    type="checkbox"
-                    checked={draft.auto_record_on_start}
-                    onChange={(e) =>
-                      dispatch({
-                        type: "PATCH_DRAFT",
-                        updater: (cur) => ({ ...cur, auto_record_on_start: e.target.checked }),
-                      })
-                    }
-                    className="mt-0.5 accent-accent"
-                  />
-                  <span>
-                    <strong className="text-text-primary">
-                      Armar detecção automaticamente ao iniciar o Izanagi
-                    </strong>
-                    <span className="block text-[11px] text-text-secondary">
-                      Quando desativado, o aplicativo inicia pronto na bandeja mas aguarda você
-                      ativar a captura manualmente.
-                    </span>
-                  </span>
-                </label>
+              <div className="mt-3.5 space-y-3.5 text-xs">
+                <div>
+                  <label className="block font-medium text-text-secondary" htmlFor="cfg-buffer-root">
+                    Pasta de gravações temporárias (recomendamos um SSD)
+                  </label>
+                  <div className="mt-1 flex gap-2">
+                    <input
+                      id="cfg-buffer-root"
+                      type="text"
+                      value={draft.buffer_root}
+                      onChange={(e) =>
+                        dispatch({
+                          type: "PATCH_DRAFT",
+                          updater: (cur) => ({ ...cur, buffer_root: e.target.value }),
+                        })
+                      }
+                      className="flex-1 rounded-md border border-border-subtle bg-bg-base px-2.5 py-1.5 font-mono text-xs text-text-primary"
+                    />
+                    <button
+                      type="button"
+                      disabled={dialogBusy || !runtimeAvailable}
+                      onClick={() => void handlePickFolder("buffer_root")}
+                      className="inline-flex items-center gap-1.5 rounded-md border border-border-subtle bg-bg-elevated px-3 py-1.5 text-xs font-medium text-text-primary hover:border-accent/60 disabled:opacity-45"
+                    >
+                      <FolderOpen className="h-3.5 w-3.5" aria-hidden="true" />
+                      <span>Escolher</span>
+                    </button>
+                  </div>
+                </div>
 
-                <label className="flex cursor-pointer items-start gap-2.5">
-                  <input
-                    type="checkbox"
-                    checked={draft.pause_when_minimized}
-                    onChange={(e) =>
-                      dispatch({
-                        type: "PATCH_DRAFT",
-                        updater: (cur) => ({ ...cur, pause_when_minimized: e.target.checked }),
-                      })
-                    }
-                    className="mt-0.5 accent-accent"
-                  />
-                  <span>
-                    <strong className="text-text-primary">Pausar quando o jogo for minimizado</strong>
-                    <span className="block text-[11px] text-text-secondary">
-                      Sela o trecho atual em pausa e libera a GPU após o prazo configurado.
-                    </span>
-                  </span>
-                </label>
+                <div>
+                  <label className="block font-medium text-text-secondary" htmlFor="cfg-export-root">
+                    Pasta padrão de exportação de clipes MP4
+                  </label>
+                  <div className="mt-1 flex gap-2">
+                    <input
+                      id="cfg-export-root"
+                      type="text"
+                      value={draft.export_root}
+                      onChange={(e) =>
+                        dispatch({
+                          type: "PATCH_DRAFT",
+                          updater: (cur) => ({ ...cur, export_root: e.target.value }),
+                        })
+                      }
+                      className="flex-1 rounded-md border border-border-subtle bg-bg-base px-2.5 py-1.5 font-mono text-xs text-text-primary"
+                    />
+                    <button
+                      type="button"
+                      disabled={dialogBusy || !runtimeAvailable}
+                      onClick={() => void handlePickFolder("export_root")}
+                      className="inline-flex items-center gap-1.5 rounded-md border border-border-subtle bg-bg-elevated px-3 py-1.5 text-xs font-medium text-text-primary hover:border-accent/60 disabled:opacity-45"
+                    >
+                      <FolderOpen className="h-3.5 w-3.5" aria-hidden="true" />
+                      <span>Escolher</span>
+                    </button>
+                  </div>
+                </div>
 
-                <label className="flex cursor-pointer items-start gap-2.5">
-                  <input
-                    type="checkbox"
-                    checked={draft.pause_on_focus_loss}
-                    onChange={(e) =>
-                      dispatch({
-                        type: "PATCH_DRAFT",
-                        updater: (cur) => ({ ...cur, pause_on_focus_loss: e.target.checked }),
-                      })
-                    }
-                    className="mt-0.5 accent-accent"
-                  />
-                  <span>
-                    <strong className="text-text-primary">
-                      Pausar ao perder foco (Alt-Tab sem minimizar)
-                    </strong>
-                    <span className="block text-[11px] text-text-secondary">
-                      Desativado por padrão: a captura WGC por janela continua gravando o jogo em
-                      segundo plano durante Alt-Tab rápido.
-                    </span>
-                  </span>
-                </label>
+                <div className="grid gap-3 sm:grid-cols-3">
+                  <div>
+                    <label
+                      className="block font-medium text-text-secondary"
+                      htmlFor="cfg-retention-min"
+                    >
+                      Manter os últimos minutos (min)
+                    </label>
+                    <input
+                      id="cfg-retention-min"
+                      type="number"
+                      min={1}
+                      max={1440}
+                      step={5}
+                      value={Math.max(1, Math.round(draft.retention_secs / 60))}
+                      onChange={(e) => {
+                        const mins = Math.max(1, Math.min(1440, Number(e.target.value) || 1));
+                        dispatch({
+                          type: "PATCH_DRAFT",
+                          updater: (cur) => ({ ...cur, retention_secs: mins * 60 }),
+                        });
+                      }}
+                      className="mt-1 w-full rounded-md border border-border-subtle bg-bg-base px-2.5 py-1.5 font-mono tabular-nums text-text-primary"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block font-medium text-text-secondary" htmlFor="cfg-max-gb">
+                      Espaço para gravações temporárias (GB)
+                    </label>
+                    <input
+                      id="cfg-max-gb"
+                      type="number"
+                      min={1}
+                      max={2000}
+                      step={1}
+                      value={Math.max(1, Math.round(draft.max_buffer_bytes / GB_DECIMAL))}
+                      onChange={(e) => {
+                        const gb = Math.max(1, Math.min(2000, Number(e.target.value) || 1));
+                        dispatch({
+                          type: "PATCH_DRAFT",
+                          updater: (cur) => ({ ...cur, max_buffer_bytes: gb * GB_DECIMAL }),
+                        });
+                      }}
+                      className="mt-1 w-full rounded-md border border-border-subtle bg-bg-base px-2.5 py-1.5 font-mono tabular-nums text-text-primary"
+                    />
+                  </div>
+
+                  <div>
+                    <label
+                      className="block font-medium text-text-secondary"
+                      htmlFor="cfg-reserve-gb"
+                    >
+                      Reserva mínima livre (GB)
+                    </label>
+                    <input
+                      id="cfg-reserve-gb"
+                      type="number"
+                      min={1}
+                      max={500}
+                      step={1}
+                      value={Math.max(1, Math.round(draft.min_free_reserve_bytes / GB_DECIMAL))}
+                      onChange={(e) => {
+                        const gb = Math.max(1, Math.min(500, Number(e.target.value) || 1));
+                        dispatch({
+                          type: "PATCH_DRAFT",
+                          updater: (cur) => ({
+                            ...cur,
+                            min_free_reserve_bytes: gb * GB_DECIMAL,
+                          }),
+                        });
+                      }}
+                      className="mt-1 w-full rounded-md border border-border-subtle bg-bg-base px-2.5 py-1.5 font-mono tabular-nums text-text-primary"
+                    />
+                  </div>
+                </div>
+
+                {/* Estimativa de orçamento em tempo real */}
+                {storageEstimate && (
+                  <div className="rounded-md border border-border-subtle bg-bg-elevated/60 p-3">
+                    <div className="flex items-center justify-between text-[11px] font-medium text-text-secondary">
+                      <span>Estimativa de espaço</span>
+                      <span className="font-mono tabular-nums text-text-primary">
+                        {(storageEstimate.bytesPerSecond / 1_000_000).toFixed(2)} MB/s
+                      </span>
+                    </div>
+                    <div className="mt-2 grid grid-cols-2 gap-2 text-[11px] sm:grid-cols-4">
+                      <div>
+                        <div className="text-text-secondary">Espaço usado</div>
+                        <div className="font-mono tabular-nums text-text-primary">
+                          {formatBytesPtBr(state.managedBytes)}
+                        </div>
+                      </div>
+                      <div>
+                        <div className="text-text-secondary">Livre no disco</div>
+                        <div className="font-mono tabular-nums text-text-primary">
+                          {formatBytesPtBr(state.freeVolumeBytes)}
+                        </div>
+                      </div>
+                      <div>
+                        <div className="text-text-secondary">Para {formatDurationShortPtBr(draft.retention_secs)}</div>
+                        <div className="font-mono tabular-nums text-text-primary">
+                          ~{storageEstimate.estimatedRetentionGb.toFixed(1)} GB
+                        </div>
+                      </div>
+                      <div>
+                        <div className="text-text-secondary">Duração efetiva</div>
+                        <div className="font-mono tabular-nums text-text-primary">
+                          ~{formatDurationShortPtBr(storageEstimate.effectiveDurationSecs)}
+                        </div>
+                      </div>
+                    </div>
+                    {storageEstimate.limitedByVolumeFree && (
+                      <div className="mt-2 text-[11px] text-amber-300">
+                        O espaço disponível limita a duração da gravação.
+                      </div>
+                    )}
+                  </div>
+                )}
               </div>
             </div>
-
-            {/* 5. Áudio e VU Meter */}
+            </>}
+            {category===2 && (
             <div className="rounded-md border border-border-subtle bg-bg-surface p-4 xl:col-span-2">
               <div className="flex items-center gap-2 border-b border-border-subtle pb-2.5">
                 <Volume2 className="h-4 w-4 text-accent-hover" aria-hidden="true" />
                 <h2 className="text-xs font-semibold uppercase tracking-wider text-text-primary">
-                  5. Áudio (4 faixas AAC + teste de microfone)
+                  Volume das fontes
                 </h2>
               </div>
 
@@ -1401,7 +1095,7 @@ export function SettingsTab({
                   {(
                     [
                       {
-                        label: "Jogo (loopback do processo)",
+                        label: "Som do jogo",
                         gainKey: "game_gain",
                         mutedKey: "game_muted",
                       },
@@ -1510,7 +1204,7 @@ export function SettingsTab({
                     />
                     <span>
                       <strong className="text-text-primary">
-                        Gravar microfone nas sessões (opt-in explícito)
+                        Incluir o microfone nas gravações
                       </strong>
                       <span className="block text-[11px] text-text-secondary">
                         Quando desativado, a faixa de microfone fica em silêncio na gravação e o
@@ -1529,22 +1223,335 @@ export function SettingsTab({
                     runtimeAvailable={runtimeAvailable}
                   />
                   <div className="rounded-md border border-border-subtle bg-bg-base px-3 py-2.5 text-[11px] text-text-secondary">
-                    O Izanagi grava até 4 faixas AAC independentes (Mix, Jogo, Discord e Microfone)
-                    com compensação de priming na remuxagem. O player reproduz a faixa Mix, enquanto
-                    exportações no modo <strong className="text-text-primary">Edição</strong>{" "}
-                    preservam as trilhas separadas.
+                    Ao assistir ao clipe, você ouve todos os sons juntos. Para ajustar cada volume depois, salve no modo Para edição.
                   </div>
                 </div>
               </div>
             </div>
+            )}
+            {category===3 && (
+            <div className="rounded-md border border-border-subtle bg-bg-surface p-4">
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border-subtle pb-2.5">
+                <div className="flex items-center gap-2">
+                  <Gamepad2 className="h-4 w-4 text-accent-hover" aria-hidden="true" />
+                  <h2 className="text-xs font-semibold uppercase tracking-wider text-text-primary">
+                    Listas de jogos
+                  </h2>
+                </div>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={dialogBusy || !runtimeAvailable}
+                    onClick={() => void handlePickGames()}
+                    className="inline-flex items-center gap-1 rounded-md border border-border-subtle bg-bg-elevated px-2.5 py-1 text-[11px] font-medium text-text-primary hover:border-accent/60 disabled:opacity-45"
+                  >
+                    <Plus className="h-3 w-3" aria-hidden="true" />
+                    <span>Adicionar .exe</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={!runtimeAvailable}
+                    onClick={() => void handleLoadOpenWindows()}
+                    className="inline-flex items-center gap-1 rounded-md border border-border-subtle bg-bg-elevated px-2.5 py-1 text-[11px] font-medium text-text-primary hover:border-accent/60 disabled:opacity-45"
+                  >
+                    <AppWindow className="h-3 w-3" aria-hidden="true" />
+                    <span>Janelas abertas</span>
+                  </button>
+                </div>
+              </div>
 
-            {/* 6. Sistema e atalhos */}
+              <div className="mt-3.5 space-y-3.5 text-xs">
+                <label className="flex cursor-pointer items-start gap-2.5">
+                  <input
+                    type="checkbox"
+                    checked={draft.strict_mode}
+                    onChange={(e) =>
+                      dispatch({
+                        type: "PATCH_DRAFT",
+                        updater: (cur) => ({ ...cur, strict_mode: e.target.checked }),
+                      })
+                    }
+                    className="mt-0.5 accent-accent"
+                  />
+                  <span>
+                    <strong className="text-text-primary">Gravar só jogos da minha lista</strong>
+                    <span className="block text-[11px] text-text-secondary">
+                      Desative para reconhecer jogos automaticamente. Programas ignorados nunca serão gravados.
+                    </span>
+                  </span>
+                </label>
+
+                {/* Seletor de janelas abertas */}
+                {showWindowPicker && (
+                  <div className="rounded-md border border-border-subtle bg-bg-elevated/70 p-3">
+                    <div className="flex items-center justify-between">
+                      <span className="text-[11px] font-semibold text-text-primary">
+                        Janelas abertas no Windows
+                      </span>
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => void handleLoadOpenWindows()}
+                          className="text-[11px] text-accent-hover hover:underline"
+                        >
+                          {loadingWindows ? "Atualizando..." : "Atualizar"}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setShowWindowPicker(false)}
+                          className="text-text-secondary hover:text-text-primary"
+                          aria-label="Fechar lista de janelas"
+                        >
+                          <X className="h-3.5 w-3.5" aria-hidden="true" />
+                        </button>
+                      </div>
+                    </div>
+                    {openWindows.length === 0 ? (
+                      <p className="mt-2 text-[11px] text-text-secondary">
+                        {loadingWindows
+                          ? "Enumerando janelas visíveis..."
+                          : "Nenhuma janela elegível encontrada no momento."}
+                      </p>
+                    ) : (
+                      <ul className="mt-2 max-h-40 space-y-1.5 overflow-auto">
+                        {openWindows.map((win) => (
+                          <li
+                            key={`${win.exePath}-${win.title}`}
+                            className="flex items-center justify-between gap-2 rounded border border-border-subtle bg-bg-base px-2.5 py-1.5"
+                          >
+                            <div className="min-w-0">
+                              <div className="truncate text-[11px] font-medium text-text-primary">
+                                {win.title}
+                              </div>
+                              <div className="truncate font-mono text-[10px] text-text-secondary">
+                                {win.exePath || win.exeName}
+                              </div>
+                            </div>
+                            <div className="flex shrink-0 gap-1">
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  dispatch({
+                                    type: "PATCH_DRAFT",
+                                    updater: (cur) => ({
+                                      ...cur,
+                                      allowlist: appendUniqueRules(cur.allowlist, [
+                                        win.exePath || win.exeName,
+                                      ]),
+                                    }),
+                                  })
+                                }
+                                className="rounded border border-accent/50 bg-accent/15 px-2 py-0.5 text-[10px] font-medium text-blue-100 hover:bg-accent/25"
+                              >
+                                + Jogos permitidos
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  dispatch({
+                                    type: "PATCH_DRAFT",
+                                    updater: (cur) => ({
+                                      ...cur,
+                                      blocklist: appendUniqueRules(cur.blocklist, [
+                                        win.exePath || win.exeName,
+                                      ]),
+                                    }),
+                                  })
+                                }
+                                className="rounded border border-recording/50 bg-recording/15 px-2 py-0.5 text-[10px] font-medium text-red-200 hover:bg-recording/25"
+                              >
+                                + Programas ignorados
+                              </button>
+                            </div>
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                  </div>
+                )}
+
+                {/* Jogos permitidos */}
+                <div>
+                  <div className="flex items-center justify-between">
+                    <span className="font-medium text-text-primary">
+                      Jogos permitidos ({draft.allowlist.length})
+                    </span>
+                    <span className="text-[11px] text-text-secondary">
+                      Nome ou caminho do programa
+                    </span>
+                  </div>
+                  <div className="mt-1 flex gap-2">
+                    <input
+                      type="text"
+                      placeholder="Ex.: meu_jogo.exe"
+                      value={allowInput}
+                      onChange={(e) => setAllowInput(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter") {
+                          e.preventDefault();
+                          addManualRule("allowlist");
+                        }
+                      }}
+                      className="flex-1 rounded-md border border-border-subtle bg-bg-base px-2.5 py-1.5 font-mono text-xs text-text-primary"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => addManualRule("allowlist")}
+                      className="rounded-md border border-border-subtle bg-bg-elevated px-2.5 py-1.5 text-xs font-medium text-text-primary hover:border-accent/60"
+                    >
+                      Adicionar
+                    </button>
+                  </div>
+                  {draft.allowlist.length > 0 && (
+                    <ul className="mt-2 max-h-28 space-y-1 overflow-auto">
+                      {draft.allowlist.map((entry) => (
+                        <li
+                          key={entry}
+                          className="flex items-center justify-between gap-2 rounded border border-border-subtle bg-bg-base px-2.5 py-1 font-mono text-[11px]"
+                        >
+                          <span className="truncate text-text-primary" title={entry}>
+                            {entry}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              dispatch({
+                                type: "PATCH_DRAFT",
+                                updater: (cur) => ({
+                                  ...cur,
+                                  allowlist: removeRule(cur.allowlist, entry),
+                                }),
+                              })
+                            }
+                            className="text-text-secondary hover:text-recording"
+                            aria-label={`Remover ${entry} dos jogos permitidos`}
+                          >
+                            <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                          </button>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </div>
+
+                {/* Programas ignorados */}
+                <div>
+                  <div className="flex items-center justify-between">
+                    <span className="font-medium text-text-primary">
+                      Programas ignorados ({draft.blocklist.length})
+                    </span>
+                    <span className="text-[11px] text-amber-300">
+                      Sempre têm prioridade
+                    </span>
+                  </div>
+                  <div className="mt-1 flex gap-2">
+                    <input
+                      type="text"
+                      placeholder="Ex.: discord.exe ou caminho completo"
+                      value={blockInput}
+                      onChange={(e) => setBlockInput(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter") {
+                          e.preventDefault();
+                          addManualRule("blocklist");
+                        }
+                      }}
+                      className="flex-1 rounded-md border border-border-subtle bg-bg-base px-2.5 py-1.5 font-mono text-xs text-text-primary"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => addManualRule("blocklist")}
+                      className="rounded-md border border-border-subtle bg-bg-elevated px-2.5 py-1.5 text-xs font-medium text-text-primary hover:border-accent/60"
+                    >
+                      Adicionar
+                    </button>
+                  </div>
+                  {draft.blocklist.length > 0 && (
+                    <ul className="mt-2 max-h-28 space-y-1 overflow-auto">
+                      {draft.blocklist.map((entry) => (
+                        <li
+                          key={entry}
+                          className="flex items-center justify-between gap-2 rounded border border-border-subtle bg-bg-base px-2.5 py-1 font-mono text-[11px]"
+                        >
+                          <span className="truncate text-text-primary" title={entry}>
+                            {entry}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              dispatch({
+                                type: "PATCH_DRAFT",
+                                updater: (cur) => ({
+                                  ...cur,
+                                  blocklist: removeRule(cur.blocklist, entry),
+                                }),
+                              })
+                            }
+                            className="text-text-secondary hover:text-recording"
+                            aria-label={`Remover ${entry} dos programas ignorados`}
+                          >
+                            <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                          </button>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </div>
+
+                {/* Catálogo local */}
+                {draft.known_catalog.length > 0 && (
+                  <div className="border-t border-border-subtle pt-2.5">
+                    <div className="text-[11px] font-medium text-text-secondary">
+                      Jogos reconhecidos ({draft.known_catalog.length})
+                    </div>
+                    <ul className="mt-1.5 max-h-24 space-y-1 overflow-auto">
+                      {draft.known_catalog.map((item) => (
+                        <li
+                          key={item.exe_key}
+                          className="flex items-center justify-between gap-2 rounded border border-border-subtle bg-bg-base px-2.5 py-1 text-[11px]"
+                        >
+                          <span className="truncate">
+                            <input className="rounded bg-bg-elevated px-2 py-1 text-text-primary" aria-label={"Nome do jogo " + item.exe_key}
+                              value={item.display_name} maxLength={120}
+                              onChange={event=>{
+                                const name=event.target.value;
+                                dispatch({type:"PATCH_DRAFT",updater:cur=>({...cur,known_catalog:cur.known_catalog.map(rule=>rule.exe_key===item.exe_key?{...rule,display_name:name}:rule)})});
+                              }}/>{" "}
+                            <span className="font-mono text-text-secondary">({item.exe_key})</span>
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              dispatch({
+                                type: "PATCH_DRAFT",
+                                updater: (cur) => ({
+                                  ...cur,
+                                  known_catalog: cur.known_catalog.filter(
+                                    (c) => c.exe_key !== item.exe_key
+                                  ),
+                                }),
+                              })
+                            }
+                            className="text-text-secondary hover:text-recording"
+                            aria-label={`Remover ${item.display_name} do catálogo`}
+                          >
+                            <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                          </button>
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+              </div>
+            </div>
+            )}
+            {category===4 && (
             <div className="rounded-md border border-border-subtle bg-bg-surface p-4 xl:col-span-2">
               <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border-subtle pb-2.5">
                 <div className="flex items-center gap-2">
                   <Keyboard className="h-4 w-4 text-accent-hover" aria-hidden="true" />
                   <h2 className="text-xs font-semibold uppercase tracking-wider text-text-primary">
-                    6. Sistema, autostart e atalhos globais
+                    Teclas de atalho
                   </h2>
                 </div>
                 <div className="flex items-center gap-2">
@@ -1571,7 +1578,7 @@ export function SettingsTab({
                 </div>
               </div>
 
-              <div className="mt-3.5 grid gap-4 lg:grid-cols-2 text-xs">
+              <div className="mt-3.5 grid gap-4 text-xs">
                 {/* Atalhos globais */}
                 <div className="space-y-2">
                   {state.draftShortcuts.map((binding) => {
@@ -1621,65 +1628,36 @@ export function SettingsTab({
                     </div>
                   )}
                 </div>
-
-                {/* Inicialização com o Windows (estado real do Registro) */}
-                <div className="rounded-md border border-border-subtle bg-bg-elevated/50 p-3.5">
-                  <div className="flex items-start justify-between gap-3">
-                    <div>
-                      <div className="font-semibold text-text-primary">
-                        Iniciar com o Windows (modo bandeja)
-                      </div>
-                      <p className="mt-1 text-[11px] text-text-secondary">
-                        Registra <code className="font-mono">izanagi.exe --tray</code> em{" "}
-                        <code className="font-mono">HKCU\...\Run</code> sem precisar de privilégios
-                        de administrador.
-                      </p>
-                    </div>
-                    <button
-                      type="button"
-                      disabled={togglingAutostart || !runtimeAvailable}
-                      onClick={() => void handleToggleAutostart(!state.autostart?.enabled)}
-                      className={`shrink-0 rounded-md border px-3 py-1.5 text-xs font-medium disabled:opacity-45 ${
-                        state.autostart?.enabled
-                          ? "border-emerald-500/50 bg-emerald-500/15 text-emerald-200 hover:bg-emerald-500/25"
-                          : "border-border-subtle bg-bg-base text-text-primary hover:border-accent/60"
-                      }`}
-                    >
-                      {togglingAutostart
-                        ? "Atualizando..."
-                        : state.autostart?.enabled
-                          ? "Ativado"
-                          : "Desativado"}
-                    </button>
-                  </div>
-
-                  {state.autostart?.registered_command && (
-                    <div className="mt-2.5 rounded border border-border-subtle bg-bg-base px-2.5 py-1.5 font-mono text-[10px] text-text-secondary break-all">
-                      Registro atual: {state.autostart.registered_command}
-                    </div>
-                  )}
-
-                  {state.autostart?.enabled && !state.autostart.path_matches_current_exe && (
-                    <div className="mt-2.5 flex items-start justify-between gap-2 rounded border border-amber-500/50 bg-amber-500/10 px-2.5 py-2 text-[11px] text-amber-100">
-                      <span>
-                        O caminho registrado no Windows aponta para outro local (o executável
-                        portátil pode ter sido movido).
-                      </span>
-                      <button
-                        type="button"
-                        disabled={togglingAutostart}
-                        onClick={() => void handleToggleAutostart(true)}
-                        className="shrink-0 rounded border border-amber-400/50 bg-amber-500/20 px-2 py-0.5 text-[10px] font-medium text-amber-100 hover:bg-amber-500/30"
-                      >
-                        Atualizar caminho
-                      </button>
-                    </div>
-                  )}
-                </div>
               </div>
             </div>
+            )}
           </div>
         )}
+      </div>
+        {state.dirty && <footer className="flex items-center justify-between border-t border-border-subtle bg-bg-surface px-6 py-3">
+          <span className="text-sm">Alterações não salvas</span>
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => dispatch({ type: "DISCARD_DRAFT" })}
+            disabled={!state.dirty || saving}
+            className="inline-flex items-center gap-1.5 rounded-md border border-border-subtle bg-bg-elevated px-3 py-1.5 text-xs font-medium text-text-secondary hover:text-text-primary disabled:opacity-40"
+          >
+            <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
+            <span>Descartar</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => void handleSaveConfig()}
+            disabled={!state.dirty || saving || !runtimeAvailable}
+            className="inline-flex items-center gap-1.5 rounded-md bg-accent px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-accent-hover disabled:opacity-45"
+          >
+            <Save className="h-3.5 w-3.5" aria-hidden="true" />
+            <span>{saving ? "Salvando..." : "Salvar alterações"}</span>
+          </button>
+        </div>
+        </footer>}
       </div>
     </section>
   );

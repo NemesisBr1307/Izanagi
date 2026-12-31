@@ -455,6 +455,9 @@ impl Recording {
                         config_hash: init.compute_config_hash_hex(),
                     })?;
                     self.stored = Some((row.session_id, hash));
+                    db.control.recording_event(super::CoreEvent::SessionStateChanged {
+                        session_id:row.session_id,state:"recording".into(),run_no:self.active.run_no
+                    });
                     SegmentWriter::new().write_session_init(
                         &mut db.index,
                         row.session_id,
@@ -513,6 +516,10 @@ impl Recording {
             images,
             pins,
         )?;
+        db.control.recording_event(super::CoreEvent::SegmentPublished {
+            session_id:id,segment_id:published.segment_id,seq:seg_seq,run_no:seg_run,
+            start_ms:seg_start,end_ms:seg_end,thumbnails_written:published.thumbnails_written
+        });
         self.last_published_segment = Some((published.segment_id, seg_seq, seg_start, seg_end));
         crate::logging::log(format!(
             "Segmento selado: id={} session={} run={} seq={} dur={}ms thumbs={}",

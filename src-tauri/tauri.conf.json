@@ -13,6 +13,7 @@
     "windows": [
       {
         "label": "main",
+        "decorations": false,
         "title": "Izanagi",
         "width": 1280,
         "height": 800,

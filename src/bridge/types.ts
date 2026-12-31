@@ -349,6 +349,7 @@ export type VuBandName = "silence" | "green" | "yellow" | "red";
 export interface MicLevelDto {
   testId: string;
   dbfs: number | null;
+  rmsDbfs: number | null;
   peakHoldDbfs: number | null;
   normalizedLevel: number;
   normalizedPeakHold: number;
@@ -475,7 +476,7 @@ export function describeCaptureStatus(snapshot: SnapshotDto | null): CaptureStat
   const capabilityNotices: string[] = [];
 
   if (diagLower.includes("borda") || diagLower.includes("border")) {
-    capabilityNotices.push("Borda obrigatória WGC ativa neste sistema Windows.");
+    capabilityNotices.push("O Windows exibe uma borda durante a gravação.");
   }
   if (
     diagLower.includes("20348") ||
@@ -483,7 +484,7 @@ export function describeCaptureStatus(snapshot: SnapshotDto | null): CaptureStat
     diagLower.includes("modo reduzido")
   ) {
     capabilityNotices.push(
-      "Modo reduzido: loopback por processo indisponível nesta build (vídeo e microfone opcional)."
+      "O Windows não permite separar o som do jogo. Você ainda pode gravar vídeo e microfone."
     );
   }
   if (diagLower.includes("media feature pack")) {
@@ -495,7 +496,7 @@ export function describeCaptureStatus(snapshot: SnapshotDto | null): CaptureStat
   if (!snapshot.recordingActive) {
     return {
       label: "Pausado manualmente",
-      detail: "Captura desarmada; a sessão anterior foi selada. Retome para rearmar a detecção.",
+      detail: "Gravação pausada. Retome para detectar jogos.",
       tone: "paused",
       isLiveRecording: false,
       isManuallyPaused: true,
@@ -506,7 +507,7 @@ export function describeCaptureStatus(snapshot: SnapshotDto | null): CaptureStat
   if (rawState.includes("protected") || diagLower.includes("protegido") || diagLower.includes("drm")) {
     return {
       label: "Conteúdo protegido",
-      detail: diag || "A janela autorizada reportou proteção de conteúdo (WGC).",
+      detail: diag || "A janela autorizada reportou proteção de conteúdo.",
       tone: "error",
       isLiveRecording: false,
       isManuallyPaused: false,
@@ -592,7 +593,7 @@ export function describeCaptureStatus(snapshot: SnapshotDto | null): CaptureStat
     return {
       label: "Gravando em segundo plano",
       detail: snapshot.activeGameName
-        ? `${snapshot.activeGameName} sem foco com captura WGC por janela mantida.`
+        ? `${snapshot.activeGameName} continua gravando em segundo plano.`
         : "Captura mantida em segundo plano.",
       tone: "recording",
       isLiveRecording: true,

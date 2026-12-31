@@ -4,10 +4,12 @@
   "description": "Capacidade minima restrita exclusivamente a janela principal do Izanagi.",
   "windows": ["main"],
   "permissions": [
-    "core:default",
-    "core:event:default",
-    "core:window:allow-set-focus",
-    "core:window:allow-unminimize",
-    "core:window:allow-show"
+    "core:event:allow-listen",
+    "core:event:allow-unlisten",
+    "core:window:allow-start-dragging",
+    "core:window:allow-minimize",
+    "core:window:allow-toggle-maximize",
+    "core:window:allow-close",
+    "core:window:allow-is-maximized"
   ]
 }

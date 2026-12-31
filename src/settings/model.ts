@@ -341,7 +341,7 @@ export function settingsDraftReducer(
           draftShortcuts: state.shortcutsDirty ? state.draftShortcuts : cloneShortcuts(shortcuts),
           externalRevisionNotice:
             state.serverConfig && state.serverConfig.revision !== serverConfig.revision
-              ? `A configuração foi alterada externamente (revisão ${serverConfig.revision}). Suas edições locais foram preservadas — recarregue ou revise antes de salvar.`
+              ? "As configurações mudaram. Suas edições foram preservadas."
               : state.externalRevisionNotice,
         };
       }
@@ -370,10 +370,9 @@ export function settingsDraftReducer(
     case "EXTERNAL_CONFIG_CHANGED": {
       if (!state.loaded) return state;
       if (state.dirty) {
-        const revLabel = action.revision ? ` (revisão ${action.revision})` : "";
         return {
           ...state,
-          externalRevisionNotice: `Configuração atualizada externamente${revLabel}. Suas edições em rascunho foram preservadas; clique em "Recarregar do núcleo" para descartá-las ou tente salvar novamente.`,
+          externalRevisionNotice: "As configurações mudaram. Suas edições foram preservadas.",
         };
       }
       return state;

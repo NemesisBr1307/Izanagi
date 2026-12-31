@@ -156,6 +156,7 @@ export async function setAutostart(enabled: boolean): Promise<AutostartStatusDto
  * inicia o teste de microfone (Spec §6.5).
  */
 export async function startMicTest(options: {
+  monitor?: boolean;
   draftGain: number;
   draftMuted: boolean;
   onLevel: (level: MicLevelDto) => void;
@@ -165,6 +166,7 @@ export async function startMicTest(options: {
     options.onLevel(msg);
   };
   return invoke<StartMicTestDto>("start_mic_test", {
+    monitor: options.monitor ?? false,
     draftGain: options.draftGain,
     draftMuted: options.draftMuted,
     onLevel: channel,
