@@ -26,7 +26,13 @@ use windows::{
 static CHANGED: AtomicBool = AtomicBool::new(true);
 
 const MODULE_PROBE_CACHE_TTL: Duration = Duration::from_secs(5);
-const GRAPHICS_DLL_NAMES: &[&str] = &["dxgi.dll","d3d11.dll", "d3d12.dll", "vulkan-1.dll", "opengl32.dll"];
+const GRAPHICS_DLL_NAMES: &[&str] = &[
+    "dxgi.dll",
+    "d3d11.dll",
+    "d3d12.dll",
+    "vulkan-1.dll",
+    "opengl32.dll",
+];
 
 type ModuleProbeCacheEntry = (u32, u64, Instant, ModuleProbeStatus);
 
@@ -368,14 +374,20 @@ pub fn snapshot() -> Option<ForegroundWindowSnapshot> {
         // Cache limitado ao processo em foco. Não varrer manifests a cada reconciliação.
         thread_local! { static NAME: std::cell::RefCell<Option<(u32,u64,String)>> = const { std::cell::RefCell::new(None) }; }
         let name = NAME.with(|slot| {
-            let mut slot=slot.borrow_mut();
-            if let Some((p,t,name))=slot.as_ref(){
-                if *p==resolved_pid && *t==created {return name.clone()}
+            let mut slot = slot.borrow_mut();
+            if let Some((p, t, name)) = slot.as_ref() {
+                if *p == resolved_pid && *t == created {
+                    return name.clone();
+                }
             }
-            let mut title=[0u16;512];
-            let len=GetWindowTextW(h,&mut title);
-            let name=crate::detect::names::resolve(&path,&String::from_utf16_lossy(&title[..len.max(0) as usize]),||crate::detect::names::version_names(&path));
-            *slot=Some((resolved_pid,created,name.clone()));
+            let mut title = [0u16; 512];
+            let len = GetWindowTextW(h, &mut title);
+            let name = crate::detect::names::resolve(
+                &path,
+                &String::from_utf16_lossy(&title[..len.max(0) as usize]),
+                || crate::detect::names::version_names(&path),
+            );
+            *slot = Some((resolved_pid, created, name.clone()));
             name
         });
         let mut class = [0u16; 256];

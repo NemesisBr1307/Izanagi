@@ -1049,7 +1049,7 @@ struct NativeControls {
 #[cfg(windows)]
 #[derive(Default)]
 struct NativeFeedback {
-    session_id:Option<i64>,
+    session_id: Option<i64>,
     discoveries: Vec<crate::detect::CatalogGameRule>,
     diagnostic: Option<String>,
     active_game_name: Option<String>,
@@ -1115,15 +1115,24 @@ impl crate::engine::runtime::RuntimeControlBridge for NativeRuntimeBridge {
             .unwrap_or_default()
     }
 
-    fn recording_event(&self,event:CoreEvent){
-        if let CoreEvent::SessionStateChanged{session_id,..}=&event {
-            if let Ok(mut fb)=self.0.feedback.lock(){fb.session_id=Some(*session_id);}
-            if let Ok(mut snap)=self.0.snapshot_cache.write(){snap.active_session_id=Some(*session_id);}
+    fn recording_event(&self, event: CoreEvent) {
+        if let CoreEvent::SessionStateChanged { session_id, .. } = &event {
+            if let Ok(mut fb) = self.0.feedback.lock() {
+                fb.session_id = Some(*session_id);
+            }
+            if let Ok(mut snap) = self.0.snapshot_cache.write() {
+                snap.active_session_id = Some(*session_id);
+            }
         }
         self.0.try_emit(event);
     }
-    fn remember_game(&self, identity:&crate::detect::GameIdentity){
-        if let Ok(mut fb)=self.0.feedback.lock(){fb.discoveries.push(crate::detect::CatalogGameRule::new(&identity.exe_key,identity.display_name.clone()));}
+    fn remember_game(&self, identity: &crate::detect::GameIdentity) {
+        if let Ok(mut fb) = self.0.feedback.lock() {
+            fb.discoveries.push(crate::detect::CatalogGameRule::new(
+                &identity.exe_key,
+                identity.display_name.clone(),
+            ));
+        }
     }
     fn expire_idle_mic_test(&self) {}
 
@@ -1153,7 +1162,9 @@ impl crate::engine::runtime::RuntimeControlBridge for NativeRuntimeBridge {
 
     fn set_active_session_info(&self, game_name: Option<String>, state: Option<String>) {
         if let Ok(mut fb) = self.0.feedback.lock() {
-            if game_name.is_none(){fb.session_id=None;}
+            if game_name.is_none() {
+                fb.session_id = None;
+            }
             fb.active_game_name = game_name.clone();
             fb.active_session_state = state.clone();
         }
@@ -1264,6 +1275,7 @@ impl EngineRuntimeState {
                 )
             };
 
+        #[cfg_attr(not(windows), allow(unused_mut))]
         let mut snapshot = Snapshot {
             protocol_version: PROTOCOL_VERSION,
             config_revision: self.config.revision,
@@ -1293,7 +1305,7 @@ impl EngineRuntimeState {
                 if fb.diagnostic.is_some() {
                     snapshot.capture_diagnostic = fb.diagnostic.clone();
                 }
-                snapshot.active_session_id=fb.session_id;
+                snapshot.active_session_id = fb.session_id;
                 if fb.active_game_name.is_some() {
                     snapshot.active_game_name = fb.active_game_name.clone();
                 }
@@ -1330,14 +1342,33 @@ impl EngineRuntimeState {
 
     #[cfg(windows)]
     fn poll_native_queued_exports(&mut self) {
-        let discoveries=self.native_shared.as_ref().and_then(|s|s.feedback.lock().ok().map(|mut f|std::mem::take(&mut f.discoveries))).unwrap_or_default();
+        let discoveries = self
+            .native_shared
+            .as_ref()
+            .and_then(|s| {
+                s.feedback
+                    .lock()
+                    .ok()
+                    .map(|mut f| std::mem::take(&mut f.discoveries))
+            })
+            .unwrap_or_default();
         if !discoveries.is_empty() && !self.config.strict_mode {
-            let mut catalog=self.config.known_catalog.clone();
+            let mut catalog = self.config.known_catalog.clone();
             for rule in discoveries {
-                if !catalog.iter().any(|r|r.exe_key==rule.exe_key) && !self.config.blocklist.contains(&rule.exe_key) { catalog.push(rule); }
+                if !catalog.iter().any(|r| r.exe_key == rule.exe_key)
+                    && !self.config.blocklist.contains(&rule.exe_key)
+                {
+                    catalog.push(rule);
+                }
             }
-            if catalog.len()!=self.config.known_catalog.len() {
-                if let Err(err)=self.handle_set_config(self.config.revision,ConfigPatch{known_catalog:Some(catalog),..Default::default()}) {
+            if catalog.len() != self.config.known_catalog.len() {
+                if let Err(err) = self.handle_set_config(
+                    self.config.revision,
+                    ConfigPatch {
+                        known_catalog: Some(catalog),
+                        ..Default::default()
+                    },
+                ) {
                     crate::logging::log(format!("Falha ao salvar jogo detectado: {err:?}"));
                 }
             }
@@ -1981,6 +2012,12 @@ impl EngineRuntimeState {
         let mut next = self.config.clone();
         next.apply_patch(expected_revision, patch)?;
 
+        let renamed = next
+            .known_catalog
+            .iter()
+            .filter(|game| !self.config.known_catalog.contains(game))
+            .cloned()
+            .collect::<Vec<_>>();
         let buffer_root_changed = next.buffer_root != self.config.buffer_root;
         if buffer_root_changed {
             self.buffer_swap_in_progress = true;
@@ -2002,6 +2039,13 @@ impl EngineRuntimeState {
             self.config = next.clone();
         }
 
+        if let Some(index) = self.index.as_ref() {
+            for game in renamed {
+                if let Err(err) = index.rename_catalog_game(&game.exe_key, &game.display_name) {
+                    crate::logging::log(format!("Falha ao atualizar nome no histórico: {err}"));
+                }
+            }
+        }
         self.events.try_emit(CoreEvent::ConfigUpdated {
             revision: self.config.revision,
             storage_generation: self.storage_generation,

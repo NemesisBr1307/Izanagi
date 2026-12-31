@@ -546,7 +546,7 @@ describe("DualBufferMseController (filas independentes, orçamento 4 req/32 MiB,
     const ctrl = new DualBufferMseController(makeFakeVideo(), env);
     await ctrl.applyManifest(makeManifest());
     expect(ctrl.getStatus().phase).toBe("fallback");
-    expect(ctrl.getStatus().errorReason).toContain("Codec não suportado");
+    expect(ctrl.getStatus().errorReason).toContain("formato de vídeo");
     ctrl.dispose();
   });
 });

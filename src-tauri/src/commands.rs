@@ -1880,7 +1880,11 @@ pub fn start_mic_test(
     let muted = draft_muted.unwrap_or(false);
     let (test_id, stop_flag) = state.mic_test.start_new(generation);
 
-    let gain=if muted || !gain.is_finite(){0.}else{gain.clamp(0.,2.)};
+    let gain = if muted || !gain.is_finite() {
+        0.
+    } else {
+        gain.clamp(0., 2.)
+    };
     let lifecycle = Arc::clone(&state.lifecycle);
     let mic_controller = Arc::clone(&state.mic_test);
 
@@ -1888,7 +1892,7 @@ pub fn start_mic_test(
         .name(format!("izanagi-mic-test-{test_id}"))
         .spawn(move || {
             let mut on_demand = OnDemandMicMeter::new();
-            on_demand.start_test(gain,monitor.unwrap_or(false),Arc::clone(&stop_flag));
+            on_demand.start_test(gain, monitor.unwrap_or(false), Arc::clone(&stop_flag));
             let mut vu = MicVuMeterState::new();
             let mut last_tick = Instant::now();
             let test_id_str = test_id.to_string();
@@ -1909,8 +1913,8 @@ pub fn start_mic_test(
                 let dt_ms = now.saturating_duration_since(last_tick).as_millis() as u64;
                 last_tick = now;
 
-                let sample=on_demand.sample();
-                let rms=izanagi_core::audio::vu::linear_to_dbfs(sample.rms_linear);
+                let sample = on_demand.sample();
+                let rms = izanagi_core::audio::vu::linear_to_dbfs(sample.rms_linear);
                 vu.update(sample.peak_linear, 1., false, dt_ms.max(1));
 
                 let dto = MicLevelDto {
@@ -1922,10 +1926,10 @@ pub fn start_mic_test(
                     band: vu_band_str(vu.band()),
                     clipping: vu.is_clipping(),
                     readout: vu.readout(),
-                    rms_dbfs:rms.is_finite().then_some(rms),
-                    device_name:sample.device_name,
-                    using_active_capture:false,
-                    error:sample.error,
+                    rms_dbfs: rms.is_finite().then_some(rms),
+                    device_name: sample.device_name,
+                    using_active_capture: false,
+                    error: sample.error,
                 };
 
                 if on_level.send(dto).is_err() {

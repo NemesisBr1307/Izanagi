@@ -20,34 +20,50 @@ pub enum VuBand {
     Red,
 }
 
+#[cfg(any(windows, test))]
 #[derive(Default)]
-pub(super) struct Levels { pub peak:f32, energy:f64, count:usize }
+pub(super) struct Levels {
+    pub peak: f32,
+    energy: f64,
+    count: usize,
+}
+#[cfg(any(windows, test))]
 impl Levels {
-    pub fn apply_gain(&mut self,frames:&mut [[f32;2]],gain:f32) {
-        for s in frames.iter_mut().flatten(){
-            *s=if s.is_finite(){*s*gain.clamp(0.,2.)}else{0.};
-            self.peak=self.peak.max(s.abs());
-            self.energy+=f64::from(*s).powi(2);
-            self.count+=1;
+    pub fn apply_gain(&mut self, frames: &mut [[f32; 2]], gain: f32) {
+        for s in frames.iter_mut().flatten() {
+            *s = if s.is_finite() {
+                *s * gain.clamp(0., 2.)
+            } else {
+                0.
+            };
+            self.peak = self.peak.max(s.abs());
+            self.energy += f64::from(*s).powi(2);
+            self.count += 1;
         }
     }
-    pub fn rms(&self)->f32{(self.energy/self.count.max(1) as f64).sqrt() as f32}
+    pub fn rms(&self) -> f32 {
+        (self.energy / self.count.max(1) as f64).sqrt() as f32
+    }
 }
 
 #[test]
-fn mono_post_gain_levels_and_soft_limit(){
+fn mono_post_gain_levels_and_soft_limit() {
     use super::process_loopback::*;
-    let fmt=PcmFormat{channels:1,block_align:4,..PcmFormat::stereo_f32_48k()};
-    let mut frames=Vec::new();
-    decode_pcm_packet_to_stereo_f32(&0.25f32.to_le_bytes(),1,&fmt,&mut frames);
-    let mut levels=Levels::default();
-    levels.apply_gain(&mut frames,2.);
-    assert_eq!(frames,[[0.5,0.5]]);
-    assert_eq!((levels.peak,levels.rms()),(0.5,0.5));
-    frames.push([1.5,-1.5]);
+    let fmt = PcmFormat {
+        channels: 1,
+        block_align: 4,
+        ..PcmFormat::stereo_f32_48k()
+    };
+    let mut frames = Vec::new();
+    decode_pcm_packet_to_stereo_f32(&0.25f32.to_le_bytes(), 1, &fmt, &mut frames);
+    let mut levels = Levels::default();
+    levels.apply_gain(&mut frames, 2.);
+    assert_eq!(frames, [[0.5, 0.5]]);
+    assert_eq!((levels.peak, levels.rms()), (0.5, 0.5));
+    frames.push([1.5, -1.5]);
     super::mixer::PeakLimiter::default_48k().process_block_in_place(&mut frames);
-    assert_eq!(frames[0],[0.5,0.5]);
-    assert!(frames[1][0]>0.8 && frames[1][0]<1.);
+    assert_eq!(frames[0], [0.5, 0.5]);
+    assert!(frames[1][0] > 0.8 && frames[1][0] < 1.);
 }
 
 /// Aplica o ganho de rascunho (`mic_gain`) e o estado de mute (`mic_muted`) ao pico linear bruto.

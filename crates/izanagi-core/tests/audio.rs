@@ -680,8 +680,8 @@ fn end_to_end_four_track_aac_and_video_publish_verified_five_track_m4s_with_paus
     );
 
     // Sessão legada de 5 s com áudio e pausas.
-    let mut legacy=VideoAssemblerConfig::new(1920,1080,60);
-    legacy.target_segment_duration_ms=5_000;
+    let mut legacy = VideoAssemblerConfig::new(1920, 1080, 60);
+    legacy.target_segment_duration_ms = 5_000;
     let mut video_asm = VideoFragmentAssembler::new(legacy);
     let mut audio_seg = AudioFragmentSegmenter::new();
 

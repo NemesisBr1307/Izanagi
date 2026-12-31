@@ -294,7 +294,8 @@ describe("Lote 4 — Medidor VU de microfone sob demanda (Spec §6.5)", () => {
     expect(cfg.audio.microphone_enabled).toBe(false);
 
     // Novo teste interrompido por troca de aba / unmount (`dispose()`) também chama `stop_mic_test`.
-    await controller.start(1.2, false);
+    await controller.start(2, false, true);
+    expect(startMicTest).toHaveBeenLastCalledWith(expect.objectContaining({monitor:true, draftGain:2}));
     controller.dispose();
     expect(stopMicTest).toHaveBeenCalledTimes(2);
     expect(cfg.audio.microphone_enabled).toBe(false);

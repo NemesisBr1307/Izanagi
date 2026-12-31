@@ -430,7 +430,7 @@ export function useIzanagiState() {
         feedback: makeFeedback(
           res.recordingActive ? "success" : "info",
           res.recordingActive
-            ? "Captura rearmada. Aguardando ou gravando janela de jogo."
+            ? "Gravação automática ativada."
             : "Captura pausada manualmente e sessão atual encerrada."
         ),
       });
@@ -454,7 +454,7 @@ export function useIzanagiState() {
         type: "SET_FEEDBACK",
         feedback: makeFeedback(
           "success",
-          `Solicitado salvamento dos últimos ${res.seconds} s (com reconciliação da cauda aberta).`
+          `Salvando os últimos ${res.seconds} s.`
         ),
       });
       await refreshExports();

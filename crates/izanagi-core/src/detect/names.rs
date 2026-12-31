@@ -1,3 +1,4 @@
+#[cfg(any(windows, test))]
 use std::path::Path;
 
 fn library(path: &str) -> Option<(String, Option<String>)> {
@@ -50,6 +51,13 @@ pub fn helper(base: &str) -> bool {
         "launcher",
         "webhelper",
         "crashreport",
+        "crashservice",
+        "crashclient",
+        "antitamper",
+        "easervice",
+        "uninstall",
+        "installscript",
+        "prereq",
         "crashpad",
         "crashhandler",
         "anticheat",
@@ -87,6 +95,7 @@ pub fn helper(base: &str) -> bool {
         )
 }
 
+#[cfg(any(windows, test))]
 fn acf_name(data: &str, folder: &str) -> Option<String> {
     let field = |key: &str| {
         data.lines().find_map(|line| {
@@ -105,6 +114,7 @@ fn acf_name(data: &str, folder: &str) -> Option<String> {
     field("name").filter(|s| !s.is_empty())
 }
 
+#[cfg(any(windows, test))]
 fn steam_name(dir: &str, folder: &str) -> Option<String> {
     std::fs::read_dir(Path::new(dir))
         .ok()?
@@ -121,6 +131,7 @@ fn steam_name(dir: &str, folder: &str) -> Option<String> {
         })
 }
 
+#[cfg(any(windows, test))]
 fn clean(raw: &str) -> Option<String> {
     let mut s = raw.trim();
     loop {
@@ -170,6 +181,7 @@ fn clean(raw: &str) -> Option<String> {
     }
 }
 
+#[cfg(any(windows, test))]
 pub fn resolve(path: &str, title: &str, metadata: impl FnOnce() -> Vec<String>) -> String {
     if let Some((folder, dir)) = library(path) {
         return dir.and_then(|d| steam_name(&d, &folder)).unwrap_or(folder);

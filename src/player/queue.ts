@@ -268,7 +268,7 @@ export interface DualBufferPlayerCallbacks {
 /**
  * Orquestrador MSE de dois `SourceBuffer`s independentes (vídeo H.264 + áudio Mix AAC)
  * implementando integralmente a Spec §5.1–§5.4:
- * - teto global de 2 requisições simultâneas e 32 MiB reservados antes do `fetch`;
+ * - teto global de 4 requisições simultâneas e 32 MiB reservados antes do `fetch`;
  * - eixo visual estável sob FIFO (sem recriar `MediaSource`);
  * - `appendWindowStart/End` exclusivo do áudio com restauração prévia de `Infinity`;
  * - tratamento de `204 No Content`, `410 Gone`, `QuotaExceededError`, seek com `AbortController`
@@ -296,7 +296,7 @@ export class DualBufferMseController {
   private unrecoverableRetries = 0;
   private disposed = false;
 
-  // Orçamento estrito: <= 2 requisições e <= 32 MiB pendentes no total.
+  // Orçamento estrito: <= 4 requisições e <= 32 MiB pendentes no total.
   private inFlightRequests = 0;
   private pendingBytes = 0;
   private activeAbortControllers = new Set<AbortController>();
@@ -308,6 +308,7 @@ export class DualBufferMseController {
   private inFlightVideoSeqs = new Set<number>();
   private inFlightAudioSeqs = new Set<number>();
   private mixAbsentSeqs = new Set<number>();
+  private expiredSeqs = new Set<number>();
   private lastVideoRunNo: number | null = null;
   private lastAudioRunNo: number | null = null;
   private initialSeekApplied = false;
@@ -352,6 +353,7 @@ export class DualBufferMseController {
 
     const prevAxis = this.axis;
     const reconciled = reconcileAxisWithManifest(prevAxis, manifest);
+    this.expiredSeqs.clear();
     this.manifest = manifest;
     this.axis = reconciled.axis;
     this.callbacks.onAxisUpdated?.(reconciled.axis);
@@ -377,11 +379,14 @@ export class DualBufferMseController {
     // Sem recriação do MediaSource: atualiza duração se necessário e aplica remoção FIFO de prefixo.
     if (reconciled.evictBeforeSec !== null && reconciled.evictBeforeSec > 0) {
       const cutSec = reconciled.evictBeforeSec;
-      this.enqueueBufferRemove("video", 0, cutSec);
-      this.enqueueBufferRemove("audio", 0, cutSec);
       if ((this.pendingSeek ?? this.video.currentTime) < cutSec) {
         this.notice = "O trecho anterior expirou pelo limite de retenção; reposicionado no início disponível.";
         await this.seekToVisualSec(cutSec);
+      }
+      if (!this.isSeeking()) {
+        this.enqueueBufferRemove("video", 0, cutSec);
+        this.enqueueBufferRemove("audio", 0, cutSec);
+        await this.waitForDualBarrier();
       }
     }
 
@@ -537,6 +542,7 @@ export class DualBufferMseController {
     this.appendedVideoSeqs.clear();
     this.appendedAudioSeqs.clear();
     this.mixAbsentSeqs.clear();
+    this.expiredSeqs.clear();
     this.lastVideoRunNo = null;
     this.lastAudioRunNo = null;
     this.inFlightRequests = 0;
@@ -575,7 +581,7 @@ export class DualBufferMseController {
 
     if (!this.env.isTypeSupported(videoMime) || !this.env.isTypeSupported(audioMime)) {
       this.enterFallback(
-        `Codec não suportado pelo WebView2 (${videoMime} / ${audioMime}). Você ainda pode navegar na timeline e exportar clipes.`
+        "Este formato de vídeo não pode ser reproduzido aqui. Você ainda pode selecionar e salvar clipes."
       );
       return;
     }
@@ -761,6 +767,7 @@ export class DualBufferMseController {
 
       for (const seg of candidates) {
         if (this.inFlightRequests >= MAX_CONCURRENT_MEDIA_REQUESTS) break;
+        if (this.expiredSeqs.has(seg.seq)) continue;
         if (!this.appendedVideoSeqs.has(seg.seq) && !this.inFlightVideoSeqs.has(seg.seq)) {
           void this.fetchAndQueueSegment("video", seg);
         }
@@ -810,14 +817,6 @@ export class DualBufferMseController {
     inFlightSet.add(seg.seq);
     const genToken = this.mediaSourceGeneration;
     const ac = new AbortController();
-    let slotReleased = false;
-    const releaseSlotOnce = () => {
-      if (!slotReleased) {
-        slotReleased = true;
-        this.finishRequestSlot();
-      }
-    };
-
     this.activeAbortControllers.add(ac);
 
     const sequence = this.seekSequence;
@@ -826,9 +825,11 @@ export class DualBufferMseController {
     const release = () => {
       if (released) return;
       released = true;
-      inFlightSet.delete(seg.seq);
-      releaseSlotOnce();
-      if (!handedToQueue) this.releasePendingBytes(estimatedBytes);
+      this.finishRequestSlot();
+      if (!handedToQueue) {
+        inFlightSet.delete(seg.seq);
+        this.releasePendingBytes(estimatedBytes);
+      }
     };
     ac.signal.addEventListener("abort", release, { once: true });
     try {
@@ -841,7 +842,11 @@ export class DualBufferMseController {
       if (ac.signal.aborted || this.disposed || genToken !== this.mediaSourceGeneration) return;
 
       if (resp.status === 410) {
-        this.callbacks.onManifestStale?.();
+        // Não reagendar a mesma leitura expirada ao devolver a reserva.
+        if (!this.expiredSeqs.has(seg.seq)) {
+          this.expiredSeqs.add(seg.seq);
+          this.callbacks.onManifestStale?.();
+        }
         return;
       }
 
@@ -869,7 +874,10 @@ export class DualBufferMseController {
           if (sequence !== this.seekSequence) return;
           this.configureBufferForRun(kind, sb, run);
           await this.appendWithQuotaRetry(kind, sb, data);
-          appendedSet.add(seg.seq);
+          if (sequence === this.seekSequence) {
+            inFlightSet.delete(seg.seq);
+            appendedSet.add(seg.seq);
+          }
         },
       });
     } catch (err) {
@@ -1007,7 +1015,7 @@ export class DualBufferMseController {
         if (this.axis) {
           const targetSet = kind === "video" ? this.appendedVideoSeqs : this.appendedAudioSeqs;
           for (const seg of this.axis.segments) {
-            if (seg.visualEndSec <= end && seg.visualStartSec >= start) {
+            if (seg.visualStartSec < end && seg.visualEndSec > start) {
               targetSet.delete(seg.seq);
             }
           }
@@ -1047,7 +1055,7 @@ export class DualBufferMseController {
 
   private async handleUnrecoverableError(err: unknown): Promise<void> {
     if (this.disposed) return;
-    const detail = err instanceof Error ? err.message : String(err);
+    console.error("Falha de reprodução", err);
 
     if (this.unrecoverableRetries < 1 && this.manifest) {
       this.unrecoverableRetries += 1;
@@ -1058,7 +1066,7 @@ export class DualBufferMseController {
     }
 
     this.enterFallback(
-      `Falha na reprodução MSE: ${detail}. A timeline e a exportação continuam disponíveis.`
+      "Não foi possível reproduzir o vídeo. Você ainda pode selecionar e salvar clipes."
     );
   }
 

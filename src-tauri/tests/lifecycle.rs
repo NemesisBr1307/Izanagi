@@ -555,14 +555,17 @@ fn mic_test_controller_enforces_single_session_idempotent_stop_and_generation_cl
     assert!(!ctrl.is_active());
 }
 
-
 #[test]
-fn monitor_and_meter_share_the_same_cancellation_on_stop_destroy_and_exit(){
-    let ctrl=izanagi_app_lib::commands::MicTestController::new();
+fn monitor_and_meter_share_the_same_cancellation_on_stop_destroy_and_exit() {
+    let ctrl = izanagi_app_lib::commands::MicTestController::new();
     for action in 0..3 {
-        let (id,cancel)=ctrl.start_new(7);
-        let monitor=cancel.clone();
-        match action {0=>assert!(ctrl.stop(Some(id))),1=>ctrl.stop_for_generation(7),_=>ctrl.stop_all()}
+        let (id, cancel) = ctrl.start_new(7);
+        let monitor = cancel.clone();
+        match action {
+            0 => assert!(ctrl.stop(Some(id))),
+            1 => ctrl.stop_for_generation(7),
+            _ => ctrl.stop_all(),
+        }
         assert!(monitor.load(Ordering::Acquire));
         assert!(!ctrl.is_active());
     }

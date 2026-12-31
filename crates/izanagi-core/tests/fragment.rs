@@ -384,7 +384,10 @@ fn software_h264_fallback_is_strictly_opt_in_and_ranks_vendor_hw_first() {
     let enc_cfg = H264EncoderConfig::from_app_config(&default_cfg, 1920, 1080);
     assert!(!enc_cfg.allow_software_fallback);
     assert_eq!(DEFAULT_SEGMENT_DURATION_SECS, 2);
-    assert_eq!(enc_cfg.gop_frames(), default_cfg.fps * DEFAULT_SEGMENT_DURATION_SECS);
+    assert_eq!(
+        enc_cfg.gop_frames(),
+        default_cfg.fps * DEFAULT_SEGMENT_DURATION_SECS
+    );
     enc_cfg.validate().expect("config padrão válida");
 
     let rejected = select_h264_encoder_candidates(&[], &sw_only, 0x10DE, false);

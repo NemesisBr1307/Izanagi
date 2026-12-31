@@ -48,9 +48,9 @@ describe("Lote 4 — Exportações (modelo, 7 estados, multi-parte, upload_state
 
     const cases: Array<[string, string, boolean, boolean]> = [
       ["planning", "Planejando", true, false],
-      ["awaiting_tail", "Aguardando cauda", true, false],
+      ["awaiting_tail", "Aguardando a gravação", true, false],
       ["queued", "Na fila", true, false],
-      ["remuxing", "Remuxando", true, false],
+      ["remuxing", "Salvando vídeo", true, false],
       ["local_ready", "Pronto", false, true],
       ["failed", "Falhou", false, true],
       ["cancelled", "Cancelado", false, true],

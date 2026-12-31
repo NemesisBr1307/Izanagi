@@ -187,8 +187,8 @@ export function ExportsTab({
           <Clapperboard className="mb-3 h-8 w-8 text-text-secondary/70" aria-hidden="true" />
           <p className="text-sm font-medium text-text-primary">
             {exportsList.length === 0
-              ? "Nenhuma exportação registrada ainda"
-              : "Nenhuma exportação corresponde ao filtro atual"}
+              ? "Você ainda não salvou clipes"
+              : "Nenhum clipe corresponde ao filtro atual"}
           </p>
           <p className="mt-1 max-w-md text-xs text-text-secondary">
             {exportsList.length === 0
@@ -321,8 +321,7 @@ export function ExportsTab({
                     </div>
                     {item.state === "awaiting_tail" && (
                       <p className="text-[11px] text-amber-200/90">
-                        Aguardando o fechamento do fragmento final da cauda aberta antes de iniciar o
-                        remux.
+                        Aguardando os últimos segundos da gravação.
                       </p>
                     )}
                   </div>

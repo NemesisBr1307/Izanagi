@@ -3,13 +3,29 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
 /// DLLs gráficas usadas como evidência complementar para binários inéditos (seção 5.3).
-const GRAPHICS_API_DLLS: &[&str] = &["dxgi.dll","d3d11.dll", "d3d12.dll", "vulkan-1.dll", "opengl32.dll"];
+const GRAPHICS_API_DLLS: &[&str] = &[
+    "dxgi.dll",
+    "d3d11.dll",
+    "d3d12.dll",
+    "vulkan-1.dll",
+    "opengl32.dll",
+];
 
 /// Executáveis excluídos por padrão (seção 5.4: navegadores, editores, players, mensageiros,
 /// projetores/gravadores e processos do shell do Windows).
 const DEFAULT_BLOCKLIST_BASENAMES: &[&str] = &[
     // Navegadores
-    "electron.exe","msedgewebview2.exe","resolve.exe","adobe premiere pro.exe","afterfx.exe","capcut.exe","obsidian.exe","figma.exe","opera_gx.exe","mediaplayer.exe","chrome.exe",
+    "electron.exe",
+    "msedgewebview2.exe",
+    "resolve.exe",
+    "adobe premiere pro.exe",
+    "afterfx.exe",
+    "capcut.exe",
+    "obsidian.exe",
+    "figma.exe",
+    "opera_gx.exe",
+    "mediaplayer.exe",
+    "chrome.exe",
     "msedge.exe",
     "firefox.exe",
     "brave.exe",
@@ -438,8 +454,7 @@ pub struct DetectionRules {
     pub ultrawide_16_9_crop: bool,
     allowlist: HashSet<String>,
     blocklist: HashSet<String>,
-    catalog: HashSet<String>,
-    names: std::collections::HashMap<String,String>,
+    catalog: std::collections::HashMap<String, String>,
 }
 
 impl DetectionRules {
@@ -469,8 +484,13 @@ impl DetectionRules {
 
         let catalog = known_catalog
             .iter()
-            .map(|r| normalize_exe_key(&r.exe_key))
-            .filter(|s| !s.is_empty())
+            .map(|r| {
+                (
+                    normalize_exe_key(&r.exe_key),
+                    r.display_name.trim().to_owned(),
+                )
+            })
+            .filter(|(s, _)| !s.is_empty())
             .collect();
 
         Self {
@@ -479,7 +499,6 @@ impl DetectionRules {
             allowlist,
             blocklist,
             catalog,
-            names: known_catalog.iter().filter(|r|!r.display_name.trim().is_empty()).map(|r|(normalize_exe_key(&r.exe_key),r.display_name.trim().to_owned())).collect(),
         }
     }
 
@@ -495,13 +514,13 @@ impl DetectionRules {
 
     pub fn is_in_catalog(&self, normalized_key: &str) -> bool {
         let base = exe_basename(normalized_key);
-        self.catalog.contains(normalized_key) || self.catalog.contains(base)
+        self.catalog.contains_key(normalized_key) || self.catalog.contains_key(base)
     }
 
     pub fn add_confirmed_game(&mut self, exe_key: &str) {
         let norm = normalize_exe_key(exe_key);
         if !norm.is_empty() {
-            self.catalog.insert(norm);
+            self.catalog.entry(norm).or_default();
         }
     }
 
@@ -555,7 +574,13 @@ impl DetectionRules {
 
         let identity = GameIdentity {
             exe_key: normalized_key.clone(),
-            display_name: self.names.get(&normalized_key).or_else(|| self.names.get(exe_basename(&normalized_key))).cloned().unwrap_or_else(||raw_identity.display_name.clone()),
+            display_name: self
+                .catalog
+                .get(&normalized_key)
+                .or_else(|| self.catalog.get(exe_basename(&normalized_key)))
+                .filter(|name| !name.is_empty())
+                .cloned()
+                .unwrap_or_else(|| raw_identity.display_name.clone()),
             is_uwp: raw_identity.is_uwp,
         };
 
@@ -597,12 +622,23 @@ impl DetectionRules {
             };
         }
 
-        if super::names::helper(exe_basename(&normalized_key)) || snapshot.style.window_class.starts_with("Chrome_WidgetWin") {
+        if super::names::helper(exe_basename(&normalized_key))
+            || snapshot.style.window_class.starts_with("Chrome_WidgetWin")
+        {
             return DetectionDecision::Rejected(VetoReason::Blocklisted);
         }
         if super::names::is_game_library(&normalized_key)
-            || (matches!(geometry,GeometryKind::FullscreenOrBorderless|GeometryKind::UltrawideFullscreen) && snapshot.module_probe.has_graphics_dll()) {
-            return DetectionDecision::Authorized {identity,source:AuthorizationSource::Automatic,geometry,ultrawide_crop};
+            || (matches!(
+                geometry,
+                GeometryKind::FullscreenOrBorderless | GeometryKind::UltrawideFullscreen
+            ) && snapshot.module_probe.has_graphics_dll())
+        {
+            return DetectionDecision::Authorized {
+                identity,
+                source: AuthorizationSource::Automatic,
+                geometry,
+                ultrawide_crop,
+            };
         }
         if !geometry.qualifies_for_unknown_heuristic() {
             return DetectionDecision::Rejected(VetoReason::InsufficientEvidence);

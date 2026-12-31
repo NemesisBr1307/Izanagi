@@ -145,7 +145,7 @@ export function MicVuMeter({
       </div>
 
       {session.active && <label className="mt-3 flex items-center gap-2 text-sm">
-        <input type="checkbox" checked={monitor} disabled={session.starting}
+        <input type="checkbox" checked={monitor} disabled={session.starting && !monitor}
           onChange={event=>{
             setListening(event.target.checked);
             if(event.target.checked) void controllerRef.current?.start(draftGain,draftMuted,true);

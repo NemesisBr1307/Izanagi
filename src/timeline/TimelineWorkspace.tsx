@@ -238,6 +238,8 @@ export function TimelineWorkspace({
   // Limpa seleção/cache ao trocar sessão ou geração do armazenamento.
   useEffect(() => {
     if (!selectedSessionId) {
+      ++manifestNonce.current;
+      prevSessionRef.current=null;
       setManifest(null);
       setAxis(null);
       setThumbnails([]);
@@ -251,6 +253,8 @@ export function TimelineWorkspace({
       setMsPerPx(null);
       setScrollMs(0);
       setSeekRequest(null);
+      setManifest(null);
+      setAxis(null);
       setSelection(null);
       setThumbnails([]);
       thumbLruRef.current.clear();
@@ -508,10 +512,11 @@ export function TimelineWorkspace({
 
       const rect = trackContainerRef.current?.getBoundingClientRect();
       const anchorPx = rect ? clamp(e.clientX - rect.left, 0, rect.width) : viewportWidthPx / 2;
+      if (msPerPx < MIN_ZOOM_MS_PER_PX) return;
       const factor = e.deltaY < 0 ? 0.8 : 1.25;
       const next = zoomAroundAnchorPx(
         msPerPx,
-        scrollMs,
+        viewStartMs,
         totalVisualMs,
         viewportWidthPx,
         anchorPx,
@@ -520,19 +525,21 @@ export function TimelineWorkspace({
       setMsPerPx(next.msPerPx);
       setScrollMs(next.scrollMs);
     },
-    [axis, totalVisualMs, msPerPx, scrollMs, viewportWidthPx]
+    [axis, totalVisualMs, msPerPx, viewStartMs, viewportWidthPx]
   );
 
   // Arraste com Pointer Capture para playhead e alças In/Out.
   const handleTrackPointerDown = useCallback(
     (e: React.PointerEvent<HTMLDivElement>) => {
       if (!axis || axis.segments.length === 0) return;
+      const x = e.clientX - e.currentTarget.getBoundingClientRect().left;
+      if (x > visualMsToPx(maxVisualMs) || x < visualMsToPx(minVisualMs)) return;
       const targetMs = clientXToVisualMs(e.clientX);
       e.currentTarget.setPointerCapture(e.pointerId);
       setDraggingHandle("playhead");
       requestSeek(targetMs);
     },
-    [axis, clientXToVisualMs, requestSeek]
+    [axis, clientXToVisualMs, requestSeek, visualMsToPx, maxVisualMs, minVisualMs]
   );
 
   const handleHandlePointerDown = useCallback(
@@ -678,7 +685,8 @@ export function TimelineWorkspace({
     <main className="flex flex-1 min-h-0 flex-col gap-1 overflow-hidden px-2 pb-2">
       {/* Player MSE 16:9 */}
       <MsePlayer
-        manifest={manifest}
+        key={selectedSessionId ?? "empty"}
+        manifest={manifest?.sessionId===selectedSessionId ? manifest : null}
         axis={axis}
         playheadVisualMs={playheadVisualMs}
         seekRequest={seekRequest}
@@ -774,7 +782,7 @@ export function TimelineWorkspace({
               onClick={() => {
                 const next = zoomAroundAnchorPx(
                   msPerPx,
-                  scrollMs,
+                  viewStartMs,
                   totalVisualMs,
                   viewportWidthPx,
                   viewportWidthPx / 2,
@@ -796,7 +804,7 @@ export function TimelineWorkspace({
               onClick={() => {
                 const next = zoomAroundAnchorPx(
                   msPerPx,
-                  scrollMs,
+                  viewStartMs,
                   totalVisualMs,
                   viewportWidthPx,
                   viewportWidthPx / 2,
@@ -941,8 +949,6 @@ export function TimelineWorkspace({
                     aria-valuemax={selection!.outVisualMs}
                     aria-valuenow={selection!.inVisualMs}
                     onPointerDown={handleHandlePointerDown("in")}
-                    onPointerMove={handlePointerMove}
-                    onPointerUp={handlePointerUp}
                     style={{
                       left: `${handleHitboxes.hitboxes[0][0]}px`,
                       width: `${Math.max(
@@ -965,8 +971,6 @@ export function TimelineWorkspace({
                     aria-valuemax={maxVisualMs}
                     aria-valuenow={selection!.outVisualMs}
                     onPointerDown={handleHandlePointerDown("out")}
-                    onPointerMove={handlePointerMove}
-                    onPointerUp={handlePointerUp}
                     style={{
                       left: `${handleHitboxes.hitboxes[1][0]}px`,
                       width: `${Math.max(
@@ -1005,9 +1009,7 @@ export function TimelineWorkspace({
                   aria-label="Deslocamento horizontal da timeline"
                   className="h-1.5 flex-1 cursor-pointer accent-accent"
                 />
-                <span className="font-mono tabular-nums">
-                  {Math.round(msPerPx)} ms/px
-                </span>
+
               </div>
             )}
           </div>
@@ -1036,8 +1038,7 @@ export function TimelineWorkspace({
 
                 {selectionTooShort ? (
                   <p className="text-[11px] text-recording">
-                    Seleção abaixo do mínimo de 500 ms: ajuste as alças In/Out para habilitar a
-                    exportação.
+                    Arraste as alças para selecionar pelo menos meio segundo.
                   </p>
                 ) : (
                   <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[11px] text-text-secondary">
@@ -1049,7 +1050,7 @@ export function TimelineWorkspace({
                     )}
                     {pauseAnalysis && pauseAnalysis.deliberatePauseCount > 0 && (
                       <span>
-                        {pauseAnalysis.deliberatePauseCount} pausa(s) deliberada(s) compactada(s) (
+                        Tempo de pausa removido (
                         {formatDurationCompact(pauseAnalysis.compactedPauseMs)})
                       </span>
                     )}
@@ -1070,11 +1071,11 @@ export function TimelineWorkspace({
             ) : (
               <div className="text-xs text-text-secondary">
                 Pressione <kbd className="rounded border border-border-subtle bg-bg-elevated px-1.5 py-0.5 font-mono text-[10px] text-text-primary">C</kbd>{" "}
-                para selecionar 30 s no playhead, ou use{" "}
+                para selecionar 30 s na posição atual, ou use{" "}
                 <kbd className="rounded border border-border-subtle bg-bg-elevated px-1.5 py-0.5 font-mono text-[10px] text-text-primary">[</kbd>{" "}
                 e{" "}
                 <kbd className="rounded border border-border-subtle bg-bg-elevated px-1.5 py-0.5 font-mono text-[10px] text-text-primary">]</kbd>{" "}
-                para definir In/Out.
+                para marcar início e fim.
               </div>
             )}
           </div>

@@ -748,11 +748,16 @@ fn save_last_tail_snapshot_enforces_32mib_persists_awaiting_tail_and_survives_re
     assert_eq!(reserve.3, "hotkey-save-last-1");
     assert!(!reserve.4);
 
-    // 2) Constrói segmento 1 pronto ([0, 5_000)) + segmento ativo aberto em memória ([5_000, 7_500))
-    //    SEM keyframe IDR de encerramento (cauda de 2,5 s!).
-    let mut fx = setup_session_fixture("save-last-tail");
+    verify_save_last_tail(2_000, 3);
+    verify_save_last_tail(5_000, 1);
+}
+
+fn verify_save_last_tail(segment_ms: u64, expected_ready: usize) {
+    let mut fx = setup_session_fixture(&format!("save-last-tail-{segment_ms}"));
     let (sps, pps) = default_synthetic_h264_sps_pps();
-    let mut video_asm = VideoFragmentAssembler::new(VideoAssemblerConfig::new(1920, 1080, 60));
+    let mut config = VideoAssemblerConfig::new(1920, 1080, 60);
+    config.target_segment_duration_ms = segment_ms;
+    let mut video_asm = VideoFragmentAssembler::new(config);
     let mut audio_seg = AudioFragmentSegmenter::new();
 
     // Empurra 7,5 s de áudio AAC (4 trilhas) em 48 kHz.
@@ -776,9 +781,8 @@ fn save_last_tail_snapshot_enforces_32mib_persists_awaiting_tail_and_survives_re
         .push_encoded_batch(aac_batch)
         .expect("push audio batch");
 
-    // Empurra 450 quadros de vídeo (7,5 s a 60 fps): segmento 1 fecha no quadro 300 (t = 5 s),
-    // e quadros 300..450 ficam ABERTOS em memória (sem IDR em 7,5 s!).
-    let mut published_seg1_id = None;
+    // 7,5 s a 60 fps. A última fração fica em memória até salvar.
+    let mut published_ids = Vec::new();
     for f in 0..450u32 {
         let pts_90k = u64::from(f) * 1500;
         let utc_ms = fx.base_utc_ms + (u64::from(f) * 1000 / 60) as i64;
@@ -804,11 +808,14 @@ fn save_last_tail_snapshot_enforces_32mib_persists_awaiting_tail_and_survives_re
                 Vec::new(),
                 Vec::new(),
             )
-            .expect("publish seg 1");
-            published_seg1_id = Some(published.segment_id);
+            .expect("publish ready segment");
+            published_ids.push(published.segment_id);
         }
     }
-    let seg1_id = published_seg1_id.expect("segment 1 sealed at 5 s");
+    assert_eq!(published_ids.len(), expected_ready);
+    let ready = fx.index.list_ready_segments_for_session(fx.session_id).unwrap();
+    let selected = izanagi_core::engine::select_ready_segment_ids_for_save_last(&ready, 0, 7_500);
+    assert_eq!(selected, published_ids);
 
     // 3) Verifica limite estrito de 32 MiB no snapshot temporário de cauda.
     let huge_payload = vec![0x55u8; (MAX_TAIL_SNAPSHOT_BYTES as usize) + 4096];
@@ -863,7 +870,7 @@ fn save_last_tail_snapshot_enforces_32mib_persists_awaiting_tail_and_survives_re
                 .to_string_lossy()
                 .to_string(),
             created_utc_ms: fx.base_utc_ms + 7_500,
-            ready_segment_ids: vec![seg1_id],
+            ready_segment_ids: selected.clone(),
             tail_snapshot_path: None,
         })
         .expect("create incomplete save_last");
@@ -901,7 +908,7 @@ fn save_last_tail_snapshot_enforces_32mib_persists_awaiting_tail_and_survives_re
                 .to_string_lossy()
                 .to_string(),
             created_utc_ms: fx.base_utc_ms + 7_500,
-            ready_segment_ids: vec![seg1_id],
+            ready_segment_ids: selected.clone(),
             tail_snapshot_path: None,
         })
         .expect("create recoverable save_last");
@@ -960,7 +967,7 @@ fn save_last_tail_snapshot_enforces_32mib_persists_awaiting_tail_and_survives_re
     assert_eq!(promoted.state, ExportDbState::Queued);
 
     // 6) Fluxo normal completo (`finalize_save_last_with_open_tail` -> `execute_queued_export_job`):
-    //    gera clipe completo de 7,5 s (seg 1 + cauda ativa), remove snapshot temporário e libera pins!
+    //    gera clipe completo de 7,5 s (segmentos prontos + cauda ativa), remove snapshot temporário e libera pins!
     let full_out = out_dir.join("save_last_complete.mp4");
     let normal_job = fx
         .index
@@ -973,7 +980,7 @@ fn save_last_tail_snapshot_enforces_32mib_persists_awaiting_tail_and_survives_re
             mode: ExportMode::Mixed,
             local_path: full_out.to_string_lossy().to_string(),
             created_utc_ms: fx.base_utc_ms + 7_500,
-            ready_segment_ids: vec![seg1_id],
+            ready_segment_ids: selected.clone(),
             tail_snapshot_path: None,
         })
         .expect("create normal save_last");
@@ -1010,7 +1017,7 @@ fn save_last_tail_snapshot_enforces_32mib_persists_awaiting_tail_and_survives_re
     let mp4_info = inspect_exported_mp4(&full_out).expect("inspect save_last mp4");
     assert!(!mp4_info.has_uuid_box);
     assert!(mp4_info.moov_before_mdat);
-    assert_eq!(mp4_info.tracks[0].sample_count, 450); // 300 do seg 1 + 150 da cauda ativa!
+    assert_eq!(mp4_info.tracks[0].sample_count, 450);
     assert!(!tail_abs.exists(), "snapshot temporário deve ser removido após local_ready");
 
     let outcome = fx

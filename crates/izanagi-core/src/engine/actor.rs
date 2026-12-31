@@ -919,6 +919,7 @@ impl DaemonActor {
                     let elapsed = now_100ns.saturating_sub(existing.first_seen_100ns);
                     let mut updated = existing.clone();
                     updated.last_seen_100ns = now_100ns;
+                    updated.identity.display_name = incoming.identity.display_name;
                     updated.geometry = incoming.geometry;
                     updated.ultrawide_crop = incoming.ultrawide_crop;
 
@@ -937,8 +938,9 @@ impl DaemonActor {
                 if active.runtime.same_window(&incoming.runtime)
                     && active.identity.exe_key == incoming.identity.exe_key
                 {
-                    // Mesmo jogo e mesma janela em foco: atualiza apenas geometria/crop.
+                    // Mesmo jogo e janela. Uma edição do catálogo não reinicia a captura.
                     let mut updated = active.clone();
+                    updated.identity.display_name = incoming.identity.display_name;
                     updated.geometry = incoming.geometry;
                     updated.ultrawide_crop = incoming.ultrawide_crop;
                     self.state = DaemonState::Recording(updated);

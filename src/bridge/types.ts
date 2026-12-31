@@ -461,8 +461,8 @@ export function compareDecimalStrings(a: string, b: string): number {
 export function describeCaptureStatus(snapshot: SnapshotDto | null): CaptureStatusView {
   if (!snapshot) {
     return {
-      label: "Conectando ao núcleo",
-      detail: "Aguardando snapshot inicial do motor de gravação",
+      label: "Iniciando",
+      detail: "Preparando a gravação",
       tone: "idle",
       isLiveRecording: false,
       isManuallyPaused: false,
@@ -618,7 +618,7 @@ export function describeCaptureStatus(snapshot: SnapshotDto | null): CaptureStat
   if (rawState === "paused") {
     return {
       label: "Pausado",
-      detail: diag || "Sessão temporariamente pausada pelo ator de captura.",
+      detail: diag || "Gravação pausada temporariamente.",
       tone: "warning",
       isLiveRecording: false,
       isManuallyPaused: false,
@@ -628,7 +628,7 @@ export function describeCaptureStatus(snapshot: SnapshotDto | null): CaptureStat
 
   return {
     label: "Aguardando jogo",
-    detail: "Detector armado; iniciará gravação assim que uma janela de jogo autorizada estiver ativa.",
+    detail: "A gravação começará quando você abrir um jogo permitido.",
     tone: "idle",
     isLiveRecording: false,
     isManuallyPaused: false,
@@ -641,11 +641,11 @@ export function translateExportStatePtBr(state: string): string {
     case "planning":
       return "Planejando";
     case "awaiting_tail":
-      return "Aguardando cauda";
+      return "Aguardando a gravação";
     case "queued":
       return "Na fila";
     case "remuxing":
-      return "Remuxando";
+      return "Salvando vídeo";
     case "local_ready":
       return "Pronto";
     case "failed":

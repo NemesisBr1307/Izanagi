@@ -534,6 +534,20 @@ impl StoreIndex {
         Ok(())
     }
 
+    pub(crate) fn rename_catalog_game(
+        &self,
+        exe_key: &str,
+        display_name: &str,
+    ) -> Result<(), StoreError> {
+        if !display_name.trim().is_empty() {
+            self.conn.execute(
+                "UPDATE games SET display_name=?1 WHERE exe_key=?2 AND display_name<>?1",
+                params![display_name.trim(), normalize_exe_key(exe_key)],
+            )?;
+        }
+        Ok(())
+    }
+
     /// Insere ou recupera jogo com cor determinística por `exe_key` e resolução de colisões na paleta.
     pub fn upsert_game(
         &mut self,
@@ -566,8 +580,11 @@ impl StoreIndex {
             .optional()?
         {
             if !display_name.trim().is_empty() && existing.display_name != display_name {
-                tx.execute("UPDATE games SET display_name=?1 WHERE game_id=?2",params![display_name,existing.game_id])?;
-                existing.display_name=display_name.to_owned();
+                tx.execute(
+                    "UPDATE games SET display_name=?1 WHERE game_id=?2",
+                    params![display_name, existing.game_id],
+                )?;
+                existing.display_name = display_name.to_owned();
             }
             tx.commit()?;
             return Ok(existing);

@@ -356,51 +356,103 @@ struct MediaJob {
     respond: Box<dyn FnOnce(MediaHttpResponse) + Send>,
 }
 
-type SegmentCell = std::sync::OnceLock<Result<Vec<u8>,MediaHttpResponse>>;
+type SegmentCell = std::sync::OnceLock<Result<Vec<u8>, (u16, &'static str)>>;
+type SegmentKey = (i64, i64, u64);
 #[derive(Default)]
 struct SegmentCache {
-    binding:Option<(u64,String)>,
+    binding: Option<(u64, String)>,
     // A reserva inclui leituras em andamento. O mutex nunca protege E/S.
-    entries:Vec<((i64,i64,u64),Arc<SegmentCell>)>,
+    entries: Vec<(SegmentKey, Arc<SegmentCell>)>,
+    active: Vec<(SegmentKey, std::sync::Weak<SegmentCell>)>,
 }
 impl SegmentCache {
-    fn reserve(&mut self,binding:(u64,String),key:(i64,i64,u64))->Arc<SegmentCell>{
-        if self.binding.as_ref()!=Some(&binding) {
+    fn bind(&mut self, binding: (u64, String)) {
+        if self.binding.as_ref() != Some(&binding) {
             self.entries.clear();
-            self.binding=Some(binding);
+            self.active.clear();
+            self.binding = Some(binding);
         }
-        if let Some(pos)=self.entries.iter().position(|(k,_)|*k==key){
-            let entry=self.entries.remove(pos);
-            let cell=entry.1.clone();
+    }
+    fn reserve(&mut self, binding: (u64, String), key: SegmentKey) -> Arc<SegmentCell> {
+        self.bind(binding);
+        if let Some(pos) = self.entries.iter().position(|(k, _)| *k == key) {
+            let entry = self.entries.remove(pos);
+            let cell = entry.1.clone();
             self.entries.push(entry);
             return cell;
         }
-        let cell=Arc::new(SegmentCell::new());
-        const LIMIT:u64=24*1024*1024;
-        if key.2<=LIMIT {
-            while self.entries.len()>=4 || self.entries.iter().map(|(k,_)|k.2).sum::<u64>()+key.2>LIMIT {
+        // Uma leitura em andamento pode ter saído da LRU ou ser maior que o teto.
+        // A referência fraca não mantém os dados vivos após a última projeção.
+        self.active
+            .retain(|(_, pending)| pending.strong_count() > 0);
+        if let Some(cell) = self
+            .active
+            .iter()
+            .find(|(k, _)| *k == key)
+            .and_then(|(_, p)| p.upgrade())
+        {
+            return cell;
+        }
+        let cell = Arc::new(SegmentCell::new());
+        self.active.push((key, Arc::downgrade(&cell)));
+        const LIMIT: u64 = 24 * 1024 * 1024;
+        if key.2 <= LIMIT {
+            while self.entries.len() >= 4
+                || self.entries.iter().map(|(k, _)| k.2).sum::<u64>() + key.2 > LIMIT
+            {
                 self.entries.remove(0);
             }
-            self.entries.push((key,cell.clone()));
+            self.entries.push((key, cell.clone()));
         }
         cell
     }
 }
 
 #[test]
-fn shared_reads_lru_and_generation(){
-    let mut cache=SegmentCache::default();
-    let get=|c:&mut SegmentCache,id,size|c.reserve((1,"root".into()),(1,id,size));
-    let first=get(&mut cache,1,10);
-    let other=get(&mut cache,2,10);
-    get(&mut cache,3,10);get(&mut cache,4,10);
-    assert!(Arc::ptr_eq(&first,&get(&mut cache,1,10)));
-    get(&mut cache,5,10);
-    assert!(!Arc::ptr_eq(&other,&get(&mut cache,2,10)));
-    get(&mut cache,6,24*1024*1024);
-    assert_eq!(cache.entries.len(),1);
-    let old=get(&mut cache,1,10);
-    assert!(!Arc::ptr_eq(&old,&cache.reserve((2,"root".into()),(1,1,10))));
+fn shared_reads_lru_and_generation() {
+    let mut cache = SegmentCache::default();
+    let get = |c: &mut SegmentCache, id, size| c.reserve((1, "root".into()), (1, id, size));
+    let first = get(&mut cache, 1, 10);
+    let other = Arc::downgrade(&get(&mut cache, 2, 10));
+    get(&mut cache, 3, 10);
+    get(&mut cache, 4, 10);
+    assert!(Arc::ptr_eq(&first, &get(&mut cache, 1, 10)));
+    get(&mut cache, 5, 10);
+    assert!(other.upgrade().is_none());
+    get(&mut cache, 6, 24 * 1024 * 1024);
+    assert_eq!(cache.entries.len(), 1);
+    let oversized = get(&mut cache, 7, 25 * 1024 * 1024);
+    assert!(Arc::ptr_eq(
+        &oversized,
+        &get(&mut cache, 7, 25 * 1024 * 1024)
+    ));
+    assert_eq!(cache.entries.len(), 1);
+    let old = get(&mut cache, 1, 10);
+    assert!(!Arc::ptr_eq(
+        &old,
+        &cache.reserve((2, "root".into()), (1, 1, 10))
+    ));
+}
+
+#[test]
+fn concurrent_audio_video_read_once() {
+    let cache = Mutex::new(SegmentCache::default());
+    let reads = std::sync::atomic::AtomicUsize::new(0);
+    let barrier = std::sync::Barrier::new(2);
+    thread::scope(|scope| {
+        for _ in 0..2 {
+            scope.spawn(|| {
+                let cell = cache.lock().unwrap().reserve((1, "root".into()), (1, 1, 3));
+                barrier.wait();
+                let bytes = cell.get_or_init(|| {
+                    reads.fetch_add(1, Ordering::Relaxed);
+                    Ok(vec![1, 2, 3])
+                });
+                assert_eq!(bytes.as_ref().unwrap(), &[1, 2, 3]);
+            });
+        }
+    });
+    assert_eq!(reads.load(Ordering::Relaxed), 1);
 }
 
 struct WorkerConnection {
@@ -435,9 +487,9 @@ impl MediaReadPool {
         let shutting_down = Arc::new(AtomicBool::new(false));
         let mut workers = Vec::with_capacity(MEDIA_POOL_WORKERS);
 
-        let cache=Arc::new(Mutex::new(SegmentCache::default()));
+        let cache = Arc::new(Mutex::new(SegmentCache::default()));
         for idx in 0..MEDIA_POOL_WORKERS {
-            let cache=cache.clone();
+            let cache = cache.clone();
             let worker_rx = Arc::clone(&shared_rx);
             let worker_reader = media_reader.clone();
             let worker_shutdown = Arc::clone(&shutting_down);
@@ -474,7 +526,9 @@ impl MediaReadPool {
                             &job.origin,
                             worker_hook.as_deref(),
                         );
-                        if response.status==410 { cache.lock().unwrap().entries.clear(); }
+                        if response.status == 410 {
+                            *cache.lock().unwrap() = SegmentCache::default();
+                        }
                         (job.respond)(response);
                     }
                 })
@@ -669,7 +723,7 @@ fn ensure_worker_connection<'a>(
 }
 
 fn execute_media_get(
-    cache:&Mutex<SegmentCache>,
+    cache: &Mutex<SegmentCache>,
     media_reader: &MediaReader,
     cached_conn: &mut Option<WorkerConnection>,
     route: MediaRoute,
@@ -688,6 +742,7 @@ fn execute_media_get(
         return build_error_response(503, "storage not initialized", Some(origin));
     };
 
+    cache.lock().unwrap().bind((current_gen, root.dir_string()));
     let index = match ensure_worker_connection(cached_conn, current_gen, &db_path) {
         Ok(idx) => idx,
         Err(_) => {
@@ -838,7 +893,7 @@ fn serve_init(
 
 #[allow(clippy::too_many_arguments)]
 fn serve_segment(
-    cache:&Mutex<SegmentCache>,
+    cache: &Mutex<SegmentCache>,
     media_reader: &MediaReader,
     index: &StoreIndex,
     root: &ManagedBufferRoot,
@@ -884,25 +939,40 @@ fn serve_segment(
         hook(route);
     }
 
-    let cell=cache.lock().unwrap().reserve((current_gen,session.root_path.clone()),(session_id,segment_id,seg.size_bytes));
-    let bytes=cell.get_or_init(|| {
-        let fail=|code,msg| build_error_response(code,msg,Some(origin));
-        let (mut file,len)=root.open_verified_read_handle(&seg.rel_path).map_err(|err|match err{
-            StoreError::UnsafePath(_)=>fail(403,"unsafe media path rejected"),
-            StoreError::NotFound(_)=>fail(410,"segment evicted by fifo"),
-            _=>fail(503,"media handle open failed"),
-        })?;
-        if len!=seg.size_bytes {return Err(fail(422,"segment size mismatch"))}
-        let mut data=vec![0;len as usize];
-        file.read_exact(&mut data).map_err(|_|fail(503,"media read failed"))?;
+    let cell = cache.lock().unwrap().reserve(
+        (current_gen, session.root_path.clone()),
+        (session_id, segment_id, seg.size_bytes),
+    );
+    let bytes = cell.get_or_init(|| {
+        let (mut file, len) =
+            root.open_verified_read_handle(&seg.rel_path)
+                .map_err(|err| match err {
+                    StoreError::UnsafePath(_) => (403, "unsafe media path rejected"),
+                    StoreError::NotFound(_) => (410, "segment evicted by fifo"),
+                    _ => (503, "media handle open failed"),
+                })?;
+        if len != seg.size_bytes {
+            return Err((422, "segment size mismatch"));
+        }
+        let mut data = vec![0; len as usize];
+        file.read_exact(&mut data)
+            .map_err(|_| (503, "media read failed"))?;
         Ok(data)
     });
-    let bytes=match bytes {
-        Ok(b)=>b,
-        Err(err)=>{
-            cache.lock().unwrap().entries.retain(|(_,c)|!Arc::ptr_eq(c,&cell));
-            if is_segment_gone(media_reader,index,current_gen,segment_id){return build_error_response(410,"segment expired",Some(origin))}
-            return build_error_response(err.status,"segment unavailable",Some(origin))
+    let bytes = match bytes {
+        Ok(b) => b,
+        Err(err) => {
+            {
+                let mut cache = cache.lock().unwrap();
+                cache.entries.retain(|(_, c)| !Arc::ptr_eq(c, &cell));
+                cache
+                    .active
+                    .retain(|(_, c)| c.as_ptr() != Arc::as_ptr(&cell));
+            }
+            if is_segment_gone(media_reader, index, current_gen, segment_id) {
+                return build_error_response(410, "segment expired", Some(origin));
+            }
+            return build_error_response(err.0, err.1, Some(origin));
         }
     };
 
@@ -914,8 +984,7 @@ fn serve_segment(
         max_bytes: MAX_FRAGMENT_BYTES,
     };
 
-    let outcome = match project_fragment_single_track_bytes(bytes, kind, &ctx)
-    {
+    let outcome = match project_fragment_single_track_bytes(bytes, kind, &ctx) {
         Ok(outcome) => outcome,
         Err(_) => {
             if is_segment_gone(media_reader, index, current_gen, segment_id) {
