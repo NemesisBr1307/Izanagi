@@ -103,7 +103,7 @@ pub fn boot(opts: &RuntimeBootOptions) -> Result<Boot> {
     recover_store(
         &db,
         &root,
-        &RecoveryOptions::new(SystemClock::new().now_utc_ms())
+        &RecoveryOptions::for_boot(SystemClock::new().now_utc_ms())
             .with_export_root(config.export_root.clone()),
     )?;
     let index = StoreIndex::open(&db)?;
@@ -623,6 +623,9 @@ pub fn record(
                     );
             }
             if let Some(active) = actor.active_session().cloned() {
+                if !foreground::is_window_valid(active.runtime.hwnd) {
+                    return Err(super::recording::WindowInterrupted.into());
+                }
                 if actor.config().pause_when_minimized && foreground::is_minimized(active.runtime.hwnd)
                 {
                     let min_events = actor.handle(DaemonEvent::TrackedWindowMinimized);

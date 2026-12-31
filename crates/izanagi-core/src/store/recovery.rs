@@ -18,6 +18,8 @@ pub struct RecoveryOptions {
     /// Relógio UTC atual em milissegundos, usado exclusivamente para expirar planos `planning` pós-crash
     /// e datar sessões marcadas como `interrupted`.
     pub now_utc_ms: i64,
+    /// Auditoria completa opcional; o boot não relê gigabytes de mídia selada.
+    pub verify_ready: bool,
     /// Tamanho máximo aceito por fragmento `.m4s` (padrão: 32 MiB).
     pub max_fragment_bytes: u64,
     /// Diretório opcional de exportação para limpar restos `.part`/`.tmp` de remux interrompido.
@@ -28,9 +30,14 @@ impl RecoveryOptions {
     pub fn new(now_utc_ms: i64) -> Self {
         Self {
             now_utc_ms,
+            verify_ready: true,
             max_fragment_bytes: MAX_FRAGMENT_BYTES,
             export_root: None,
         }
+    }
+
+    pub fn for_boot(now_utc_ms: i64) -> Self {
+        Self { verify_ready: false, ..Self::new(now_utc_ms) }
     }
 
     pub fn with_export_root(mut self, export_root: PathBuf) -> Self {
@@ -167,13 +174,13 @@ pub fn recover_store(
     // 4) Finaliza segmentos que ficaram em `state = 'deleting'`.
     report.segments_deleting_finalized = finalize_deleting_segments(&mut conn, managed_root)?;
 
-    // 5) Revalida todos os segmentos em `state = 'ready'` lendo caixa `uuid` + SHA-256 + SQLite
-    //    antes de reconciliar `writing`, evitando falsos conflitos de sobreposição com linhas corrompidas.
-    let (ready_ok, ready_bad, missing_thumbs) =
-        verify_ready_segments(&mut conn, managed_root, &sessions, options.max_fragment_bytes)?;
-    report.segments_ready_verified = ready_ok;
-    report.segments_ready_corrupted_or_missing = ready_bad;
-    report.missing_thumbnails = missing_thumbs;
+    if options.verify_ready {
+        let (ready_ok, ready_bad, missing_thumbs) =
+            verify_ready_segments(&mut conn, managed_root, &sessions, options.max_fragment_bytes)?;
+        report.segments_ready_verified = ready_ok;
+        report.segments_ready_corrupted_or_missing = ready_bad;
+        report.missing_thumbnails = missing_thumbs;
+    }
 
     // 6) Reconcilia segmentos em `state = 'writing'`.
     let (writing_recovered, writing_discarded) =
@@ -188,7 +195,9 @@ pub fn recover_store(
     report.orphan_pins_removed = purge_orphan_pins(&mut conn)?;
 
     // 9) Limpa arquivos órfãos e temporários gerenciados no disco (`IzanagiBuffer/<uuid>/` e `export_root`).
-    report.orphan_files_removed = cleanup_orphan_managed_files(&conn, managed_root, options)?;
+    if options.verify_ready {
+        report.orphan_files_removed = cleanup_orphan_managed_files(&conn, managed_root, options)?;
+    }
 
     // 10) Limpa sessões fechadas/interrompidas que ficaram vazias e sem exports ativos.
     report.empty_sessions_cleaned = cleanup_empty_sessions(&mut conn, managed_root)?;
@@ -211,13 +220,13 @@ fn open_recovery_connection(db_path: &Path) -> Result<Connection, StoreError> {
         "PRAGMA foreign_keys = ON;
          PRAGMA busy_timeout = 5000;
          PRAGMA journal_mode = WAL;
-         PRAGMA synchronous = NORMAL;",
+         PRAGMA synchronous = FULL;",
     )?;
     migrate(&conn)?;
     conn.execute_batch(
         "PRAGMA foreign_keys = ON;
          PRAGMA busy_timeout = 5000;
-         PRAGMA synchronous = NORMAL;",
+         PRAGMA synchronous = FULL;",
     )?;
     Ok(conn)
 }
@@ -375,6 +384,27 @@ fn reconcile_writing_segments(
         };
 
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // O fim provisório da linha anterior pode invadir o fragmento que
+        // acabou de ser selado. Só encurte se o arquivo original confirmar.
+        let previous: Option<(i64, String, String, i64)> = tx.query_row(
+            "SELECT segment_id, rel_path, checksum, start_ms FROM segments
+             WHERE session_id=?1 AND state='ready' AND seq=?2 AND end_ms>?3",
+            params![seg.session_id, i64::from(seg.seq)-1, verified.metadata.start_ms],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        ).optional()?;
+        if let Some((id, path, hash, start)) = previous {
+            let prev = managed_root.resolve_safe_rel_path(&path)
+                .and_then(|p| read_and_verify_file(&p, max_fragment_bytes))?;
+            if prev.file_sha256_hex == hash && prev.metadata.session_id == seg.session_id as u64
+                && prev.metadata.seq.checked_add(1) == Some(seg.seq)
+                && prev.metadata.start_ms == start as u64
+                && prev.metadata.end_ms <= verified.metadata.start_ms
+                && prev.metadata.end_ms > prev.metadata.start_ms
+            {
+                tx.execute("UPDATE segments SET end_ms=?1 WHERE segment_id=?2",
+                    params![prev.metadata.end_ms, id])?;
+            }
+        }
         let overlap_count: i64 = tx.query_row(
             "SELECT COUNT(*) FROM segments
              WHERE session_id = ?1 AND segment_id <> ?2 AND state = 'ready'
@@ -435,9 +465,7 @@ fn discard_writing_segment(
     managed_root: &ManagedBufferRoot,
     seg: &SegmentRow,
 ) -> Result<(), StoreError> {
-    if let Ok(abs) = managed_root.resolve_safe_rel_path(&seg.rel_path) {
-        let _ = remove_file_with_retry(&abs);
-    }
+    // Uma divergência pode ser transitória. Preserve o arquivo final para recuperação.
     let part_rel = format!("{}.part", seg.rel_path);
     if let Ok(part_abs) = managed_root.resolve_safe_rel_path(&part_rel) {
         let _ = remove_file_with_retry(&part_abs);
@@ -541,7 +569,7 @@ fn reconcile_exports(
     for exp in active_exports {
         let session_info = exp.session_id.and_then(|sid| sessions.get(&sid));
         let init_ok = session_info.map(|s| s.init_valid).unwrap_or(false);
-        let (pin_count, all_pins_ready) = inspect_export_pins(conn, exp.export_id)?;
+        let (pin_count, all_pins_ready) = inspect_export_pins(conn, exp.export_id, managed_root, options.max_fragment_bytes)?;
 
         match exp.state.as_str() {
             "planning" => {
@@ -1006,23 +1034,26 @@ fn load_active_exports(conn: &Connection) -> Result<Vec<ExportRow>, StoreError> 
     Ok(out)
 }
 
-fn inspect_export_pins(conn: &Connection, export_id: i64) -> Result<(usize, bool), StoreError> {
-    let total: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM export_segments WHERE export_id = ?1",
-        params![export_id],
-        |r| r.get(0),
+fn inspect_export_pins(
+    conn: &Connection, export_id: i64, root: &ManagedBufferRoot, max_bytes: u64,
+) -> Result<(usize, bool), StoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT s.state, s.rel_path, s.checksum FROM export_segments es
+         JOIN segments s ON s.segment_id = es.segment_id WHERE es.export_id = ?1",
     )?;
-    let non_ready: Option<i64> = conn
-        .query_row(
-            "SELECT 1 FROM export_segments es
-             JOIN segments s ON s.segment_id = es.segment_id
-             WHERE es.export_id = ?1 AND s.state <> 'ready'
-             LIMIT 1",
-            params![export_id],
-            |r| r.get(0),
-        )
-        .optional()?;
-    Ok((total.max(0) as usize, non_ready.is_none()))
+    let mut rows = stmt.query([export_id])?;
+    let mut total = 0;
+    let mut intact = true;
+    while let Some(row) = rows.next()? {
+        total += 1;
+        let state: String = row.get(0)?;
+        let rel: String = row.get(1)?;
+        let checksum: Option<String> = row.get(2)?;
+        intact = intact && state == "ready" && root.resolve_safe_rel_path(&rel)
+            .and_then(|p| read_and_verify_file(&p, max_bytes))
+            .is_ok_and(|f| Some(f.file_sha256_hex) == checksum);
+    }
+    Ok((total, intact))
 }
 
 fn is_reparse_or_symlink(meta: &fs::Metadata) -> bool {

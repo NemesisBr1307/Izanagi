@@ -475,6 +475,11 @@ fn two_hour_fifo_time_retention_and_closed_session_cleanup_preserves_foreign_fil
     fs::write(&foreign_file, b"nao apagar").expect("criar arquivo desconhecido");
 
     clock.advance_secs(7_260);
+    // Reiniciar e reservar um fragmento após 2h offline não consome o histórico.
+    let mut restarted = RetentionEngine::new(clock.clone(), Arc::new(FakeVolumeSpaceProvider::new(100_000_000_000)));
+    let resumed = restarted.run_maintenance(&mut index, &cfg, &managed_root, 32_000_000).unwrap();
+    assert_eq!(resumed.segments_evicted_by_time, 0);
+    assert_eq!(index.list_ready_segments_for_session(session_id).unwrap().len(), 120);
     let report2 = retention
         .run_maintenance(&mut index, &cfg, &managed_root, 0)
         .expect("limpar sessão fechada expirada");

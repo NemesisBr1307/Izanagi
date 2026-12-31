@@ -111,24 +111,20 @@ export function applyCoreEventToState(
           storageGenerationVersion += 1;
           needsReconcile = true;
         }
+        const clearSession = genChanged || event.payload.recordingActive === false ||
+          ["armed", "candidate", "disarmed", "closed", "interrupted", "fault"].includes(event.payload.sessionState ?? "");
         nextSnapshot = {
           ...nextSnapshot,
           recordingActive:
             event.payload.recordingActive !== null
               ? event.payload.recordingActive
               : nextSnapshot.recordingActive,
-          activeSessionId:
-            event.payload.sessionId !== null
-              ? event.payload.sessionId
-              : nextSnapshot.activeSessionId,
+          activeSessionId: clearSession ? null : event.payload.sessionId ?? nextSnapshot.activeSessionId,
           activeSessionState:
             event.payload.sessionState !== null
               ? event.payload.sessionState
               : nextSnapshot.activeSessionState,
-          activeGameName:
-            event.payload.activeGameName !== null
-              ? event.payload.activeGameName
-              : nextSnapshot.activeGameName,
+          activeGameName: clearSession ? null : event.payload.activeGameName ?? nextSnapshot.activeGameName,
           storageGeneration:
             event.payload.storageGeneration !== null
               ? event.payload.storageGeneration

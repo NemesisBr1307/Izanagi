@@ -2133,7 +2133,7 @@ impl EngineRuntimeState {
         let new_store = StoreIndex::open(&new_db_path)?;
         if self.fixed_db_path.is_none() {
             crate::store::recover_store(&new_db_path, &new_root,
-                &crate::store::RecoveryOptions::new(self.clock.now_utc_ms())
+                &crate::store::RecoveryOptions::for_boot(self.clock.now_utc_ms())
                     .with_export_root(next.export_root.clone()))?;
         }
         let new_free = self
@@ -2865,7 +2865,7 @@ impl IzanagiEngine {
         if let (Some(path), Some(root)) = (&db_path, &managed_root) {
             crate::store::recover_store(
                 path, root,
-                &crate::store::RecoveryOptions::new(clock.now_utc_ms())
+                &crate::store::RecoveryOptions::for_boot(clock.now_utc_ms())
                     .with_export_root(config.export_root.clone()),
             )?;
         }

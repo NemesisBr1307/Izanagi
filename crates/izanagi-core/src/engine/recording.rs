@@ -76,10 +76,7 @@ impl Sound {
         pts: i64,
         mic_telemetry: Arc<ActiveMicTelemetry>,
     ) -> Result<Self> {
-        let mut mixer = AudioMixer48k::new(mode, c.audio.clone());
-        if run > 1 {
-            mixer.resume_run(run, pts);
-        }
+        let mixer = AudioMixer48k::for_capture_run(mode, c.audio.clone(), run, pts);
         let enc = FourTrackAacEncoderSet::new_windows(AacEncoderConfig {
             bitrate_bps: c.aac_bitrate_bps.try_into()?,
             ..Default::default()
@@ -145,7 +142,7 @@ impl Sound {
         }
         let until = hns_to_audio_48khz(now)? as u64;
         if until.saturating_sub(self.mixer.next_pts_48k()) > 96000 {
-            return Err("atraso de áudio > 2 s".into());
+            return Err(WindowInterrupted.into());
         }
         while self.mixer.next_pts_48k() < until {
             let block = self.mixer.mix_next_block();
@@ -280,7 +277,10 @@ impl Recording {
         config.max_output_width = c.max_width;
         config.max_output_height = c.max_height;
         config.ultrawide_16_9_crop = c.ultrawide_16_9_crop;
-        let wgc = WgcWindowCapturer::start(config)?;
+        let wgc = WgcWindowCapturer::start(config).map_err(|err| {
+            crate::logging::log(format!("Falha ao adquirir janela: {err}"));
+            WindowInterrupted
+        })?;
         if let Some((id, _)) = self.stored {
             db.index
                 .update_session_state(id, SessionDbState::Recording, None, None)?;
@@ -423,7 +423,7 @@ impl Recording {
         if r.started.elapsed() > Duration::from_secs(8)
             && (self.stored.is_none() || now as u64 / 10000 > self.segment_start + 8000)
         {
-            return Err("sem IDR em 8 s".into());
+            return Err(WindowInterrupted.into());
         }
         self.accept(db, encoded)?;
         self.publish(db, false)?;

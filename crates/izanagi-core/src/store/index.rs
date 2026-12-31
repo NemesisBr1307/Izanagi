@@ -473,7 +473,7 @@ impl StoreIndex {
             "PRAGMA foreign_keys = ON;
              PRAGMA busy_timeout = 5000;
              PRAGMA journal_mode = WAL;
-             PRAGMA synchronous = NORMAL;",
+             PRAGMA synchronous = FULL;",
         )?;
 
         migrate(&conn)?;
@@ -482,7 +482,7 @@ impl StoreIndex {
         conn.execute_batch(
             "PRAGMA foreign_keys = ON;
              PRAGMA busy_timeout = 5000;
-             PRAGMA synchronous = NORMAL;",
+             PRAGMA synchronous = FULL;",
         )?;
 
         Ok(Self { conn })
@@ -1147,6 +1147,25 @@ impl StoreIndex {
         &mut self,
         params: &CreateSaveLastParams,
     ) -> Result<ExportRecord, StoreError> {
+        self.insert_save_last(params, ExportDbState::AwaitingTail)
+    }
+
+    /// Grava job e pins na mesma transação. Um histórico selado não aguarda cauda.
+    pub(crate) fn queue_sealed_save_last(
+        &mut self,
+        params: &CreateSaveLastParams,
+    ) -> Result<ExportRecord, StoreError> {
+        if params.ready_segment_ids.is_empty() {
+            return Err(StoreError::Expired("O trecho saiu do buffer durante o salvamento.".into()));
+        }
+        self.insert_save_last(params, ExportDbState::Queued)
+    }
+
+    fn insert_save_last(
+        &mut self,
+        params: &CreateSaveLastParams,
+        state: ExportDbState,
+    ) -> Result<ExportRecord, StoreError> {
         if params.out_ms <= params.in_ms {
             return Err(StoreError::InvalidState(
                 "intervalo SaveLast inválido".to_string(),
@@ -1164,7 +1183,7 @@ impl StoreIndex {
             "INSERT INTO exports (
                 request_key, session_id, game_name, in_ms, out_ms, mode, local_path,
                 state, tail_snapshot_path, created_utc_ms, updated_utc_ms
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'awaiting_tail', ?8, ?9, ?9)",
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?10, ?8, ?9, ?9)",
             params![
                 params.request_key,
                 params.session_id,
@@ -1175,6 +1194,7 @@ impl StoreIndex {
                 params.local_path,
                 params.tail_snapshot_path,
                 params.created_utc_ms,
+                state.as_str(),
             ],
         )?;
         let export_id = tx.last_insert_rowid();
@@ -1197,7 +1217,7 @@ impl StoreIndex {
             out_ms: params.out_ms,
             mode: params.mode.as_str().to_string(),
             local_path: params.local_path.clone(),
-            state: ExportDbState::AwaitingTail,
+            state,
             plan_id: None,
             expires_utc_ms: None,
             tail_snapshot_path: params.tail_snapshot_path.clone(),
@@ -1685,6 +1705,19 @@ impl StoreIndex {
             out.push(r?);
         }
         Ok(out)
+    }
+
+    /// Limite FIFO por tempo de mídia, excluindo pausas e períodos desligados.
+    pub(crate) fn recorded_cutoff(&self, keep_ms: i64) -> Result<Option<i64>, StoreError> {
+        Ok(self.conn.query_row(
+            "SELECT MAX(end_utc_ms) FROM (
+                SELECT end_utc_ms, SUM(SUM(end_ms-start_ms)) OVER (
+                    ORDER BY end_utc_ms DESC ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING
+                ) AS newer_ms
+                FROM segments WHERE state='ready' GROUP BY end_utc_ms
+             ) WHERE newer_ms >= ?1",
+            [keep_ms], |row| row.get(0),
+        )?)
     }
 
     /// Seleciona e marca `'deleting'` o segmento `ready` mais antigo sem pin, dentro de `BEGIN IMMEDIATE` (seção 7.3).

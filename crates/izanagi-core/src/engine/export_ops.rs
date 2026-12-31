@@ -169,20 +169,16 @@ pub(super) fn save_sealed_history(
     let in_ms = out_ms.saturating_sub(u64::from(seconds) * 1000);
     let ready = index.list_ready_segments_for_session(session_id)?;
     let ids = select_ready_segment_ids_for_save_last(&ready, in_ms, out_ms);
-    if ids.is_empty() {
-        return Err(StoreError::Expired("O trecho saiu do buffer durante o salvamento.".into()));
-    }
     let path = crate::media::build_unique_export_path(
         &config.export_root, &game_name, ExportMode::Mixed,
         &crate::media::format_local_timestamp_for_filename(),
     );
-    let job = index.create_save_last_export(&crate::store::CreateSaveLastParams {
+    let job = index.queue_sealed_save_last(&crate::store::CreateSaveLastParams {
         request_key: crate::generate_request_key_hex().map_err(|e| StoreError::Io(e.to_string()))?,
         session_id, game_name, in_ms, out_ms, mode: ExportMode::Mixed,
         local_path: path.to_string_lossy().into_owned(), created_utc_ms: now,
         ready_segment_ids: ids, tail_snapshot_path: None,
     })?;
-    index.promote_awaiting_tail_to_queued(job.export_id, None, &[], now)?;
     Ok(job.export_id)
 }
 

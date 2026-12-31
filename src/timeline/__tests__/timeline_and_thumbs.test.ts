@@ -369,7 +369,17 @@ describe("Miniaturas, deduplicação, LRU 128 itens / 32 MiB e estimativa local 
     expect(state.lastAppliedSeq).toBe(11n);
     expect(state.needsReconcile).toBe(false);
 
-    // Lacuna de sequência (11 -> 15) solicita reconciliação.
+    state = coreSyncReducer(state, {
+      type: "CORE_EVENT",
+      event: { kind: "capture-changed", payload: {
+        seq: "12", recordingActive: true, sessionId: null, sessionState: "armed",
+        activeGameName: null, runNo: null, storageGeneration: "1",
+      } },
+    });
+    expect(state.snapshot!.activeGameName).toBeNull();
+    expect(state.snapshot!.activeSessionId).toBeNull();
+
+    // Lacuna de sequência (12 -> 15) solicita reconciliação.
     state = coreSyncReducer(state, {
       kind: "diagnostic",
       type: "CORE_EVENT",

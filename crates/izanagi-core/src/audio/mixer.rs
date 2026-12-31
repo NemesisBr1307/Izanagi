@@ -172,6 +172,15 @@ pub struct AudioMixer48k {
 }
 
 impl AudioMixer48k {
+    /// Um mixer novo pode começar depois de uma pausa anterior ao primeiro IDR.
+    #[cfg(windows)]
+    pub(crate) fn for_capture_run(mode: AudioCaptureMode, config: AudioMixConfig, run: u32, pts: i64) -> Self {
+        let mut mixer = Self::new(mode, config);
+        mixer.run_no = run;
+        mixer.next_pts_48k = hns_to_audio_48khz(pts.max(0)).unwrap_or_default() as u64;
+        mixer
+    }
+
     pub fn new(capture_mode: AudioCaptureMode, mix_config: AudioMixConfig) -> Self {
         Self {
             capture_mode,

@@ -379,9 +379,15 @@ impl RetentionEngine {
         // 4a) Limpeza FIFO por janela de retenção (somente quando o relógio UTC não saltou).
         if !self.utc_expiry_suspended {
             let retention_ms = (config.retention_secs as i64).saturating_mul(1_000);
-            let cutoff_utc_ms = curr_utc_ms.saturating_sub(retention_ms);
+            // Ao reservar para a captura, só tempo gravado consome retenção.
+            // Manutenção explícita por idade conserva a política UTC.
+            let cutoff = if upcoming_reserve_bytes > 0 {
+                index.recorded_cutoff(retention_ms)?
+            } else {
+                Some(curr_utc_ms.saturating_sub(retention_ms))
+            };
 
-            loop {
+            while let Some(cutoff_utc_ms) = cutoff {
                 let expired_now = self.plans.collect_expired_plan_ids();
                 let Some(seg) =
                     index.select_and_mark_deleting_oldest(&expired_now, Some(cutoff_utc_ms))?
