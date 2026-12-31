@@ -257,7 +257,9 @@ mod win_mic {
     use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
     use windows::Win32::Foundation::{E_ACCESSDENIED, RPC_E_CHANGED_MODE};
     use windows::Win32::Media::Audio::{
-        eCapture, eCommunications, eConsole, IAudioCaptureClient, IAudioClient, IMMDevice,
+        eCapture, eCommunications, eConsole, eRender, IAudioCaptureClient, IAudioClient,
+        IAudioRenderClient, IMMDevice, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
+        AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
         IMMDeviceEnumerator, MMDeviceEnumerator, AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY,
         AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR, AUDCLNT_SHAREMODE_SHARED,
         DEVICE_STATE_ACTIVE, WAVEFORMATEX, WAVEFORMATEXTENSIBLE,
