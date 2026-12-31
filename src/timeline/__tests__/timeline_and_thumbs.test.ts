@@ -16,7 +16,7 @@ import {
   applyTrimInDrag,
   applyTrimOutDrag,
   applyTrimRangeShift,
-  computeFitZoomMsPerPx, pendingRecordingMs, thumbnailSpans,
+  computeFitZoomMsPerPx, pendingRecordingMs, thumbnailCellWidth, thumbnailSpans,
   computeTrimHandleHitboxes,
   createClipAroundPlayhead,
   DEFAULT_CLIP_SELECTION_MS,
@@ -146,7 +146,7 @@ describe("Seleção, atalhos (C, [, ]), hitboxes >= 16 px e zoom ancorado (porta
   });
 });
 
-describe("Miniaturas, deduplicação, LRU 128 itens / 16 MiB e estimativa local (portado de preview.rs)", () => {
+describe("Miniaturas, deduplicação, LRU 128 itens / 32 MiB e estimativa local (portado de preview.rs)", () => {
   it("amostra miniaturas únicas sobre 20+ min e usa lacuna neutra (null) sem repetir imagem", () => {
     const manifest: PlaybackManifestDto = {
       storageGeneration: "1",
@@ -203,9 +203,17 @@ describe("Miniaturas, deduplicação, LRU 128 itens / 16 MiB e estimativa local 
     expect(tail).toBe(1500);
     expect(pendingRecordingMs(false, 10_000, 11_500)).toBe(0);
     expect(computeFitZoomMsPerPx(2000, 1280)).toBe(1.5625);
-    const spans = thumbnailSpans(axis,thumbs,0,1_250_000+tail,12);
-    expect(spans[0].left).toBe(0);
-    expect(spans.every(s=>s.right<=1_250_000 && s.left===Number(s.thumbnail.timestampMs))).toBe(true);
+    expect(thumbnailCellWidth(64)).toBe(114);
+    expect(thumbnailCellWidth(90)).toBe(160);
+    const spans = thumbnailSpans(axis, thumbs, 0, 1_250_000 + tail, 100, 64);
+    expect(spans[0]).toMatchObject({ left: 0, right: 11400, widthPx: 114 });
+    expect(spans[0].thumbnail.timestampMs).toBe("6000"); // centro em 5700
+    expect(spans.at(-1)?.right).toBe(1_250_000);
+    expect(spans.at(-1)?.widthPx).toBe(114);
+    expect(spans.every((s, i) => !i || spans[i-1].right === s.left)).toBe(true);
+    expect(thumbnailSpans(axis, thumbs, 1_250_000, 1_251_500, 10, 64)).toEqual([]);
+    const zoomed = thumbnailSpans(axis, thumbs.slice(0, 1), 0, 2500, 10, 64);
+    expect(zoomed.map(s => s.thumbnail.thumbnailId)).toEqual(["1", "1", "1"]);
 
     const sampled = sampleVisibleThumbnailCells(axis, thumbs, 0, 1_250_000, 12);
     expect(sampled).toHaveLength(12);
@@ -222,22 +230,25 @@ describe("Miniaturas, deduplicação, LRU 128 itens / 16 MiB e estimativa local 
     expect(sparseCells[11].thumbnail).toBeNull();
   });
 
-  it("impõe teto estrito de 128 itens ou 16 MiB (width*height*4) no LRU de miniaturas", () => {
-    // 1) Teto por contagem (128 itens com 160x90x4 = 57.600 B -> ~7,3 MiB).
+  it("impõe teto estrito de 128 itens ou 32 MiB (width*height*4) no LRU de miniaturas", () => {
+    // 1) Teto por contagem (128 itens com 320x180x4 = 230.400 B).
     const countLru = new ThumbnailUiLruCache(THUMB_LRU_MAX_ITEMS, THUMB_LRU_MAX_BYTES);
     for (let i = 1; i <= 150; i += 1) {
-      countLru.touch(String(i), `/v1/1/42/thumbs/${i}.jpg`, 160, 90);
+      countLru.touch(String(i), `/v1/1/42/thumbs/${i}.jpg`, 320, 180);
       expect(countLru.size).toBeLessThanOrEqual(THUMB_LRU_MAX_ITEMS);
       expect(countLru.decodedBytes).toBeLessThanOrEqual(THUMB_LRU_MAX_BYTES);
     }
     expect(countLru.size).toBe(128);
+    expect(countLru.decodedBytes).toBe(128 * 320 * 180 * 4);
+    countLru.touch("150", "legacy", 160, 90);
+    expect(countLru.decodedBytes).toBe((127 * 320 * 180 + 160 * 90) * 4);
     expect(countLru.has("1")).toBe(false);
     expect(countLru.has("150")).toBe(true);
 
-    // 2) Teto por bytes decodificados (16 MiB atingido bem antes de 128 itens com 1024x1024x4 = 4 MiB).
+    // 2) Teto por bytes decodificados (32 MiB atingido bem antes de 128 itens com 2048x1024x4 = 8 MiB).
     const byteLru = new ThumbnailUiLruCache(THUMB_LRU_MAX_ITEMS, THUMB_LRU_MAX_BYTES);
     for (let i = 1; i <= 6; i += 1) {
-      byteLru.touch(String(i), `/v1/1/42/thumbs/${i}.jpg`, 1024, 1024);
+      byteLru.touch(String(i), `/v1/1/42/thumbs/${i}.jpg`, 2048, 1024);
       expect(byteLru.decodedBytes).toBeLessThanOrEqual(THUMB_LRU_MAX_BYTES);
     }
     expect(byteLru.size).toBe(4);

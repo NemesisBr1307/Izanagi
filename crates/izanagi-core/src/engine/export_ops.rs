@@ -55,7 +55,7 @@ pub struct SuggestedGameInfo {
     pub has_audio_activity: bool,
 }
 
-/// Descritor leve de uma miniatura 160×90 retornado por consultas de timeline.
+/// Descritor leve de uma miniatura 320×180 retornado por consultas de timeline.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ThumbnailDescriptor {
     pub thumbnail_id: i64,
@@ -158,6 +158,32 @@ pub fn filter_candidate_segments_for_plan(
     } else {
         filtered
     }
+}
+
+pub(super) fn save_sealed_history(
+    index: &mut StoreIndex, config: &AppConfig, seconds: u32, now: i64,
+) -> Result<i64, StoreError> {
+    let (session_id, game_name, out_ms) = index.save_last_target()?.ok_or_else(||
+        StoreError::InvalidState(format!("Ainda não há nenhuma gravação disponível para salvar os últimos {seconds} s."))
+    )?;
+    let in_ms = out_ms.saturating_sub(u64::from(seconds) * 1000);
+    let ready = index.list_ready_segments_for_session(session_id)?;
+    let ids = select_ready_segment_ids_for_save_last(&ready, in_ms, out_ms);
+    if ids.is_empty() {
+        return Err(StoreError::Expired("O trecho saiu do buffer durante o salvamento.".into()));
+    }
+    let path = crate::media::build_unique_export_path(
+        &config.export_root, &game_name, ExportMode::Mixed,
+        &crate::media::format_local_timestamp_for_filename(),
+    );
+    let job = index.create_save_last_export(&crate::store::CreateSaveLastParams {
+        request_key: crate::generate_request_key_hex().map_err(|e| StoreError::Io(e.to_string()))?,
+        session_id, game_name, in_ms, out_ms, mode: ExportMode::Mixed,
+        local_path: path.to_string_lossy().into_owned(), created_utc_ms: now,
+        ready_segment_ids: ids, tail_snapshot_path: None,
+    })?;
+    index.promote_awaiting_tail_to_queued(job.export_id, None, &[], now)?;
+    Ok(job.export_id)
 }
 
 /// Seleciona os segmentos `ready` que intersectam `[in_ms, out_ms)` para `SaveLast`,

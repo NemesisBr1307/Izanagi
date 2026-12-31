@@ -12,7 +12,7 @@ pub mod store;
 pub use capture::{
     compute_nv12_output_dimensions, compute_sparse_sample_points, compute_ultrawide_16_9_crop,
     copy_bgra_rows_with_pitch, is_bgra_sample_all_zero, is_wgc_yellow_border_mandatory,
-    mft_matches_vendor, plan_gpu_bgra_to_nv12, plan_gpu_thumbnail_160x90, probe_capabilities,
+    mft_matches_vendor, plan_gpu_bgra_to_nv12, plan_gpu_thumbnail_320x180, probe_capabilities,
     select_h264_encoder_candidates, vendor_name, verify_win32_mf_bindings_compile, Capabilities,
     CapabilityProbeStatus, CaptureError, CaptureHealthAction, CaptureHealthMonitor,
     CapturePauseTrigger, CaptureSource, CaptureSourceKind, CapturedFrameMeta, CapturedGpuFrame,

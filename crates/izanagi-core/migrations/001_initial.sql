@@ -5,14 +5,14 @@ PRAGMA busy_timeout = 5000;
 
 BEGIN IMMEDIATE;
 
-CREATE TABLE games (
+CREATE TABLE IF NOT EXISTS games (
   game_id INTEGER PRIMARY KEY,
   exe_key TEXT NOT NULL UNIQUE,
   display_name TEXT NOT NULL,
   color_rgb INTEGER NOT NULL CHECK(color_rgb BETWEEN 0 AND 16777215)
 );
 
-CREATE TABLE sessions (
+CREATE TABLE IF NOT EXISTS sessions (
   session_id INTEGER PRIMARY KEY AUTOINCREMENT,
   game_id INTEGER NOT NULL REFERENCES games(game_id),
   root_path TEXT NOT NULL,
@@ -31,12 +31,12 @@ CREATE TABLE sessions (
   UNIQUE(root_path, init_path)
 );
 
-CREATE UNIQUE INDEX one_active ON sessions((1))
+CREATE UNIQUE INDEX IF NOT EXISTS one_active ON sessions((1))
   WHERE state IN ('recording','paused');
-CREATE INDEX sessions_time ON sessions(started_utc_ms, session_id);
-CREATE INDEX sessions_game ON sessions(game_id, started_utc_ms);
+CREATE INDEX IF NOT EXISTS sessions_time ON sessions(started_utc_ms, session_id);
+CREATE INDEX IF NOT EXISTS sessions_game ON sessions(game_id, started_utc_ms);
 
-CREATE TABLE segments (
+CREATE TABLE IF NOT EXISTS segments (
   segment_id INTEGER PRIMARY KEY AUTOINCREMENT,
   session_id INTEGER NOT NULL REFERENCES sessions ON DELETE CASCADE,
   seq INTEGER NOT NULL CHECK(seq >= 0),
@@ -61,11 +61,11 @@ CREATE TABLE segments (
   UNIQUE(session_id, segment_id)
 );
 
-CREATE INDEX seg_range ON segments(session_id, start_ms, end_ms);
-CREATE INDEX seg_fifo ON segments(state, end_utc_ms, segment_id);
-CREATE INDEX seg_utc ON segments(state, start_utc_ms, segment_id, end_utc_ms);
+CREATE INDEX IF NOT EXISTS seg_range ON segments(session_id, start_ms, end_ms);
+CREATE INDEX IF NOT EXISTS seg_fifo ON segments(state, end_utc_ms, segment_id);
+CREATE INDEX IF NOT EXISTS seg_utc ON segments(state, start_utc_ms, segment_id, end_utc_ms);
 
-CREATE TABLE discord_voice_events (
+CREATE TABLE IF NOT EXISTS discord_voice_events (
   event_id INTEGER PRIMARY KEY AUTOINCREMENT,
   session_id INTEGER NOT NULL REFERENCES sessions ON DELETE CASCADE,
   segment_id INTEGER NOT NULL,
@@ -80,11 +80,11 @@ CREATE TABLE discord_voice_events (
     REFERENCES segments(session_id, segment_id) ON DELETE CASCADE
 );
 
-CREATE INDEX voice_time ON discord_voice_events(session_id, timestamp_ms, event_id);
-CREATE INDEX voice_user ON discord_voice_events(session_id, user_id, timestamp_ms);
-CREATE INDEX voice_seg ON discord_voice_events(segment_id);
+CREATE INDEX IF NOT EXISTS voice_time ON discord_voice_events(session_id, timestamp_ms, event_id);
+CREATE INDEX IF NOT EXISTS voice_user ON discord_voice_events(session_id, user_id, timestamp_ms);
+CREATE INDEX IF NOT EXISTS voice_seg ON discord_voice_events(segment_id);
 
-CREATE TABLE thumbnails (
+CREATE TABLE IF NOT EXISTS thumbnails (
   thumbnail_id INTEGER PRIMARY KEY,
   segment_id INTEGER NOT NULL REFERENCES segments ON DELETE CASCADE,
   timestamp_ms INTEGER NOT NULL CHECK(timestamp_ms >= 0),
@@ -95,7 +95,7 @@ CREATE TABLE thumbnails (
   UNIQUE(segment_id, timestamp_ms)
 );
 
-CREATE TABLE exports (
+CREATE TABLE IF NOT EXISTS exports (
   export_id INTEGER PRIMARY KEY AUTOINCREMENT,
   request_key TEXT NOT NULL UNIQUE,
   session_id INTEGER REFERENCES sessions ON DELETE SET NULL,
@@ -133,25 +133,25 @@ CREATE TABLE exports (
     (drive_file_id IS NOT NULL AND web_view_link IS NOT NULL))
 );
 
-CREATE INDEX export_queue ON exports(upload_state, retry_utc_ms);
-CREATE INDEX exports_session ON exports(session_id);
-CREATE INDEX plans_expiry ON exports(state, expires_utc_ms);
+CREATE INDEX IF NOT EXISTS export_queue ON exports(upload_state, retry_utc_ms);
+CREATE INDEX IF NOT EXISTS exports_session ON exports(session_id);
+CREATE INDEX IF NOT EXISTS plans_expiry ON exports(state, expires_utc_ms);
 
-CREATE TABLE export_segments (
+CREATE TABLE IF NOT EXISTS export_segments (
   export_id INTEGER NOT NULL REFERENCES exports ON DELETE CASCADE,
   segment_id INTEGER NOT NULL REFERENCES segments ON DELETE RESTRICT,
   PRIMARY KEY(export_id, segment_id)
 );
 
-CREATE INDEX pinned ON export_segments(segment_id);
+CREATE INDEX IF NOT EXISTS pinned ON export_segments(segment_id);
 
-CREATE TRIGGER release_terminal_pins AFTER UPDATE OF state ON exports
+CREATE TRIGGER IF NOT EXISTS release_terminal_pins AFTER UPDATE OF state ON exports
 WHEN NEW.state IN ('local_ready','failed','cancelled')
 BEGIN
   DELETE FROM export_segments WHERE export_id = NEW.export_id;
 END;
 
-CREATE TRIGGER validate_pin BEFORE INSERT ON export_segments
+CREATE TRIGGER IF NOT EXISTS validate_pin BEFORE INSERT ON export_segments
 WHEN NOT EXISTS (
   SELECT 1 FROM exports e JOIN segments s ON e.session_id = s.session_id
   WHERE e.export_id = NEW.export_id AND s.segment_id = NEW.segment_id
@@ -161,12 +161,12 @@ BEGIN
   SELECT RAISE(ABORT, 'invalid pin');
 END;
 
-CREATE TRIGGER immutable_pin BEFORE UPDATE ON export_segments
+CREATE TRIGGER IF NOT EXISTS immutable_pin BEFORE UPDATE ON export_segments
 BEGIN
   SELECT RAISE(ABORT, 'replace pin transactionally');
 END;
 
-CREATE TABLE drive_folders (
+CREATE TABLE IF NOT EXISTS drive_folders (
   account_key TEXT NOT NULL,
   parent_id TEXT NOT NULL,
   folder_name TEXT NOT NULL,

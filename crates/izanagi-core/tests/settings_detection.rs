@@ -41,6 +41,7 @@ fn make_snapshot(
         client_rect: window_rect,
         monitor,
         style: WindowStyleFlags {
+            extended_style: 0,
             is_visible: true,
             is_minimized: false,
             is_cloaked: false,
@@ -195,4 +196,25 @@ fn library_graphics_and_exclusions() {
             ..
         }
     ));
+}
+
+#[test]
+fn overlays_and_system_apps_do_not_become_games_via_graphics_or_catalog() {
+    let rules = DetectionRules::new(false, false, &[], &[], &[]);
+    for exe in [r"C:\Windows\System32\util.exe", r"C:\WINDOWS\SysWOW64\other.exe",
+                "SnippingTool.exe", "ScreenClippingHost.exe", "Desktop Duck.exe",
+                r"C:\Apps\Microsoft.ScreenSketch_10\capture.exe"] {
+        let snap = make_snapshot(exe, "Overlay", true, ModuleProbeStatus::Loaded(vec!["dxgi.dll".into()]), true);
+        assert!(matches!(rules.evaluate(&snap), DetectionDecision::Rejected(_)));
+        let explicit = DetectionRules::new(false, false, &[exe.to_owned()], &[], &[]);
+        assert!(matches!(explicit.evaluate(&snap), DetectionDecision::Authorized { .. }));
+    }
+    let mut pet = make_snapshot("pet.exe", "Pet", true, ModuleProbeStatus::Loaded(vec!["d3d11.dll".into()]), true);
+    for style in [0x80, 0x0800_0000, 0x20, 0x0008_0000] {
+        pet.style.extended_style = style;
+        assert!(matches!(rules.evaluate(&pet), DetectionDecision::Rejected(_)));
+    }
+    pet.style.extended_style = 0;
+    pet.client_rect = RectPx::from_size(200, 180);
+    assert!(matches!(rules.evaluate(&pet), DetectionDecision::Rejected(_)));
 }

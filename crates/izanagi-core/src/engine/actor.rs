@@ -774,6 +774,9 @@ impl DaemonActor {
             }
         } else if matches!(self.state, DaemonState::Candidate(_)) {
             self.state = DaemonState::Armed;
+        } else if let DaemonState::Paused(paused) = &mut self.state {
+            // Sem janela em foco não há estabilidade contínua de um novo jogo.
+            paused.pending_switch = None;
         }
 
         self.check_pause_resource_release(effects);

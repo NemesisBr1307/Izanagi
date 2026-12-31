@@ -94,29 +94,7 @@ pub fn boot(opts: &RuntimeBootOptions) -> Result<Boot> {
     };
     config.validate()?;
     fs::create_dir_all(&config.export_root)?;
-    let pointer = home.join("buffer-id");
-    let root = if pointer.try_exists()? {
-        let id = fs::read_to_string(&pointer)?;
-        let trimmed = id.trim();
-        if trimmed.len() > 64
-            || trimmed.is_empty()
-            || !trimmed
-                .bytes()
-                .all(|v| v.is_ascii_hexdigit() || v == b'-')
-        {
-            return Err("identificador de buffer inválido".into());
-        }
-        let dir = config.buffer_root.join(BUFFER_SUBDIR).join(trimmed);
-        if dir.try_exists()? {
-            ManagedBufferRoot::open_existing(&dir)?
-        } else {
-            ManagedBufferRoot::initialize(&config.buffer_root, Some(trimmed))?
-        }
-    } else {
-        let root = ManagedBufferRoot::initialize(&config.buffer_root, None)?;
-        fs::write(pointer, &root.marker().buffer_uuid)?;
-        root
-    };
+    let root = ManagedBufferRoot::configured(&config.buffer_root, Some(&home))?;
     let db = opts
         .db_path
         .clone()
@@ -387,12 +365,14 @@ pub fn record(
                 qpc,
                 &mut effects,
             );
-            if let (Some(r), Some(effect)) = (&mut rec, effects.pop()) {
-                if let Err(e) = r.save(&mut db, effect) {
-                    router.set_capture_diagnostic(Some(e.to_string()));
-                }
-            } else {
-                router.set_capture_diagnostic(Some("SaveLast sem sessão disponível".into()));
+            let saved = match (&mut rec, effects.pop()) {
+                (Some(r), Some(effect)) if r.has_open_media() => r.save(&mut db, effect),
+                _ => super::export_ops::save_sealed_history(
+                    &mut db.index, actor.config(), secs, clock.now_utc_ms(),
+                ).map(|_| ()).map_err(Into::into),
+            };
+            if let Err(err) = saved {
+                router.set_capture_diagnostic(Some(err.to_string()));
             }
         }
 
@@ -505,9 +485,8 @@ pub fn record(
             if let Err(e) = db.reconcile_tails(&mut waits) {
                 router.set_capture_diagnostic(Some(e.to_string()));
             }
-            if let Err(e) = db.reserve(actor.config(), 0) {
-                router.set_capture_diagnostic(Some(e.to_string()));
-            }
+            // FIFO só reserva espaço ao iniciar/publicar mídia. Boot ocioso
+            // não pode expirar o histórico por tempo de máquina desligada.
         }
 
         if !armed || Instant::now() < retry {
@@ -692,6 +671,18 @@ pub fn record(
             diag_auto_clear.reset();
             crate::logging::log(format!("Erro no loop de captura/detecção: {e}"));
             router.set_capture_diagnostic(Some(e.to_string()));
+            if e.is::<super::recording::WindowInterrupted>() && actor.active_session().is_some() {
+                actor.handle(DaemonEvent::SourceLost);
+                if let Some(r) = &mut rec {
+                    if r.pause(&mut db).is_ok() {
+                        let name = actor.paused_session().map(|s| s.identity.display_name.clone());
+                        router.set_active_session_info(name, Some(actor.state().label().into()));
+                        retry = Instant::now() + Duration::from_millis(750);
+                        next = retry;
+                        continue;
+                    }
+                }
+            }
             if let Some(r) = rec.take() {
                 let _ = r.close(&mut db);
             }

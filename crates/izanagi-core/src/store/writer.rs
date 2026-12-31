@@ -41,6 +41,59 @@ pub struct ManagedBufferRoot {
 }
 
 impl ManagedBufferRoot {
+    /// O ponteiro só vale dentro da raiz configurada. Versões antigas criavam
+    /// um UUID por execução; sem ponteiro, prefira o último índice com mídia.
+    pub(crate) fn configured(base: &Path, home: Option<&Path>) -> Result<Self, StoreError> {
+        validate_base_root_path(base)?;
+        fs::create_dir_all(base).map_err(map_io_or_offline)?;
+        ensure_not_reparse_or_symlink(base)?;
+        let container = base.join(BUFFER_SUBDIR);
+        fs::create_dir_all(&container).map_err(map_io_or_offline)?;
+        ensure_not_reparse_or_symlink(&container)?;
+        let pointer = home.map(|h| h.join("buffer-id"));
+        let preferred = match pointer.as_ref().map(fs::read_to_string).transpose() {
+            Ok(v) => v.map(|s| s.trim().to_owned()).filter(|s| validate_uuid_segment(s).is_ok()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(map_io_or_offline(e)),
+        };
+        let mut candidates = Vec::new();
+        for entry in fs::read_dir(&container).map_err(map_io_or_offline)? {
+            let dir = entry.map_err(map_io_or_offline)?.path();
+            if !dir.is_dir() || ensure_not_reparse_or_symlink(&dir).is_err() {
+                continue;
+            }
+            let db = dir.join("index.sqlite");
+            if !db.try_exists().map_err(map_io_or_offline)? {
+                continue;
+            }
+            ensure_not_reparse_or_symlink(&db)?;
+            let root = Self::open_existing(&dir)?;
+            let uuid = &root.marker.buffer_uuid;
+            if dir.file_name() != Some(std::ffi::OsStr::new(uuid)) {
+                return Err(StoreError::IntegrityFailure("Identificador do buffer divergente".into()));
+            }
+            if Some(uuid) == preferred.as_ref() {
+                return Ok(root);
+            }
+            candidates.push(root);
+        }
+        let mut ranked = Vec::new();
+        for root in candidates {
+            let index = StoreIndex::open_read_only(&root.dir.join("index.sqlite"))?;
+            let last = index.ready_segments_summary()?.2.map(|(_, end)| end);
+            ranked.push(((last, index.count_exports()?, root.dir.clone()), root));
+        }
+        let root = match ranked.into_iter().max_by(|a, b| a.0.cmp(&b.0)) {
+            Some((_, root)) => root,
+            None => Self::initialize(base, preferred.as_deref())?,
+        };
+        if let Some(path) = pointer {
+            fs::create_dir_all(path.parent().unwrap()).map_err(map_io_or_offline)?;
+            fs::write(path, &root.marker.buffer_uuid).map_err(map_io_or_offline)?;
+        }
+        Ok(root)
+    }
+
     /// Inicializa ou reabre `<base_root>/IzanagiBuffer/<uuid>/`, gravando o marcador de posse
     /// com escrita atômica + `sync_all`.
     pub fn initialize(base_root: &Path, explicit_uuid: Option<&str>) -> Result<Self, StoreError> {

@@ -1246,7 +1246,10 @@ pub fn save_last(
             },
             CORE_CALL_TIMEOUT,
         )
-        .map_err(|e| e.to_string())?
+        .map_err(|e| match e {
+            izanagi_core::CoreError::InvalidState { message } => message,
+            other => other.to_string(),
+        })?
     {
         CommandReply::SaveLastAccepted { seconds, upload } => Ok(SaveLastDto { seconds, upload }),
         _ => Err("resposta inesperada do núcleo em save_last".to_string()),

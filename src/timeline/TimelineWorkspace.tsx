@@ -40,7 +40,6 @@ import {
   clamp,
   computeFitZoomMsPerPx,
   computeRulerTicks,
-  computeThumbnailCellCount,
   computeTrimHandleHitboxes,
   createClipAroundPlayhead,
   estimateSelectionBytesLocal,
@@ -126,6 +125,8 @@ export function TimelineWorkspace({
   const [scrollMs, setScrollMs] = useState(0);
   const [draggingHandle, setDraggingHandle] = useState<"in" | "out" | "playhead" | null>(null);
 
+  const stripRef = useRef<HTMLDivElement>(null);
+  const [stripHeight, setStripHeight] = useState(64);
   const thumbLruRef = useRef(new ThumbnailUiLruCache());
   const thumbQueryNonceRef = useRef(0);
   const prevSessionRef = useRef<string | null>(null);
@@ -146,6 +147,14 @@ export function TimelineWorkspace({
       if (w && w > 0) setViewportWidthPx(w);
     });
     obs.observe(el);
+    const strip = stripRef.current;
+    if (strip) {
+      const heights = new ResizeObserver(([entry]) => {
+        if (entry.contentRect.height > 0) setStripHeight(entry.contentRect.height);
+      });
+      heights.observe(strip);
+      return () => { obs.disconnect(); heights.disconnect(); };
+    }
     return () => obs.disconnect();
   }, [axis?.sessionId, Boolean(axis?.segments.length)]);
 
@@ -376,33 +385,10 @@ export function TimelineWorkspace({
     return () => window.clearTimeout(timer);
   }, [runtimeAvailable, axis, minVisualMs, maxVisualMs, viewStartMs, sealedViewEnd]);
 
-  const cellCount = useMemo(
-    () => computeThumbnailCellCount(viewportWidthPx),
-    [viewportWidthPx]
-  );
-
   const sampledCells = useMemo(() => {
-    if (!axis || axis.segments.length === 0) return [];
-    const cells = thumbnailSpans(
-      axis,
-      thumbnails,
-      viewStartMs,
-      sealedViewEnd,
-      cellCount
-    );
-    const lru = thumbLruRef.current;
-    for (const cell of cells) {
-      if (cell.thumbnail && cell.resolvedUrl) {
-        lru.touch(
-          cell.thumbnail.thumbnailId,
-          cell.resolvedUrl,
-          cell.thumbnail.width,
-          cell.thumbnail.height
-        );
-      }
-    }
-    return cells;
-  }, [axis, thumbnails, viewStartMs, sealedViewEnd, cellCount]);
+    if (!axis || !axis.segments.length) return [];
+    return thumbnailSpans(axis, thumbnails, viewStartMs, sealedViewEnd, msPerPx, stripHeight);
+  }, [axis, thumbnails, viewStartMs, sealedViewEnd, msPerPx, stripHeight]);
 
   const fallbackThumbUrl = useMemo(() => {
     const firstWithThumb = sampledCells.find((c) => c.resolvedUrl);
@@ -875,15 +861,18 @@ export function TimelineWorkspace({
 
             {/* Faixa interativa de miniaturas, pausas, seleção e playhead */}
             <div
+              ref={stripRef}
               role="region"
               aria-label="Linha do tempo de gravação"
               className="relative mt-1 h-16 select-none bg-bg-base"
             >
-              {sampledCells.map(cell => (
-                <img key={cell.thumbnail.thumbnailId} src={cell.resolvedUrl} alt="" crossOrigin="anonymous"
-                  draggable={false} loading="lazy" className="absolute inset-y-0 h-full object-cover opacity-85"
-                  style={{left:visualMsToPx(cell.left),width:(cell.right-cell.left)/msPerPx}}/>
-              ))}
+              <div className="absolute inset-y-0 left-0 overflow-hidden pointer-events-none"
+                style={{ width: clamp(visualMsToPx(maxVisualMs), 0, viewportWidthPx) }}>
+                {sampledCells.map(cell => (
+                  <StripImage key={cell.left} item={cell.thumbnail} url={cell.resolvedUrl}
+                    cache={thumbLruRef.current} left={visualMsToPx(cell.left)} width={cell.widthPx} />
+                ))}
+              </div>
 
               {/* Faixa expirada pelo FIFO (se minVisualMs > viewStartMs) */}
               {minVisualMs > viewStartMs && (
@@ -1133,4 +1122,29 @@ export function TimelineWorkspace({
       </section>
     </main>
   );
+}
+
+function StripImage({ item, url, cache, left, width }: {
+  item: ThumbnailItemDto; url: string; cache: ThumbnailUiLruCache; left: number; width: number;
+}) {
+  const ref = useRef<HTMLImageElement>(null);
+  const { thumbnailId, width: w, height: h } = item;
+  useEffect(() => {
+    let cancelled = false;
+    let src: string | undefined;
+    const img = ref.current;
+    cache.load(item, url).then(blob => {
+      if (img && !cancelled) {
+        src = URL.createObjectURL(blob);
+        img.src = src;
+      }
+    }).catch(() => { /* O FIFO pode remover um quadro entre a consulta e a leitura. */ });
+    return () => {
+      cancelled = true;
+      img?.removeAttribute("src");
+      if (src) URL.revokeObjectURL(src);
+    };
+  }, [cache, url, thumbnailId, w, h]);
+  return <img ref={ref} alt="" draggable={false}
+    className="absolute inset-y-0 h-full max-w-none object-cover opacity-85" style={{ left, width }} />;
 }

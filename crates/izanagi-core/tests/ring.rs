@@ -169,7 +169,7 @@ fn schema_wal_triggers_and_awaiting_tail_invariants() {
     let db_path = tmp.path().join("index.sqlite");
     let mut index = StoreIndex::open(&db_path).expect("abrir índice SQLite");
 
-    assert_eq!(index.user_version().unwrap(), 1);
+    assert_eq!(index.user_version().unwrap(), 2);
     assert_eq!(index.journal_mode().unwrap().to_ascii_lowercase(), "wal");
     assert!(index.foreign_keys_enabled().unwrap());
     index.quick_check().expect("PRAGMA quick_check deve passar");

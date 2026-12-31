@@ -17,7 +17,7 @@ pub use health::{
 };
 pub use processor::{
     compute_nv12_output_dimensions, copy_bgra_rows_with_pitch, plan_gpu_bgra_to_nv12,
-    plan_gpu_thumbnail_160x90, GpuConvertPlan, ThumbnailDownscalePlan, ThumbnailGpuPollOutcome,
+    plan_gpu_thumbnail_320x180, GpuConvertPlan, ThumbnailDownscalePlan, ThumbnailGpuPollOutcome,
     ThumbnailGpuSubmitOutcome, ThumbnailSlotMeta, THUMBNAIL_HEIGHT, THUMBNAIL_STAGING_SLOT_COUNT,
     THUMBNAIL_WIDTH,
 };

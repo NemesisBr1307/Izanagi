@@ -2,7 +2,7 @@ use crate::media::{
     bytes_to_hex, parse_and_verify_fragment_m4s, validate_init_segment, AudioTrimMap,
     FRAGMENT_METADATA_VERSION,
 };
-use crate::store::index::{StoreError, MIGRATION_001_SQL};
+use crate::store::index::{migrate, StoreError};
 use crate::store::writer::{
     remove_dir_if_empty, remove_file_with_retry, ManagedBufferRoot, MAX_FRAGMENT_BYTES,
     OWNERSHIP_MARKER_FILENAME,
@@ -56,7 +56,7 @@ pub struct RecoveryReport {
     pub segments_writing_discarded: usize,
     pub segments_ready_verified: usize,
     pub segments_ready_corrupted_or_missing: usize,
-    pub orphan_thumbnails_removed: usize,
+    pub missing_thumbnails: usize,
     pub awaiting_tail_promoted_to_queued: usize,
     pub awaiting_tail_failed: usize,
     pub remuxing_requeued: usize,
@@ -111,13 +111,10 @@ struct ExportRow {
 /// 4. Finaliza segmentos `deleting` pendentes.
 /// 5. Reconcilia segmentos `writing` (promovendo a `ready` somente se o `.m4s` final existir e passar
 ///    integralmente na validação BMFF + caixa `uuid` + SHA-256 + `config_hash`, ou descartando).
-/// 6. Revalida todos os segmentos `ready` no disco via `parse_and_verify_fragment_m4s`, comparando
-///    `IZANAGI_FRAGMENT_UUID`, SHA-256 e todos os metadados com o SQLite; segmentos corrompidos,
-///    truncados ou divergentes têm o arquivo removido e são marcados `lost`.
+/// 6. Revalida todos os segmentos `ready` no disco via `parse_and_verify_fragment_m4s`, apenas para diagnóstico.
 /// 7. Reconcilia jobs `awaiting_tail` (`SaveLast`), `remuxing`, `queued` e `planning` restantes,
 ///    sem jamais exportar clipe truncado silenciosamente quando a cauda estiver ausente/corrompida.
-/// 8. Remove pins órfãos defensivamente, remove arquivos órfãos/parciais gerenciados (`.m4s`, `.part`,
-///    `.tmp`, `.jpg` órfãos) preservando o marcador e arquivos de terceiros, e limpa sessões vazias.
+/// 8. Remove pins órfãos defensivamente, limpa temporários e sessões vazias.
 pub fn recover_store(
     db_path: &Path,
     managed_root: &ManagedBufferRoot,
@@ -176,7 +173,7 @@ pub fn recover_store(
         verify_ready_segments(&mut conn, managed_root, &sessions, options.max_fragment_bytes)?;
     report.segments_ready_verified = ready_ok;
     report.segments_ready_corrupted_or_missing = ready_bad;
-    report.orphan_thumbnails_removed = missing_thumbs;
+    report.missing_thumbnails = missing_thumbs;
 
     // 6) Reconcilia segmentos em `state = 'writing'`.
     let (writing_recovered, writing_discarded) =
@@ -216,14 +213,7 @@ fn open_recovery_connection(db_path: &Path) -> Result<Connection, StoreError> {
          PRAGMA journal_mode = WAL;
          PRAGMA synchronous = NORMAL;",
     )?;
-    let user_version: i64 = conn.query_row("PRAGMA user_version;", [], |r| r.get(0))?;
-    if user_version == 0 {
-        conn.execute_batch(MIGRATION_001_SQL)?;
-    } else if user_version != 1 {
-        return Err(StoreError::IntegrityFailure(format!(
-            "user_version SQLite incompatível na recuperação: {user_version}"
-        )));
-    }
+    migrate(&conn)?;
     conn.execute_batch(
         "PRAGMA foreign_keys = ON;
          PRAGMA busy_timeout = 5000;
@@ -480,45 +470,13 @@ fn verify_ready_segments(
         let valid = is_ready_segment_intact(&seg, managed_root, sessions, max_fragment_bytes);
         if valid {
             verified_ok += 1;
-            // Limpa eventuais linhas de miniaturas cujo `.jpg` sumiu do disco.
-            let thumbs = load_thumbnail_rows_for_segment(conn, seg.segment_id)?;
-            for (thumb_id, t_rel) in thumbs {
-                let exists = managed_root
-                    .resolve_safe_rel_path(&t_rel)
-                    .map(|p| p.is_file())
-                    .unwrap_or(false);
-                if !exists {
-                    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-                    tx.execute(
-                        "DELETE FROM thumbnails WHERE thumbnail_id = ?1",
-                        params![thumb_id],
-                    )?;
-                    tx.commit()?;
+            for rel in load_thumbnail_paths_for_segment(conn, seg.segment_id)? {
+                if !managed_root.resolve_safe_rel_path(&rel).is_ok_and(|p| p.is_file()) {
                     orphan_thumbs += 1;
                 }
             }
         } else {
-            // Descarta o arquivo corrompido/divergente e marca o segmento como `lost`.
-            if let Ok(abs) = managed_root.resolve_safe_rel_path(&seg.rel_path) {
-                let _ = remove_file_with_retry(&abs);
-            }
-            let thumb_paths = load_thumbnail_paths_for_segment(conn, seg.segment_id)?;
-            for t_rel in thumb_paths {
-                if let Ok(t_abs) = managed_root.resolve_safe_rel_path(&t_rel) {
-                    let _ = remove_file_with_retry(&t_abs);
-                }
-            }
-
-            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            tx.execute(
-                "DELETE FROM thumbnails WHERE segment_id = ?1",
-                params![seg.segment_id],
-            )?;
-            tx.execute(
-                "UPDATE segments SET state = 'lost' WHERE segment_id = ?1 AND state = 'ready'",
-                params![seg.segment_id],
-            )?;
-            tx.commit()?;
+            // Falha de leitura ou formato legado é diagnóstico, nunca autorização para apagar.
             corrupted += 1;
         }
     }
@@ -898,23 +856,7 @@ fn is_izanagi_managed_filename(path: &Path) -> bool {
         return false;
     };
     let lower = name.to_ascii_lowercase();
-    if lower.ends_with(".part")
-        || lower.ends_with(".tmp")
-        || lower.ends_with(".m4s")
-        || lower == "init.mp4"
-    {
-        return true;
-    }
-    if lower.ends_with(".jpg") {
-        // Apenas miniaturas gerenciadas dentro de `thumbs/`.
-        return path
-            .parent()
-            .and_then(|p| p.file_name())
-            .and_then(|s| s.to_str())
-            .map(|p| p.eq_ignore_ascii_case("thumbs"))
-            .unwrap_or(false);
-    }
-    false
+    lower.ends_with(".part") || lower.ends_with(".tmp")
 }
 
 fn cleanup_empty_sessions(
@@ -1034,22 +976,6 @@ fn load_thumbnail_paths_for_segment(
 ) -> Result<Vec<String>, StoreError> {
     let mut stmt = conn.prepare("SELECT rel_path FROM thumbnails WHERE segment_id = ?1")?;
     let rows = stmt.query_map(params![segment_id], |r| r.get::<_, String>(0))?;
-    let mut out = Vec::new();
-    for r in rows {
-        out.push(r?);
-    }
-    Ok(out)
-}
-
-fn load_thumbnail_rows_for_segment(
-    conn: &Connection,
-    segment_id: i64,
-) -> Result<Vec<(i64, String)>, StoreError> {
-    let mut stmt =
-        conn.prepare("SELECT thumbnail_id, rel_path FROM thumbnails WHERE segment_id = ?1")?;
-    let rows = stmt.query_map(params![segment_id], |r| {
-        Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
-    })?;
     let mut out = Vec::new();
     for r in rows {
         out.push(r?);

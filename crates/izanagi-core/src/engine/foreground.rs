@@ -174,7 +174,21 @@ fn process(pid: u32) -> Option<(u64, String)> {
 }
 
 pub fn alive(id: &ProcessRuntimeIdentity) -> bool {
-    process(id.pid).is_some_and(|(c, _)| c == id.process_creation_time_100ns)
+    // Não confunda falha temporária ao consultar o caminho do processo com saída.
+    unsafe {
+        let handle = match OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, id.pid) {
+            Ok(h) => h,
+            Err(e) => return e.code() != ERROR_INVALID_PARAMETER.to_hresult(),
+        };
+        let mut created = FILETIME::default();
+        let mut exited = FILETIME::default();
+        let times = GetProcessTimes(handle, &mut created, &mut exited,
+                                    &mut FILETIME::default(), &mut FILETIME::default());
+        let _ = CloseHandle(handle);
+        times.is_err() || (exited.dwLowDateTime == 0 && exited.dwHighDateTime == 0
+            && ((created.dwHighDateTime as u64) << 32 | created.dwLowDateTime as u64)
+                == id.process_creation_time_100ns)
+    }
 }
 
 /// Resolve o processo filho real hospedado dentro de `ApplicationFrameHost.exe` (apps/jogos UWP/Xbox).
@@ -447,6 +461,7 @@ pub fn snapshot() -> Option<ForegroundWindowSnapshot> {
                 dpi_scale_percent,
             },
             style: WindowStyleFlags {
+                extended_style: GetWindowLongW(h, GWL_EXSTYLE) as u32,
                 is_visible: IsWindowVisible(h).as_bool(),
                 is_minimized: IsIconic(h).as_bool(),
                 is_cloaked: cloaked != 0,

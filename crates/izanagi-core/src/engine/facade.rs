@@ -1170,6 +1170,9 @@ impl crate::engine::runtime::RuntimeControlBridge for NativeRuntimeBridge {
         }
         let (recording_active, storage_generation) =
             if let Ok(mut snap) = self.0.snapshot_cache.write() {
+                if game_name.is_none() {
+                    snap.active_session_id = None;
+                }
                 snap.active_game_name = game_name.clone();
                 snap.active_session_state = state.clone();
                 (snap.recording_active, snap.storage_generation)
@@ -1834,13 +1837,33 @@ impl EngineRuntimeState {
                         message: "duração de SaveLast deve ser > 0 segundos".to_string(),
                     });
                 }
-                self.last_save_last_seconds = Some(seconds);
+                self.ensure_not_swapping_buffer()?;
+                let idx = self.index.as_mut().ok_or_else(|| CoreError::InvalidState {
+                    message: "Índice indisponível".into(),
+                })?;
                 #[cfg(windows)]
-                if let Some(shared) = self.native_shared.as_ref() {
-                    if let Ok(mut ctrl) = shared.controls.lock() {
-                        ctrl.pending_saves.push((seconds, self.clock.now_qpc()));
+                if let Some(shared) = &self.native_shared {
+                    let active = shared.feedback.lock().ok().and_then(|fb| {
+                        fb.session_id.filter(|_| fb.active_session_state.as_deref() == Some("recording"))
+                    });
+                    // Um primeiro IDR pode estar sendo selado. Se houver histórico e
+                    // a nova sessão ainda estiver vazia, salve o histórico já disponível.
+                    if let Some(id) = active {
+                        if idx.save_last_target()?.is_none_or(|t| t.0 == id) {
+                            let mut ctrl = shared.controls.lock().map_err(|_| CoreError::Internal {
+                                message: "Controle de captura indisponível".into(),
+                            })?;
+                            ctrl.pending_saves.push((seconds, self.clock.now_qpc()));
+                            self.last_save_last_seconds = Some(seconds);
+                            return Ok(CommandReply::SaveLastAccepted { seconds, upload });
+                        }
                     }
                 }
+                let export_id = super::export_ops::save_sealed_history(
+                    idx, &self.config, seconds, self.clock.now_utc_ms(),
+                )?;
+                self.events.try_emit(CoreEvent::ExportUpdated { export_id, state: "queued".into() });
+                self.last_save_last_seconds = Some(seconds);
                 Ok(CommandReply::SaveLastAccepted { seconds, upload })
             }
             Command::ExecuteExport {
@@ -2102,33 +2125,17 @@ impl EngineRuntimeState {
             ),
         })?;
 
-        let existing_uuid = self
-            .managed_root
-            .as_ref()
-            .map(|r| r.marker().buffer_uuid.clone())
-            .or_else(|| {
-                self.home_dir.as_ref().and_then(|home| {
-                    std::fs::read_to_string(home.join("buffer-id"))
-                        .ok()
-                        .map(|s| s.trim().to_string())
-                        .filter(|s| !s.is_empty())
-                })
-            });
-
-        let new_root =
-            ManagedBufferRoot::initialize(&next.buffer_root, existing_uuid.as_deref())?;
-        if let Some(home) = self.home_dir.as_ref() {
-            let pointer = home.join("buffer-id");
-            if !pointer.exists() {
-                let _ = std::fs::write(&pointer, &new_root.marker().buffer_uuid);
-            }
-        }
-
+        let new_root = ManagedBufferRoot::configured(&next.buffer_root, self.home_dir.as_deref())?;
         let new_db_path = self
             .fixed_db_path
             .clone()
             .unwrap_or_else(|| new_root.dir().join("index.sqlite"));
         let new_store = StoreIndex::open(&new_db_path)?;
+        if self.fixed_db_path.is_none() {
+            crate::store::recover_store(&new_db_path, &new_root,
+                &crate::store::RecoveryOptions::new(self.clock.now_utc_ms())
+                    .with_export_root(next.export_root.clone()))?;
+        }
         let new_free = self
             .volume_provider
             .query_free_bytes(new_root.dir())
@@ -2822,20 +2829,26 @@ impl IzanagiEngine {
         let mut config = match options.initial_config {
             Some(c) => c,
             None => match options.config_path.as_ref() {
-                Some(path) if path.exists() => AppConfig::load_from_file(path)?,
+                Some(path) if path.try_exists().map_err(|e| CoreError::Storage { message: e.to_string() })? =>
+                    AppConfig::load_from_file(path)?,
                 _ => AppConfig::default(),
             },
         };
         config.normalize();
         config.validate()?;
 
+        if let Some(path) = &options.config_path {
+            if !path.try_exists().map_err(|e| CoreError::Storage { message: e.to_string() })? {
+                config.save_atomic(path)?;
+            }
+        }
         let managed_root = match options.managed_root {
             Some(root) => Some(root),
             None if options.db_path.is_some() || options.config_path.is_some() => {
                 std::fs::create_dir_all(&config.buffer_root).map_err(|e| CoreError::Storage {
                     message: e.to_string(),
                 })?;
-                Some(ManagedBufferRoot::initialize(&config.buffer_root, None)?)
+                Some(ManagedBufferRoot::configured(&config.buffer_root, options.home_dir.as_deref())?)
             }
             None => None,
         };
@@ -2848,6 +2861,14 @@ impl IzanagiEngine {
             Some(path) => Some(StoreIndex::open(path)?),
             None => Some(StoreIndex::open_in_memory()?),
         };
+
+        if let (Some(path), Some(root)) = (&db_path, &managed_root) {
+            crate::store::recover_store(
+                path, root,
+                &crate::store::RecoveryOptions::new(clock.now_utc_ms())
+                    .with_export_root(config.export_root.clone()),
+            )?;
+        }
 
         let free_volume_bytes = match options.initial_free_volume_bytes {
             Some(v) => v,

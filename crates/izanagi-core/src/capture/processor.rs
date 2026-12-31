@@ -134,14 +134,14 @@ pub fn compute_nv12_output_dimensions(
     }
 }
 
-/// Largura fixa das miniaturas 160×90 da linha do tempo (seção 10).
-pub const THUMBNAIL_WIDTH: u32 = 160;
-/// Altura fixa das miniaturas 160×90 da linha do tempo (seção 10).
-pub const THUMBNAIL_HEIGHT: u32 = 90;
-/// Número máximo de slots STAGING de 160×90 na GPU (seções 2.1 e 10).
+/// Largura fixa das miniaturas 320×180 da linha do tempo (seção 10).
+pub const THUMBNAIL_WIDTH: u32 = 320;
+/// Altura fixa das miniaturas 320×180 da linha do tempo (seção 10).
+pub const THUMBNAIL_HEIGHT: u32 = 180;
+/// Número máximo de slots STAGING de 320×180 na GPU (seções 2.1 e 10).
 pub const THUMBNAIL_STAGING_SLOT_COUNT: usize = 2;
 
-/// Plano determinístico de redução na GPU para miniatura BGRA 160×90 com preservação de proporção.
+/// Plano determinístico de redução na GPU para miniatura BGRA 320×180 com preservação de proporção.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ThumbnailDownscalePlan {
     pub source_texture_width: u32,
@@ -152,10 +152,10 @@ pub struct ThumbnailDownscalePlan {
     pub output_height: u32,
 }
 
-/// Calcula o plano de redução na GPU de uma textura BGRA qualquer para `160×90`,
+/// Calcula o plano de redução na GPU de uma textura BGRA qualquer para `320×180`,
 /// preservando a proporção dentro do quadro de saída (letterbox/pillarbox) e limitando
 /// o retângulo de origem às dimensões físicas da textura.
-pub fn plan_gpu_thumbnail_160x90(
+pub fn plan_gpu_thumbnail_320x180(
     texture_w: u32,
     texture_h: u32,
     content_w: u32,
@@ -202,7 +202,7 @@ pub fn plan_gpu_thumbnail_160x90(
         height: crop_h,
     };
 
-    // Ajusta proporcionalmente em 160×90 sem distorção.
+    // Ajusta proporcionalmente em 320×180 sem distorção.
     let (dst_w, dst_h) = if u64::from(crop_w) * u64::from(THUMBNAIL_HEIGHT)
         >= u64::from(crop_h) * u64::from(THUMBNAIL_WIDTH)
     {
@@ -280,7 +280,7 @@ pub fn copy_bgra_rows_with_pitch(
     Ok(packed)
 }
 
-/// Metadados associados a um slot STAGING em voo na GPU para miniatura 160×90.
+/// Metadados associados a um slot STAGING em voo na GPU para miniatura 320×180.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ThumbnailSlotMeta {
     pub session_id: i64,
@@ -290,7 +290,7 @@ pub struct ThumbnailSlotMeta {
     pub timestamp_ms: u64,
 }
 
-/// Resultado de tentativa não-bloqueante de iniciar redução 160×90 em um dos 2 slots STAGING.
+/// Resultado de tentativa não-bloqueante de iniciar redução 320×180 em um dos 2 slots STAGING.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ThumbnailGpuSubmitOutcome {
     Submitted { slot_index: usize },
@@ -315,7 +315,7 @@ pub enum ThumbnailGpuPollOutcome {
 #[cfg(windows)]
 mod win_processor {
     use super::{
-        copy_bgra_rows_with_pitch, plan_gpu_bgra_to_nv12, plan_gpu_thumbnail_160x90,
+        copy_bgra_rows_with_pitch, plan_gpu_bgra_to_nv12, plan_gpu_thumbnail_320x180,
         GpuConvertPlan, ThumbnailGpuPollOutcome, ThumbnailGpuSubmitOutcome, ThumbnailSlotMeta,
         THUMBNAIL_HEIGHT, THUMBNAIL_STAGING_SLOT_COUNT, THUMBNAIL_WIDTH,
     };
@@ -862,10 +862,10 @@ mod win_processor {
         in_flight: Option<ThumbnailSlotMeta>,
     }
 
-    /// Redimensionador D3D11 dedicado para miniaturas 160×90 com 2 slots STAGING não-bloqueantes
+    /// Redimensionador D3D11 dedicado para miniaturas 320×180 com 2 slots STAGING não-bloqueantes
     /// (seções 2.1 e 10):
     /// - Deve permanecer exclusivamente na thread dona do `ID3D11DeviceContext` imediato.
-    /// - Executa `VideoProcessorBlt` para RT BGRA 160×90 e `CopyResource` para um dos 2 slots STAGING.
+    /// - Executa `VideoProcessorBlt` para RT BGRA 320×180 e `CopyResource` para um dos 2 slots STAGING.
     /// - Lê em tick posterior com `Map(D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT)`: em
     ///   `DXGI_ERROR_WAS_STILL_DRAWING`, adia sem flush nem espera ativa; se ambos ocupados, pula amostra.
     /// - Respeita `RowPitch` e chama `Unmap` antes de entregar os bytes ao worker JPEG/WIC.
@@ -876,7 +876,7 @@ mod win_processor {
         video_context: ID3D11VideoContext,
         cached: Option<CachedProcessorState>,
         input_copy: Option<InputCopy>,
-        rt_bgra_160x90: ID3D11Texture2D,
+        rt_bgra_320x180: ID3D11Texture2D,
         staging_slots: [StagingThumbSlot; THUMBNAIL_STAGING_SLOT_COUNT],
         next_submit_slot: usize,
         frame_counter: u32,
@@ -910,7 +910,7 @@ mod win_processor {
             unsafe {
                 device.CreateTexture2D(&rt_desc, None, Some(&mut rt_opt))?;
             }
-            let rt_bgra_160x90 = rt_opt.ok_or_else(|| windows::core::Error::from(E_FAIL))?;
+            let rt_bgra_320x180 = rt_opt.ok_or_else(|| windows::core::Error::from(E_FAIL))?;
 
             let staging_desc = D3D11_TEXTURE2D_DESC {
                 Width: THUMBNAIL_WIDTH,
@@ -944,7 +944,7 @@ mod win_processor {
                 video_context,
                 cached: None,
                 input_copy: None,
-                rt_bgra_160x90,
+                rt_bgra_320x180,
                 staging_slots: [
                     StagingThumbSlot {
                         texture: slot0,
@@ -1044,7 +1044,7 @@ mod win_processor {
             Ok((state.enumerator.clone(), state.processor.clone()))
         }
 
-        /// Reduz `bgra_texture` para 160×90 na GPU e dispara `CopyResource` para um slot STAGING livre.
+        /// Reduz `bgra_texture` para 320×180 na GPU e dispara `CopyResource` para um slot STAGING livre.
         /// Se ambos os slots estiverem ocupados, pula imediatamente sem bloquear a captura.
         pub fn submit_downscale_to_staging(
             &mut self,
@@ -1067,7 +1067,7 @@ mod win_processor {
             unsafe {
                 bgra_texture.GetDesc(&mut src_desc);
             }
-            let Some(plan) = plan_gpu_thumbnail_160x90(
+            let Some(plan) = plan_gpu_thumbnail_320x180(
                 src_desc.Width,
                 src_desc.Height,
                 content_w,
@@ -1078,7 +1078,7 @@ mod win_processor {
             };
 
             let (enumerator, processor) = self.ensure_processor(src_desc.Width, src_desc.Height)?;
-            let rt_res: ID3D11Resource = self.rt_bgra_160x90.cast()?;
+            let rt_res: ID3D11Resource = self.rt_bgra_320x180.cast()?;
             let staging_res: ID3D11Resource = self.staging_slots[slot_index].texture.cast()?;
 
             let input_view = bgra_input_view(

@@ -16,6 +16,15 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
+#[derive(Debug)]
+pub(super) struct WindowInterrupted;
+impl std::fmt::Display for WindowInterrupted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Janela temporariamente indisponível")
+    }
+}
+impl std::error::Error for WindowInterrupted {}
+
 struct Source {
     supervisor: ProcessTreeSupervisor,
     clients: ProcessLoopbackPool,
@@ -308,7 +317,7 @@ impl Recording {
                 || health.is_hung
                 || health.display_affinity.is_capture_blocked()
             {
-                return Err("janela indisponível".into());
+                return Err(WindowInterrupted.into());
             }
         }
         r.sound.tick(&self.active, now)?;
@@ -358,10 +367,11 @@ impl Recording {
         for ev in r.wgc.events().try_iter() {
             match ev {
                 WgcCaptureEvent::Frame(f) => newest = Some(f),
-                WgcCaptureEvent::WindowClosed => return Err("janela fechada".into()),
+                WgcCaptureEvent::WindowClosed => return Err(WindowInterrupted.into()),
                 WgcCaptureEvent::PipelineError(e) => return Err(e.into()),
                 WgcCaptureEvent::WindowUnavailable { diagnostic, .. } => {
-                    return Err(diagnostic.into())
+                    crate::logging::log(diagnostic.to_string());
+                    return Err(WindowInterrupted.into())
                 }
             }
         }
@@ -543,6 +553,10 @@ impl Recording {
         Ok(())
     }
 
+    pub fn has_open_media(&self) -> bool {
+        self.stored.is_some() && self.run.is_some()
+    }
+
     pub fn save(&mut self, db: &mut Storage, e: ActorEffect) -> Result<()> {
         let ActorEffect::ReserveSaveLast {
             in_ms,
@@ -674,6 +688,11 @@ impl Recording {
                 }),
             )?;
             self.tails(db, true)?;
+            for target in db.index.cleanup_empty_closed_sessions()? {
+                if let Ok(path) = db.root.resolve_safe_rel_path(&target.init_path) {
+                    let _ = remove_file_with_retry(&path);
+                }
+            }
         }
         result
     }

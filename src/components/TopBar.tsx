@@ -86,7 +86,7 @@ export function TopBar({
                 Izanagi
               </div>
               <div className="text-[11px] text-text-secondary truncate max-w-[105px] xl:max-w-[170px]">
-                {snapshot?.activeGameName ?? "Sem jogo em captura"}
+                {status.tone !== "idle" && snapshot?.activeSessionId && snapshot.activeGameName || "Sem jogo em captura"}
               </div>
             </div>
           </div>

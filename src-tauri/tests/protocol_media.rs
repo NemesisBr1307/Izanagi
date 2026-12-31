@@ -882,3 +882,14 @@ fn reparse_point_or_symlink_escape_inside_buffer_returns_403() {
     let _ = engine.shutdown();
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn save_last_without_media_returns_a_user_facing_message() {
+    let tmp = unique_dir("save-empty");
+    let (engine, _, _) = start_test_engine(&tmp);
+    let result = engine.handle().call(Command::SaveLast { seconds: 30, upload: false }, Duration::from_secs(5));
+    assert!(matches!(result, Err(izanagi_core::CoreError::InvalidState { message })
+        if message == "Ainda não há nenhuma gravação disponível para salvar os últimos 30 s."));
+    let _ = engine.shutdown();
+    let _ = fs::remove_dir_all(&tmp);
+}

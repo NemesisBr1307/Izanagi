@@ -6,7 +6,7 @@ import {
   type TimelineSegmentDto,
 } from "../bridge/types";
 import { resolveMediaUrl } from "../bridge/mediaUrl";
-import { originalMsToVisualMs, visualMsToOriginalMs, type VisualAxisState } from "../player/axis";
+import { visualMsToOriginalMs, type VisualAxisState } from "../player/axis";
 
 export const MIN_ZOOM_MS_PER_PX = 10;
 export const MAX_ZOOM_MS_PER_PX = 6_000;
@@ -16,7 +16,7 @@ export const MIN_TRIM_HANDLE_HIT_PX = 24;
 export const MIN_THUMB_CELLS = 1;
 export const MAX_THUMB_CELLS = 64;
 export const THUMB_LRU_MAX_ITEMS = 128;
-export const THUMB_LRU_MAX_BYTES = 16 * 1024 * 1024; // 16 MiB
+export const THUMB_LRU_MAX_BYTES = 32 * 1024 * 1024; // 32 MiB
 
 export function clamp(val: number, min: number, max: number): number {
   if (max < min) return min;
@@ -272,11 +272,8 @@ export function computeRulerTicks(
   return ticks;
 }
 
-export function computeThumbnailCellCount(viewportWidthPx: number): number {
-  if (!Number.isFinite(viewportWidthPx) || viewportWidthPx <= 0) {
-    return MIN_THUMB_CELLS;
-  }
-  return clamp(Math.floor(viewportWidthPx / 96), MIN_THUMB_CELLS, MAX_THUMB_CELLS);
+export function thumbnailCellWidth(heightPx: number): number {
+  return Math.max(1, Math.round(heightPx * 16 / 9));
 }
 
 export interface NearestThumbnailMatch {
@@ -401,25 +398,29 @@ export function pendingRecordingMs(active: boolean, endUtcMs: number, now: numbe
   return active && endUtcMs > 0 ? clamp(now - endUtcMs, 0, 1999) : 0;
 }
 
-// Posiciona cada imagem na hora real, no mesmo eixo das pausas e da seleção.
+// Grade ancorada na sessão. O recorte não altera a largura das imagens.
 export function thumbnailSpans(axis: VisualAxisState, items: readonly ThumbnailItemDto[],
-  start: number, end: number, count: number) {
+  start: number, end: number, msPerPx: number, heightPx: number) {
+  const origin = Math.round(axis.minVisualTimeSec * 1000);
   const sealed = Math.min(end, Math.round(axis.maxVisualTimeSec * 1000));
-  const step = (sealed - start) / Math.max(1,count);
-  if (step <= 0) return [];
-  const buckets = new Map<number, { left: number; resolvedUrl: string; thumbnail: ThumbnailItemDto }>();
-  for (const thumbnail of items) {
-    if (thumbnail.sessionId !== axis.sessionId) continue;
-    const left = originalMsToVisualMs(axis,parseDecimalMs(thumbnail.timestampMs));
-    if (left < Math.max(start,axis.minVisualTimeSec*1000) || left >= sealed) continue;
-    const bucket = Math.floor((left-start)/step);
-    if (buckets.has(bucket)) continue;
+  const widthPx = thumbnailCellWidth(heightPx);
+  const step = msPerPx * widthPx;
+  const cells: Array<{left: number; right: number; widthPx: number; thumbnail: ThumbnailItemDto; resolvedUrl: string}> = [];
+  if (!(step > 0) || sealed <= Math.max(start, origin)) return cells;
+  const sorted = items.filter(item => item.sessionId === axis.sessionId);
+  const first = Math.max(0, Math.floor((start - origin) / step));
+  for (let i = first; origin + i * step < sealed; i++) {
+    const left = origin + i * step;
+    const right = Math.min(sealed, left + step);
+    const center = (Math.max(start, left) + right) / 2;
+    const target = visualMsToOriginalMs(axis, center, "playhead");
+    const match = findNearestThumbnailWithin(sorted, target, Infinity);
+    if (!match) break;
     try {
-      buckets.set(bucket,{left, thumbnail, resolvedUrl:resolveMediaUrl(thumbnail.url)});
+      cells.push({ left, right, widthPx, thumbnail: match.item, resolvedUrl: resolveMediaUrl(match.item.url) });
     } catch { continue; }
   }
-  const spans = Array.from(buckets.values()).sort((a,b)=>a.left-b.left);
-  return spans.map((item,i)=>({...item,right:Math.min(sealed,spans[i+1]?.left ?? sealed,item.left+Math.max(step,2000))}));
+  return cells;
 }
 
 export interface ThumbnailLruEntry {
@@ -428,11 +429,12 @@ export interface ThumbnailLruEntry {
   width: number;
   height: number;
   estimatedDecodedBytes: number;
+  blob?: Promise<Blob>;
 }
 
 /**
  * Cache LRU da UI para referências de miniaturas com teto estrito duplo (Spec §6.3):
- * **128 itens ou 16 MiB** (`width × height × 4`), o que vier primeiro.
+ * **128 itens ou 32 MiB** (`width × height × 4`), o que vier primeiro.
  */
 export class ThumbnailUiLruCache {
   private readonly maxItems: number;
@@ -457,7 +459,10 @@ export class ThumbnailUiLruCache {
   ): ThumbnailLruEntry[] {
     const evicted: ThumbnailLruEntry[] = [];
     const existing = this.entries.get(thumbnailId);
-    if (existing) {
+    if (existing && (existing.url !== url || existing.width !== width || existing.height !== height)) {
+      this.evict(thumbnailId);
+      evicted.push(existing);
+    } else if (existing) {
       // Promove para MRU (fim do Map).
       this.entries.delete(thumbnailId);
       this.entries.set(thumbnailId, existing);
@@ -491,6 +496,21 @@ export class ThumbnailUiLruCache {
     }
 
     return evicted;
+  }
+
+  // O protocolo local usa no-store. Compartilhe até requisições ainda em voo.
+  load(item: ThumbnailItemDto, url: string): Promise<Blob> {
+    this.touch(item.thumbnailId, url, item.width, item.height);
+    const entry = this.get(item.thumbnailId);
+    if (!entry) return Promise.reject(new Error("Miniatura excede o limite"));
+    entry.blob ??= fetch(url).then(response => {
+      if (!response.ok) throw new Error("Miniatura indisponível");
+      return response.blob();
+    }).catch(error => {
+      delete entry.blob;
+      throw error;
+    });
+    return entry.blob;
   }
 
   get(thumbnailId: string): ThumbnailLruEntry | undefined {

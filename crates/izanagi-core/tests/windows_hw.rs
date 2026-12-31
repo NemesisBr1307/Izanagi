@@ -243,7 +243,7 @@ fn wgc_nv12_hardware_avc_quad_aac_wic_and_fast_start() {
             .expect("ler jpeg");
         let img = image::load_from_memory_with_format(&jpg, image::ImageFormat::Jpeg)
             .expect("decodificar jpeg");
-        assert_eq!((img.width(), img.height()), (160, 90));
+        assert_eq!((img.width(), img.height()), (320, 180));
     }
 
     let _ = handle.call(

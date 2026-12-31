@@ -756,3 +756,26 @@ fn config_validation_revision_conflict_atomic_persistence_and_fault_recovery() {
         .any(|e| matches!(e, ActorEffect::UtcJumpDetected { drift_ms: 120_000 })));
     assert!(clock.now_qpc() > 0);
 }
+
+#[test]
+fn snipping_overlay_keeps_game_process_and_resumes_as_another_run() {
+    let clock = FakeClock::new_10mhz(BASE_UTC_MS);
+    let mut cfg = make_config();
+    cfg.pause_on_focus_loss = true;
+    let mut actor = DaemonActor::new(Arc::new(clock.clone()), cfg).unwrap();
+    let mut game = game_snapshot(101, 1000, 111_111, r"C:\Games\GameA\game_a.exe", "Game A");
+    let (sid, _) = start_recording_game_a(&mut actor, &clock, &game);
+    for _ in 0..3 {
+        clock.advance_secs(1);
+        actor.handle(DaemonEvent::Reconcile {
+            foreground: Some(game_snapshot(5, 123, 42, "SnippingTool.exe", "Print")),
+            tracked_process_alive: true,
+            readiness: CaptureReadiness::all_ready(),
+        });
+        assert_eq!(actor.paused_session().unwrap().session_id, sid);
+    }
+    game.runtime.hwnd = 102;
+    actor.handle(DaemonEvent::ForegroundChanged { snapshot: game, readiness: CaptureReadiness::all_ready() });
+    let resumed = actor.active_session().unwrap();
+    assert_eq!((resumed.session_id, resumed.run_no), (sid, 1));
+}

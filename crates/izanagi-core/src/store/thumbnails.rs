@@ -12,7 +12,7 @@ use std::thread::{self, JoinHandle};
 
 /// Capacidade padrão da fila limitada de codificação JPEG fora do caminho crítico (seção 2.1).
 pub const DEFAULT_THUMBNAIL_QUEUE_CAPACITY: usize = 2;
-/// Qualidade padrão de compressão JPEG (0.0..=1.0) para miniaturas 160×90.
+/// Qualidade padrão de compressão JPEG (0.0..=1.0) para miniaturas 320×180.
 pub const DEFAULT_THUMBNAIL_JPEG_QUALITY: f32 = 0.78;
 /// Intervalo padrão de amostragem de miniatura por segmento (~5 s conforme B9 / 2 s configurável).
 pub const DEFAULT_SEGMENT_THUMBNAIL_INTERVAL_MS: u64 = 2_000;
@@ -192,7 +192,7 @@ pub fn validate_jpeg_markers(bytes: &[u8]) -> Result<(), ThumbnailError> {
     Ok(())
 }
 
-/// Codifica um quadro BGRA (tipicamente 160×90) para JPEG em memória usando **WIC** nativo do Windows.
+/// Codifica um quadro BGRA (tipicamente 320×180) para JPEG em memória usando **WIC** nativo do Windows.
 pub fn encode_bgra_to_jpeg_wic(
     bgra: &[u8],
     width: u32,
@@ -368,7 +368,7 @@ mod win_wic {
     }
 }
 
-/// Máquina de estados determinística dos 2 slots STAGING de 160×90 (seções 2.1 e 10).
+/// Máquina de estados determinística dos 2 slots STAGING de 320×180 (seções 2.1 e 10).
 /// Permite validar em testes sem GPU a política de pular amostras quando ambos os slots estão ocupados
 /// e adiar sem flush quando o driver retorna `DXGI_ERROR_WAS_STILL_DRAWING`.
 #[derive(Debug, Clone)]
@@ -453,7 +453,7 @@ impl ThumbnailStagingPool {
     }
 }
 
-/// Trabalho enviado à fila limitada fora do caminho crítico de gravação para codificar JPEG 160×90.
+/// Trabalho enviado à fila limitada fora do caminho crítico de gravação para codificar JPEG 320×180.
 #[derive(Debug, Clone)]
 pub struct ThumbnailEncodeJob {
     pub session_id: i64,
@@ -683,7 +683,7 @@ impl Drop for ThumbnailWorker {
     }
 }
 
-/// Persiste atomicamente uma miniatura JPEG 160×90 em `s<session_id>/thumbs/<seq>-<timestamp_ms>.jpg`
+/// Persiste atomicamente uma miniatura JPEG 320×180 em `s<session_id>/thumbs/<seq>-<timestamp_ms>.jpg`
 /// (sem `sync_all`) e associa ao segmento `ready` no SQLite. Se o segmento tiver sido evicted
 /// concorrentemente pela FIFO antes do registro, remove o arquivo imediatamente para não deixar órfão.
 pub fn persist_thumbnail_and_register(
@@ -715,7 +715,7 @@ pub fn persist_thumbnail_and_register(
     }
 }
 
-/// Gera uma textura sintética BGRA 160×90 (ou dimensões arbitrárias) útil para testes e fixtures.
+/// Gera uma textura sintética BGRA 320×180 (ou dimensões arbitrárias) útil para testes e fixtures.
 pub fn generate_synthetic_bgra_frame(width: u32, height: u32, seed: u8) -> Vec<u8> {
     let mut buf = vec![0u8; (width as usize) * (height as usize) * 4];
     for y in 0..height {
@@ -733,7 +733,20 @@ pub fn generate_synthetic_bgra_frame(width: u32, height: u32, seed: u8) -> Vec<u
     buf
 }
 
-/// Verifica se as dimensões coincidem com a especificação de miniaturas 160×90.
+/// Verifica se as dimensões coincidem com a especificação de miniaturas 320×180.
 pub const fn is_standard_thumbnail_size(width: u32, height: u32) -> bool {
-    width == THUMBNAIL_WIDTH && height == THUMBNAIL_HEIGHT
+    (width == THUMBNAIL_WIDTH && height == THUMBNAIL_HEIGHT) || (width == 160 && height == 90)
+}
+
+#[test]
+fn jpeg_dimensions_for_new_and_legacy_frames() {
+    assert_eq!((THUMBNAIL_WIDTH, THUMBNAIL_HEIGHT), (320, 180));
+    for (w, h) in [(THUMBNAIL_WIDTH, THUMBNAIL_HEIGHT), (160, 90)] {
+        let frame = generate_synthetic_bgra_frame(w, h, 12);
+        let jpeg = default_thumbnail_encoder()
+            .encode_bgra(&frame, w, h, DEFAULT_THUMBNAIL_JPEG_QUALITY).unwrap();
+        let img = image::load_from_memory_with_format(&jpeg, image::ImageFormat::Jpeg).unwrap();
+        assert_eq!((img.width(), img.height()), (w, h));
+        assert!(is_standard_thumbnail_size(w, h));
+    }
 }

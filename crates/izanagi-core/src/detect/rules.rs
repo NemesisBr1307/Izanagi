@@ -72,16 +72,21 @@ const DEFAULT_BLOCKLIST_BASENAMES: &[&str] = &[
     "sharex.exe",
     "nvidia share.exe",
     "izanagi.exe",
-    // Shell / sistema
-    "explorer.exe",
-    "searchhost.exe",
-    "shellexperiencehost.exe",
-    "startmenuexperiencehost.exe",
-    "lockapp.exe",
-    "logonui.exe",
-    "taskmgr.exe",
-    "dwm.exe",
 ];
+
+fn system_or_widget(key: &str) -> bool {
+    key.contains(r"\windows\system32\")
+        || key.contains(r"\windows\syswow64\")
+        || key.contains("microsoft.screensketch")
+        || key.contains("microsoft.windows.shellexperiencehost")
+        || key.contains("microsoft.windows.startmenuexperiencehost")
+        || matches!(exe_basename(key),
+            "snippingtool.exe" | "screenclippinghost.exe" | "screensketch.exe"
+            | "searchhost.exe" | "shellexperiencehost.exe" | "textinputhost.exe"
+            | "startmenuexperiencehost.exe" | "lockapp.exe" | "explorer.exe"
+            | "logonui.exe" | "taskmgr.exe" | "dwm.exe" | "desktopduck.exe"
+            | "desktop duck.exe" | "goosedesktop.exe")
+}
 
 /// Classes Win32 de shell/sistema ignoradas na detecção (seção 3 e 5.1).
 pub fn is_ignored_shell_class(class_name: &str) -> bool {
@@ -266,6 +271,8 @@ impl MonitorGeometry {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WindowStyleFlags {
+    #[serde(default)]
+    pub extended_style: u32,
     pub is_visible: bool,
     pub is_minimized: bool,
     pub is_cloaked: bool,
@@ -278,6 +285,7 @@ pub struct WindowStyleFlags {
 impl Default for WindowStyleFlags {
     fn default() -> Self {
         Self {
+            extended_style: 0,
             is_visible: true,
             is_minimized: false,
             is_cloaked: false,
@@ -607,6 +615,22 @@ impl DetectionRules {
                 geometry,
                 ultrawide_crop,
             };
+        }
+
+        // Antes do catálogo: versões antigas podiam memorizar overlays como jogos.
+        if system_or_widget(&normalized_key) {
+            return DetectionDecision::Rejected(VetoReason::Blocklisted);
+        }
+        // WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_LAYERED
+        const AUXILIARY: u32 = 0x80 | 0x0800_0000 | 0x20 | 0x0008_0000;
+        let w = snapshot.client_rect.width();
+        let h = snapshot.client_rect.height();
+        let screen = snapshot.monitor.bounds;
+        if snapshot.style.extended_style & AUXILIARY != 0
+            || w < 640 || h < 360
+            || u64::from(w) * u64::from(h) < u64::from(screen.width()) * u64::from(screen.height()) / 12
+        {
+            return DetectionDecision::Rejected(VetoReason::InsufficientEvidence);
         }
 
         if self.strict_mode {

@@ -24,7 +24,7 @@ pub const DEV_WEBVIEW_ORIGIN: &str = "http://127.0.0.1:5173";
 pub const MEDIA_POOL_WORKERS: usize = 4;
 /// Capacidade máxima da fila limitada de requisições do protocolo `izanagi-media`.
 pub const MEDIA_POOL_QUEUE_CAPACITY: usize = 32;
-/// Limite defensivo de tamanho para uma miniatura JPEG 160x90 (512 KiB).
+/// Limite defensivo de tamanho para uma miniatura JPEG 320x180 (512 KiB).
 pub const MAX_THUMBNAIL_BYTES: u64 = 512 * 1024;
 
 /// Rota válida do protocolo `izanagi-media://`.

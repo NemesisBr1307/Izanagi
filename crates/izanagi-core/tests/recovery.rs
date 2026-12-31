@@ -115,7 +115,7 @@ fn publish_segment(
     let tracks = build_synthetic_fragment_tracks(
         start_ms.saturating_mul(90),
         start_ms.saturating_mul(48),
-        duration_ms.min(2_000),
+        duration_ms,
         512,
     );
     let thumbnails = if with_thumbnail {
@@ -154,7 +154,7 @@ fn publish_segment(
 }
 
 #[test]
-fn intact_m4s_preserved_and_corrupt_truncated_or_divergent_m4s_discarded() {
+fn ready_media_is_preserved_even_when_verification_reports_damage() {
     let tmp = TempTestDir::new("integrity");
     let db_path = tmp.path().join("index.sqlite");
     let managed_root = ManagedBufferRoot::initialize(tmp.path(), Some("buf-rec-integrity"))
@@ -349,26 +349,18 @@ fn intact_m4s_preserved_and_corrupt_truncated_or_divergent_m4s_discarded() {
     );
     assert!(index.get_segment(writing_bad_id).unwrap().is_none());
 
-    // seg2 (truncado), seg3 (SHA-256 inválido) e seg4 (divergência SQLite vs uuid) descartados.
     for bad in [&seg2, &seg3, &seg4] {
-        assert_eq!(
-            index.get_segment(bad.segment_id).unwrap().unwrap().state,
-            SegmentDbState::Lost
-        );
-        assert!(
-            !bad.abs_path.exists(),
-            "arquivo corrompido/divergente {} deve ser removido do disco",
-            bad.abs_path.display()
-        );
+        assert_eq!(index.get_segment(bad.segment_id).unwrap().unwrap().state, SegmentDbState::Ready);
+        assert!(bad.abs_path.exists());
     }
 
     let ready_list = index.list_ready_segments_for_session(session_id).unwrap();
     let seqs: Vec<u32> = ready_list.into_iter().map(|s| s.seq).collect();
-    assert_eq!(seqs, vec![1, 5]);
+    assert_eq!(seqs, vec![1, 2, 3, 4, 5]);
 }
 
 #[test]
-fn orphan_managed_files_removed_while_marker_and_user_files_preserved() {
+fn only_orphan_temporaries_removed_while_media_and_user_files_preserved() {
     let tmp = TempTestDir::new("orphans");
     let db_path = tmp.path().join("index.sqlite");
     let export_root = tmp.path().join("Exports");
@@ -437,11 +429,11 @@ fn orphan_managed_files_removed_while_marker_and_user_files_preserved() {
     )
     .expect("recuperação de órfãos");
 
-    assert_eq!(report.orphan_files_removed, 6);
-    assert!(!orphan_m4s.exists());
+    assert_eq!(report.orphan_files_removed, 4);
+    assert!(orphan_m4s.exists());
     assert!(!orphan_part.exists());
     assert!(!orphan_tmp.exists());
-    assert!(!orphan_thumb.exists());
+    assert!(orphan_thumb.exists());
     assert!(!orphan_export_part.exists());
     assert!(!orphan_export_tmp.exists());
 
@@ -936,4 +928,70 @@ fn remuxing_interrupted_reconciliation_and_orphan_pin_cleanup() {
         index.list_active_pins().unwrap(),
         vec![(exp_requeue_id, seg1.segment_id)]
     );
+}
+
+#[test]
+fn legacy_buffer_survives_restart_crash_and_empty_session() {
+    use izanagi_core::{Command, CommandReply, EngineOptions, IzanagiEngine, NoopEventSink};
+    use izanagi_core::engine::AppConfig;
+    use std::{sync::Arc, time::Duration};
+
+    let tmp = TempTestDir::new("legacy-restart");
+    let mut config = AppConfig::default();
+    config.buffer_root = tmp.path().join("custom");
+    config.export_root = tmp.path().join("clips");
+    let file = tmp.path().join("config.json");
+    config.save_atomic(&file).unwrap();
+    let root = ManagedBufferRoot::initialize(&config.buffer_root, None).unwrap();
+    let path = root.dir().join("index.sqlite");
+    let clock = FakeClock::new_10mhz(1_700_000_000_000);
+    let now = clock.now_utc_ms();
+    let writer = SegmentWriter::new();
+    Connection::open(&path).unwrap().execute_batch(
+        &izanagi_core::store::MIGRATION_001_SQL.replace(
+            "display_name TEXT NOT NULL,", "display_name TEXT NOT NULL DEFAULT '',"
+        )
+    ).unwrap();
+    let mut idx = StoreIndex::open(&path).unwrap();
+    let (first, hash) = setup_session(&mut idx, &root, &writer, &clock, "a.exe", "A");
+    publish_segment(&mut idx, &root, &writer, first, 1, 0, 5000, now, hash, true);
+    idx.update_session_state(first, SessionDbState::Closed, Some(now+5000), Some("normal")).unwrap();
+    let (second, hash) = setup_session(&mut idx, &root, &writer, &clock, "b.exe", "B");
+    publish_segment(&mut idx, &root, &writer, second, 1, 0, 2000, now+6000, hash, true);
+    drop(idx);
+    {
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch("ALTER TABLE games RENAME COLUMN display_name TO legacy_name;
+                            PRAGMA user_version=1;").unwrap();
+        conn.execute("INSERT INTO exports(request_key,session_id,game_name,in_ms,out_ms,mode,local_path,state,created_utc_ms,updated_utc_ms)
+                      VALUES ('legacy',?1,'A',0,5000,'mixed','old.mp4','local_ready',1,2)", [first]).unwrap();
+    }
+    let start = || IzanagiEngine::start(EngineOptions {
+        home_dir: Some(tmp.path().to_owned()), config_path: Some(file.clone()),
+        ..Default::default()
+    }, Arc::new(NoopEventSink)).unwrap();
+    let engine = start();
+    let mut idx = StoreIndex::open(&path).unwrap();
+    assert_eq!(idx.user_version().unwrap(), 2);
+    assert_eq!(idx.get_session(second).unwrap().unwrap().state, SessionDbState::Interrupted);
+    assert_eq!(idx.ready_segments_summary().unwrap().0, 2);
+    let thumb = idx.list_thumbnails_in_range(first, 0, 5000, None, 10).unwrap().0.remove(0);
+    assert_eq!((thumb.width, thumb.height), (160, 90));
+    assert!(root.resolve_safe_rel_path(&thumb.rel_path).unwrap().is_file());
+    let (empty, _) = setup_session(&mut idx, &root, &writer, &clock, "empty.exe", "Empty");
+    assert_eq!(idx.query_timeline_page(0, i64::MAX, None, 10).unwrap().items.len(), 2);
+    let reply = engine.handle().call(Command::SaveLast { seconds: 30, upload: false }, Duration::from_secs(5)).unwrap();
+    assert!(matches!(reply, CommandReply::SaveLastAccepted { .. }));
+    let job = idx.get_export(idx.next_queued_export_id().unwrap().unwrap()).unwrap().unwrap();
+    assert_eq!((job.session_id, job.out_ms), (Some(second), 2000));
+    let _ = engine.shutdown();
+    drop(idx);
+    let engine = start();
+    let idx = StoreIndex::open(&path).unwrap();
+    assert!(idx.get_session(empty).unwrap().is_none());
+    assert_eq!(idx.count_exports().unwrap(), 2);
+    assert_eq!(idx.find_export_by_request_key("legacy").unwrap().unwrap().state, ExportDbState::LocalReady);
+    assert_eq!(idx.list_ready_segments_for_session(first).unwrap()[0].end_ms, 5000);
+    assert_eq!(engine.handle().snapshot().unwrap().ready_segments_count, 2);
+    let _ = engine.shutdown();
 }

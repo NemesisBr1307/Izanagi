@@ -476,17 +476,7 @@ impl StoreIndex {
              PRAGMA synchronous = NORMAL;",
         )?;
 
-        let user_version: i64 = conn.query_row("PRAGMA user_version;", [], |row| row.get(0))?;
-        if user_version == 0 {
-            conn.execute_batch(MIGRATION_001_SQL)?;
-        } else if user_version != 1 {
-            return Err(StoreError::IntegrityFailure(format!(
-                "user_version SQLite incompatível: {user_version}"
-            )));
-        }
-
-        // Garante coluna opcional `output_paths_json` em bancos existentes sem alterar `user_version`.
-        ensure_exports_output_paths_column(&conn)?;
+        migrate(&conn)?;
 
         // Reafirma PRAGMAs de sessão após migração.
         conn.execute_batch(
@@ -1903,7 +1893,7 @@ impl StoreIndex {
             .query_row("SELECT COUNT(*) FROM exports", [], |r| r.get(0))?)
     }
 
-    /// Associa uma miniatura JPEG 160×90 gerada fora do caminho crítico a um segmento já `ready`.
+    /// Associa uma miniatura JPEG 320×180 gerada fora do caminho crítico a um segmento já `ready`.
     /// Se o segmento já estiver em `deleting` ou removido pela FIFO, retorna `Ok(None)`.
     pub fn attach_thumbnail_to_ready_segment(
         &mut self,
@@ -2018,7 +2008,7 @@ impl StoreIndex {
                  FROM segments s
                  JOIN sessions sess ON sess.session_id = s.session_id
                  JOIN games g ON g.game_id = sess.game_id
-                 WHERE s.state = 'ready' AND s.start_utc_ms < ?2 AND s.end_utc_ms > ?1
+                 WHERE s.state = 'ready' AND s.end_ms > s.start_ms AND s.start_utc_ms < ?2 AND s.end_utc_ms > ?1
                    AND (s.start_utc_ms > ?3 OR (s.start_utc_ms = ?3 AND s.segment_id > ?4))
                  ORDER BY s.start_utc_ms ASC, s.segment_id ASC
                  LIMIT ?5",
@@ -2057,7 +2047,7 @@ impl StoreIndex {
                  FROM segments s
                  JOIN sessions sess ON sess.session_id = s.session_id
                  JOIN games g ON g.game_id = sess.game_id
-                 WHERE s.state = 'ready' AND s.start_utc_ms < ?2 AND s.end_utc_ms > ?1
+                 WHERE s.state = 'ready' AND s.end_ms > s.start_ms AND s.start_utc_ms < ?2 AND s.end_utc_ms > ?1
                  ORDER BY s.start_utc_ms ASC, s.segment_id ASC
                  LIMIT ?3",
             )?;
@@ -2280,6 +2270,18 @@ impl StoreIndex {
         Ok(out)
     }
 
+    /// O ID é o do SQLite, que pode divergir do contador em memória após um crash.
+    pub fn save_last_target(&self) -> Result<Option<(i64, String, u64)>, StoreError> {
+        Ok(self.conn.query_row(
+            "SELECT s.session_id, g.display_name, s.end_ms
+             FROM segments s JOIN sessions t ON s.session_id=t.session_id
+             JOIN games g ON t.game_id=g.game_id
+             WHERE s.state='ready' AND s.end_ms>s.start_ms
+             ORDER BY (t.state='recording') DESC, s.end_utc_ms DESC, s.segment_id DESC LIMIT 1",
+            [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        ).optional()?)
+    }
+
     /// Maior `session_id` já registrado no índice SQLite (0 se vazio).
     pub fn max_session_id(&self) -> Result<u64, StoreError> {
         let max_id: i64 = self.conn.query_row(
@@ -2301,6 +2303,33 @@ impl StoreIndex {
             )?;
         Ok((count.max(0) as u64, max_id, min_start.zip(max_end)))
     }
+}
+
+pub(super) fn migrate(conn: &Connection) -> Result<(), StoreError> {
+    let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    if version > 2 {
+        return Err(StoreError::IntegrityFailure(format!(
+            "Índice criado por versão mais recente (schema {version})"
+        )));
+    }
+    if version == 0 {
+        conn.execute_batch(MIGRATION_001_SQL)?;
+    }
+    if version < 2 {
+        let tx = conn.unchecked_transaction()?;
+        let has_name: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('games') WHERE lower(name)='display_name')",
+            [], |row| row.get(0),
+        )?;
+        if !has_name {
+            tx.execute_batch("ALTER TABLE games ADD COLUMN display_name TEXT NOT NULL DEFAULT '';
+                              UPDATE games SET display_name = exe_key;")?;
+        }
+        ensure_exports_output_paths_column(&tx)?;
+        tx.execute_batch("PRAGMA user_version = 2;")?;
+        tx.commit()?;
+    }
+    Ok(())
 }
 
 fn ensure_exports_output_paths_column(conn: &Connection) -> Result<(), StoreError> {
